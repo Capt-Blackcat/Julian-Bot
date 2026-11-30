@@ -1,0 +1,331 @@
+import json
+import sqlite3
+import time
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
+
+import discord
+import pytest
+
+from eventops.attendance import DAY, Attendance, calculate_reputation
+from eventops.commands import install_commands
+from eventops.community import Community, private_log
+from eventops.community_ui import FeedbackForm, ProfileView, ReputationView, entry_view
+from eventops.domain import UserError
+from eventops.roles import RoleSync
+
+
+def history(*events):
+    return [{"happened_at": day * DAY, "status": status} for day, status in events]
+
+
+def test_reputation_replays_a_month_of_strikes_and_keeps_a_fixed_restriction():
+    state = calculate_reputation(history((1, "absent"), (10, "absent")), 10 * DAY)
+    assert (state.score, state.strikes, state.blocked_until) == (-2, 2, None)
+    marks = history((1, "absent"), (10, "absent"), (15, "absent"), (16, "absent"), (18, "present"))
+    state = calculate_reputation(marks, 18 * DAY)
+    assert (state.score, state.strikes, state.blocked_until) == (-3, 3, 36 * DAY)
+    after = calculate_reputation(marks, 36 * DAY)
+    assert (after.strikes, after.blocked_until) == (3, None)
+    after_month = calculate_reputation(marks, 46 * DAY)
+    assert (after_month.score, after_month.strikes, after_month.blocked_until) == (-3, 0, None)
+    long_window = calculate_reputation(history((1, "absent"), (32, "absent")), 33 * DAY)
+    assert (long_window.strikes, long_window.blocked_until) == (1, None)
+
+
+def test_attendance_can_cancel_a_past_strike_but_cannot_bank_credit():
+    marks = history((1, "present"), (3, "absent"), (6, "present"), (7, "absent"))
+    state = calculate_reputation(marks, 7 * DAY)
+    assert (state.score, state.strikes) == (0, 1)
+    reset = {"created": 7 * DAY, "manual_until": None}
+    state = calculate_reputation(marks, 7 * DAY, reset=reset)
+    assert (state.score, state.strikes) == (0, 0)
+
+
+async def test_close_once_and_correct_an_excused_absence(db, planner):
+    attendance = Attendance(db)
+    for i in range(3):
+        event_id = await planner.create_event(f"Ивент {i}", None, None, "Ивент", None, 1)
+        await planner.edit_event(event_id, 1, state="done")
+        await attendance.close(event_id, None, 1, {42, 43}, {42}, now=(i + 1) * DAY)
+    state = await attendance.reputation(42, now=3 * DAY)
+    assert state["blocked_until"] == 17 * DAY
+    assert state["strikes"] == 3
+    assert (await attendance.reputation(43, now=3 * DAY))["score"] == 3
+    with pytest.raises(UserError, match="уже записана"):
+        await attendance.close(event_id, None, 1, {42, 43}, {42}, now=3 * DAY)
+    await attendance.correct(event_id, 42, 1, "excused", "Болезнь", now=4 * DAY)
+    current = await attendance.reputation(42, now=4 * DAY)
+    assert (current["score"], current["strikes"], current["blocked_until"]) == (-2, 2, None)
+    rows = await db.rows(
+        "SELECT user_id,data FROM profiles.jobs WHERE kind='attendance_dm' AND user_id=42"
+    )
+    assert [json.loads(row["data"])["mark"] for row in rows] == [
+        "absent",
+        "absent",
+        "absent",
+        "excused",
+    ]
+    with closing(sqlite3.connect(db.statistics_path)) as separate:
+        assert separate.execute("SELECT count(*) FROM attendance").fetchone()[0] == 6
+    assert not await db.rows("SELECT 1 FROM main.sqlite_master WHERE name='attendance'")
+
+
+def person(user_id):
+    return Mock(
+        spec=discord.Member,
+        bot=False,
+        id=user_id,
+        display_name=f"Игрок {user_id}",
+        roles=[],
+        guild_permissions=discord.Permissions.none(),
+        send=AsyncMock(),
+        add_roles=AsyncMock(),
+        remove_roles=AsyncMock(),
+    )
+
+
+def channel_mock(channel_type, channel_id, perms):
+    return Mock(
+        spec=channel_type,
+        id=channel_id,
+        type=discord.ChannelType.text,
+        permissions_for=Mock(return_value=perms),
+        send=AsyncMock(),
+    )
+
+
+@pytest.fixture
+def community_env(db, planner):
+    owner, member, second = person(42), person(43), person(44)
+    me = person(50)
+    default = Mock(spec=discord.Role, id=1)
+    perms = discord.Permissions(
+        view_channel=True,
+        send_messages=True,
+        send_messages_in_threads=True,
+        create_public_threads=True,
+        embed_links=True,
+    )
+    log_channel = channel_mock(discord.TextChannel, 10, perms)
+    log_channel.overwrites = {}
+    log_channel.permissions_for.side_effect = lambda target: (
+        discord.Permissions.none() if target.id == default.id else perms
+    )
+    forum = channel_mock(discord.ForumChannel, 11, perms)
+    forum.flags = SimpleNamespace(require_tag=False)
+    forum.available_tags = []
+    thread = channel_mock(discord.Thread, 12, perms)
+    thread.type = discord.ChannelType.public_thread
+    forum.create_thread = AsyncMock(return_value=SimpleNamespace(thread=thread))
+    public = channel_mock(discord.TextChannel, 13, perms)
+    members = {item.id: item for item in (owner, member, second, me)}
+    channels = {item.id: item for item in (log_channel, forum, public)}
+    guild = SimpleNamespace(
+        id=1,
+        owner_id=42,
+        unavailable=False,
+        default_role=default,
+        me=me,
+        emojis=[],
+        get_member=members.get,
+        fetch_member=AsyncMock(),
+        get_channel=channels.get,
+        get_thread={12: thread}.get,
+        get_channel_or_thread=(channels | {12: thread}).get,
+    )
+    bot = SimpleNamespace(
+        db=db,
+        planner=planner,
+        config=SimpleNamespace(
+            guild_id=1, event_role_id=2, organizer_role_id=3, timezone=ZoneInfo("Europe/Moscow")
+        ),
+        get_guild=lambda _: guild,
+    )
+    bot.roles = RoleSync(bot)
+    bot.community = Community(bot)
+    return bot, guild, owner, member, second, log_channel, forum, thread, public
+
+
+async def test_anonymous_feedback_only_posts_after_private_log(community_env, eid):
+    bot, guild, owner, member, other, log_channel, forum, thread, _ = community_env
+    service = bot.community
+    await bot.db.write(
+        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
+        "VALUES(1,6,11,10)"
+    )
+    service.restriction_role = Mock()
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await service.process()
+    forum.create_thread.assert_awaited_once()
+    assert forum.create_thread.await_args.kwargs["name"] == "Закрытый турнир"
+    assert (await service.review_info(eid))["feedback_thread"] == thread.id
+    await service.process()
+    assert any(call.kwargs.get("view") for call in member.send.await_args_list)
+    other.send.assert_not_awaited()
+    with pytest.raises(UserError, match="только участникам"):
+        await service.feedback(eid, other.id, True, [5] * 5, "")
+    with pytest.raises(UserError, match="1 до 5"):
+        await service.feedback(eid, member.id, True, [9] * 5, "")
+    await service.feedback(eid, member.id, True, [5, 3, 4, 2, 1], "Проверка @everyone")
+    with pytest.raises(UserError, match="уже принят"):
+        await service.feedback(eid, member.id, True, [5] * 5, "")
+    # Accidentally opening the log stops both the audit and public publication.
+    log_channel.permissions_for.side_effect = None
+    assert not private_log(guild, log_channel, bot.config.organizer_role_id)
+    await service.process()
+    thread.send.assert_not_awaited()
+    log_channel.send.assert_not_awaited()
+
+    log_channel.permissions_for.side_effect = lambda target: (
+        discord.Permissions.none()
+        if target.id == guild.default_role.id
+        else discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+    )
+    await bot.db.write("UPDATE profiles.jobs SET retry_at=0 WHERE kind='review_log'")
+    await service.process()
+    log_channel.send.assert_awaited_once()
+    assert f"<@{member.id}>" in log_channel.send.await_args.kwargs["embed"].description
+    thread.send.assert_not_awaited()
+    await service.process()
+    post = thread.send.await_args.kwargs
+    assert "Аноним" in post["embed"].description
+    assert f"<@{member.id}>" not in post["embed"].description
+    assert "Маппинг** · 2/5" in post["embed"].description
+    assert post["allowed_mentions"].to_dict()["parse"] == []
+    forum.create_thread.assert_awaited_once()
+    assert (await service.review_info(eid))["posted"] == 1
+
+
+async def test_feedback_uses_five_controls_and_buttons_survive_restarts(community_env, eid):
+    bot = community_env[0]
+    form = FeedbackForm(bot, eid, 43)
+    fields = form.to_dict()["components"]
+    assert len(fields) == 5
+    assert fields[3]["component"]["options"][0]["value"] == "yes"
+    entry = entry_view(eid, ("feedback", "Отзыв"))
+    custom_id = entry.to_components()[0]["components"][0]["custom_id"]
+    assert custom_id == f"julian:community:feedback:{eid}"
+
+
+async def test_task_dm_goes_to_new_assignees_once(community_env, eid):
+    bot, guild, owner, member, second, *_ = community_env
+    tid = await bot.planner.add_task(
+        eid, "Написать сюжет", [member.id, second.id], None, None, owner.id
+    )
+    await bot.planner.change_task(tid, owner.id, owner=[member.id])
+    await bot.community.process_tasks(guild)
+    second.send.assert_not_awaited()
+    assert "Кто назначил** · <@42>" in member.send.await_args.kwargs["embed"].description
+    await bot.planner.change_task(tid, owner.id, owner=[member.id, second.id])
+    await bot.community.process_tasks(guild)
+    await bot.community.process_tasks(guild)
+    assert member.send.await_count == second.send.await_count == 1
+
+
+async def test_profile_counts_selection_achievements_and_daily_stars(community_env, eid):
+    bot, _, owner, member, second, *_ = community_env
+    profiles = bot.community.profiles
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.community.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await profiles.event_credit(eid, member.id, "mapper", owner.id, present=True)
+    await profiles.character(member.id, "Смотрящий", "🦇", "Знает город.")
+    await profiles.achievement("Бессонный маппер", "🌙", owner.id)
+    await profiles.grant("Бессонный маппер", member.id, owner.id)
+    await profiles.star(member.id, owner.id, "Отличная карта")
+    with pytest.raises(UserError, match="Сегодня"):
+        await profiles.star(second.id, owner.id, "Другой отзыв")
+    snapshot = await profiles.snapshot(member.id)
+    assert snapshot["counts"]["player"] == snapshot["counts"]["mapper"] == 1
+    assert snapshot["events"][0]["title"] == "Закрытый турнир"
+    assert snapshot["characters"][0]["emoji"] == "🦇"
+    assert snapshot["achievements"][0]["name"] == "Бессонный маппер"
+    assert snapshot["kudos"][0]["author_id"] == owner.id
+    assert (await ProfileView(bot, member.id, snapshot).render()).title == "Анкета участника"
+    group_id = snapshot["all_groups"][0][0]
+    await profiles.groups(member.id, [group_id], [], all_groups=[group_id])
+    hidden = await profiles.snapshot(member.id)
+    assert not hidden["events"] and hidden["counts"]["mapper"] == 1
+    await profiles.correct_stat(eid, member.id, "player", owner.id, False, "Дубль отчёта")
+    assert (await profiles.snapshot(member.id))["counts"]["player"] == 0
+    assert (await bot.community.attendance.reputation(member.id))["score"] == 1
+
+
+async def test_profile_share_requires_owner_and_uses_original_channel(community_env):
+    bot, _, owner, member, other, *_, channel = community_env
+    profiles = bot.community.profiles
+    request_id = await profiles.request(member.id, owner.id, channel.id)
+    await bot.community.process()
+    owner.send.assert_awaited_once()
+    channel.send.assert_not_awaited()
+    with pytest.raises(UserError, match="закрыт или устарел"):
+        await profiles.answer(request_id, other.id, consent=True, card=99)
+    card_id = await profiles.make_public_card(await profiles.snapshot(owner.id))
+    await profiles.character(owner.id, "Новая тайна", "🦇", "Вне опубликованного снимка.")
+    await profiles.answer(request_id, owner.id, consent=True, card=card_id)
+    await bot.community.process()
+    channel.send.assert_awaited_once()
+    post = channel.send.await_args.kwargs
+    assert f"<@{member.id}>" in post["content"]
+    assert post["allowed_mentions"].to_dict()["users"] == [member.id]
+    assert "персонажей 0" in post["embed"].fields[1].value
+
+
+async def test_manual_stat_command_and_moderation_check_current_permissions(community_env, eid):
+    bot, guild, owner, member, *_ = community_env
+    tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    bot.tree = tree
+    install_commands(bot)
+    interaction = SimpleNamespace(
+        user=member,
+        guild=guild,
+        guild_id=1,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    member.roles = [SimpleNamespace(id=3)]
+    member.guild_permissions = discord.Permissions(administrator=True)
+    command = tree.get_command("сервис").get_command("правка_статы")
+    with pytest.raises(UserError, match="только владельцу"):
+        await command.callback(interaction, eid, member, "player", True, "Проверка")
+    panel = ReputationView(bot, member.id, owner.id)
+    await panel.check(interaction)
+    member.roles = []
+    with pytest.raises(UserError, match="роль организатора"):
+        await panel.check(interaction)
+
+
+async def test_expired_restriction_is_not_consumed_by_profile_view(db):
+    attendance = Attendance(db)
+    past = int(time.time()) - 2 * DAY
+    await attendance.reset(32, 42, 1, "Правка", now=past)
+    assert (await attendance.reputation(32))["blocked_until"] is None
+    assert await attendance.refresh_expired(int(time.time()))
+    assert not await attendance.refresh_expired(int(time.time()))
+    messages = await db.rows("SELECT key FROM profiles.jobs WHERE kind='reputation_dm' ORDER BY id")
+    assert [row["key"].split(":")[0] for row in messages] == ["rep-reset", "rep-expired"]
+
+
+async def test_restriction_marker_is_removed_after_expiry(community_env):
+    bot, guild, owner, member, *_ = community_env
+    service = bot.community
+    role = SimpleNamespace(id=6)
+    service.restriction_role = Mock(return_value=role)
+    guild.get_role = {6: role}.get
+    await bot.db.write(
+        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
+        "VALUES(1,6,11,10)"
+    )
+    now = int(time.time())
+    await service.attendance.reset(member.id, owner.id, 14, "Проверка", now=now)
+    await service.sync_restriction_roles(guild, now)
+    member.add_roles.assert_awaited_once()
+    member.roles = [role]
+    later = now + 14 * DAY
+    assert await service.attendance.refresh_expired(later)
+    await service.sync_restriction_roles(guild, later)
+    member.remove_roles.assert_awaited_once()
+    assert not (await service.attendance.reputation(member.id, now=later))["applied_role"]

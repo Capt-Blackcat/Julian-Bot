@@ -77,6 +77,7 @@ Set `GUILD_ID`, `EVENT_ROLE_ID`, `ORGANIZER_ROLE_ID` by ID, not by name. Adminis
 | `ORGANIZER_ROLE_ID` | Existing organizer role |
 | `TIMEZONE` | Default `Europe/Moscow`; stored timestamps use UTC |
 | `DATABASE_PATH` | Default `data/julian-1.5.sqlite3` |
+| `STATISTICS_DATABASE_PATH` | Optional path for profiles, attendance and feedback. Defaults to the planner file with extension `.profiles.sqlite3` |
 | `RECONCILE_SECONDS` | Default `600`, minimum `60` |
 
 Only guild-scoped slash commands are registered. Deploy this as a separate bot application; syncing replaces the configured guild's command set for that application.
@@ -85,9 +86,24 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Version 1.8.1 upgrades existing schema versions 4 through 8 in place and restores assignment authors from the audit log where available. With a fresh database, Julian imports the events currently on Discord after startup.
+Version 2.1.0 upgrades planner schemas 4 through 9 and creates a separate SQLite file for community data. With a fresh database, Julian imports the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
+
+## Attendance, profiles and feedback
+
+The guild owner configures the restriction role, discussion channel and private feedback log via
+`/сервис сообщество`. Organizers close events and verify attendance with `/событие завершить`.
+New task assignments, attendance notices and feedback invitations are delivered via DM.
+
+Reputation and participation are stored independently. Every confirmed attendance adds one point
+and clears one unpaid absence. Unpaid absences expire after 30 days. The third triggers 14 days
+without the interest role; additional unpaid absences during the restriction extend it by a week.
+The native Discord Interested button remains available. Julian controls its role grant.
+
+Members can inspect reputation, maintain their own characters, curate visible event groups,
+share a profile or approve a request from another member. Public cards capture the profile at
+approval or publication. The owner can override individual participation entries.
 
 ## Development and verification
 

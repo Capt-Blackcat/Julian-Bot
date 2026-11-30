@@ -15,6 +15,7 @@ class Config:
     timezone: ZoneInfo
     database_path: Path
     reconcile_seconds: int = 600
+    statistics_path: Path | None = None
 
     @classmethod
     def from_env(cls):
@@ -41,4 +42,5 @@ class Config:
             ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow")),
             Path(os.getenv("DATABASE_PATH", "data/julian-1.5.sqlite3")),
             seconds,
+            Path(value) if (value := os.getenv("STATISTICS_DATABASE_PATH")) else None,
         )

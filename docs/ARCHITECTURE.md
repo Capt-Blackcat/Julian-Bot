@@ -2,7 +2,7 @@
 
 ## Scope
 
-One Python process, one configured Discord guild, one SQLite database. No web server, queue broker, paid calendar integration or message-content access. Discord supplies buttons, forms, identity, dates and role permissions.
+One Python process and one configured Discord guild. The planner and community use separate SQLite files. No web server, queue broker, paid calendar integration or message-content access. Discord supplies buttons, forms, identity, dates and role permissions.
 
 | Module | Responsibility |
 | --- | --- |
@@ -15,12 +15,17 @@ One Python process, one configured Discord guild, one SQLite database. No web se
 | `notifications.py` | Delivery ledger, reminder schedules, role and user mentions |
 | `commands.py` | Slash command adapters and organizer checks |
 | `bot.py` | Gateway listeners, command registration, periodic work |
+| `attendance.py` | Frozen event rosters, staff approval, reputation replay and expiry |
+| `profiles.py` | Group-derived participation, characters, achievements and publication approval |
+| `community.py` | Restriction roles, feedback threads and durable DM delivery |
+| `community_db.py` | Community schema and delivery records |
+| `community_ui.py`, `community_commands.py` | Guild-scoped profile, roll call and feedback interactions |
 
 ## Interest role
 
 An event is eligible if its Discord status is scheduled/active and its explicit end is absent or still in the future. Event start is not required: Interested grants the role immediately.
 
-A human should hold the role iff they subscribe to at least one eligible native event. Internal planner records do not grant roles. Bot accounts are excluded. This role must be dedicated to this feature.
+A human without an active attendance restriction should hold the role iff they subscribe to at least one eligible native event. Internal planner records do not grant roles. Bot accounts are excluded. This role must be dedicated to this feature.
 
 `interests(event_id,user_id)` has a compound primary key. Duplicate gateway deliveries cannot double-count. `role_events` stores eligibility independently from planner archives: hiding a calendar item cannot silently cancel a live Discord subscription.
 
@@ -61,6 +66,33 @@ Calendar launchers, monthly views and organizer replies are ephemeral Discord me
 Organizer access uses the configured role in the configured guild. It is checked for slash mutations, autocomplete, private component clicks, modal submissions and help pages. Notifications are optional. They are sent only to the organizer's selected channel, with the explicitly selected mentions or, for task notifications, the task's assignees.
 
 Published events use Discord's native event visibility. Existing shared calendar buttons open privately for organizers and can be removed by message ID. Personal views have a ten-minute lifetime and refresh on demand.
+
+## Attendance and community data
+
+Schema 10 adds the task assignment DM queue to the planner database. The separate community
+database is attached under the name `profiles`. It owns event rosters, attendance, restrictions,
+participation adjustments, profile details and community delivery jobs. Writes that compose an
+attendance mark, recalculation and delivery job stay in one community transaction. The native
+status and its roster are staged separately so an interrupted clear of role subscriptions can
+recover from the saved list.
+
+Event completion captures the subscribers eligible for the interest role at the time of the
+snapshot. A confirmed tally has one record per person per event. External completion queues a
+private prompt for event leads or the guild owner. End times remove the role on schedule and
+wake up the roll call when the native event is still active. The person keeps the role if they
+have another eligible open subscription. Absences take effect after staff approval.
+
+Reputation replays marks in event order. Balance counts every recorded attendance and absence.
+The restriction uses a rolling 30-day queue of unpaid absences. Attendance pays the oldest one.
+A correction to an old mark replays its effects. Applied restriction roles and expiry checks
+are stored durably. Staff changes include the actor and reason.
+
+Feedback invitations and consent buttons use persistent Discord component IDs. Reviews publish
+to the discussion only after the closed log receives the entry under the actual user's identity.
+Channel access is checked when the log is used. Known permission failures can be retried. The
+worker records uncertainty if a send may already have reached Discord. Public profiles store a
+copy approved by the owner. Viewing such a card uses the current public reputation without
+adding later changes to the profile fields.
 
 ## Validation boundary
 

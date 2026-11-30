@@ -4,6 +4,7 @@ from pathlib import Path
 
 import aiosqlite
 
+from .community_db import PROFILE_SCHEMA, TASK_DM_SCHEMA
 from .domain import DEFAULT_GROUPS, group_key, register_group
 
 GROUP_SCHEMA = (
@@ -21,7 +22,7 @@ GROUP_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
 GROUP_SEEDS = ", ".join(f"('{name}','{group_key(name)}')" for name in DEFAULT_GROUPS)
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 EVENT_COLUMNS = """
  id INTEGER PRIMARY KEY,
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS reminder_deliveries (
  retry_at INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(kind,subject_id,due,minutes)
 );
+{TASK_DM_SCHEMA}
 {{group_seed}}
 PRAGMA user_version={SCHEMA_VERSION};
 COMMIT;
@@ -147,8 +149,9 @@ COMMIT;
 
 
 class Database:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, statistics_path: Path | None = None):
         self.path = path
+        self.statistics_path = statistics_path or path.with_suffix(".profiles.sqlite3")
         self.lock = asyncio.Lock()
         self.conn = None
 
@@ -158,7 +161,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5, 6, 7, 8, SCHEMA_VERSION):
+            if version not in (0, 4, 5, 6, 7, 8, 9, SCHEMA_VERSION):
                 raise RuntimeError(
                     f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
                     f"Существующая база: {self.path} (версия {version})."
@@ -174,7 +177,7 @@ class Database:
                 await self.migrate_events()
             if version in (4, 5, 6, 7):
                 await self.migrate_notifications()
-            if 4 <= version < SCHEMA_VERSION:
+            if 4 <= version <= 8:
                 await self.migrate_task_assigners()
             seeds = ""
             if version == 0:
@@ -182,7 +185,24 @@ class Database:
                     f"INSERT INTO groups(name,name_key) VALUES {GROUP_SEEDS} "
                     "ON CONFLICT DO NOTHING;"
                 )
+            if self.path.resolve() == self.statistics_path.resolve():
+                raise ValueError("DATABASE_PATH и STATISTICS_DATABASE_PATH должны различаться.")
+            self.statistics_path.parent.mkdir(parents=True, exist_ok=True)
+            await self.conn.execute("ATTACH DATABASE ? AS profiles", (str(self.statistics_path),))
+            profile_version = (await self.conn.execute_fetchall("PRAGMA profiles.user_version"))[0][
+                0
+            ]
+            if profile_version not in (0, 1):
+                raise RuntimeError(f"Неизвестная версия базы профилей: {profile_version}.")
             await self.conn.executescript(SCHEMA.replace("{group_seed}", seeds))
+            await self.conn.executescript(PROFILE_SCHEMA)
+            await self.conn.execute(
+                "UPDATE profiles.jobs SET status='uncertain' WHERE status='sending'"
+            )
+            await self.conn.execute(
+                "UPDATE task_assignment_dm SET status='uncertain' WHERE status='sending'"
+            )
+            await self.conn.commit()
         except BaseException:
             await self.close()
             raise

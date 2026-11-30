@@ -6,6 +6,8 @@ from discord import app_commands
 from discord.ext import tasks
 
 from .commands import install_commands
+from .community import Community
+from .community_ui import CommunityButton
 from .db import Database
 from .domain import Planner
 from .notifications import Notifier
@@ -23,9 +25,10 @@ class EventBot(discord.Client):
         intents.guild_scheduled_events = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.config = config
-        self.db = Database(config.database_path)
+        self.db = Database(config.database_path, config.statistics_path)
         self.planner = Planner(self.db)
         self.roles = RoleSync(self)
+        self.community = Community(self)
         self.notifier = Notifier(self)
         self.tree = app_commands.CommandTree(self)
         self.last_reconcile = 0
@@ -34,19 +37,22 @@ class EventBot(discord.Client):
     async def setup_hook(self):
         await self.db.open()
         self.add_view(PublicPanel(self))
+        self.add_dynamic_items(CommunityButton)
         guild = discord.Object(id=self.config.guild_id)
         self.tree.copy_global_to(guild=guild)
         # Register only in the configured guild: instant updates, no global command exposure.
         await self.tree.sync(guild=guild)
         self.worker.start()
         self.notification_worker.start()
+        self.community_worker.start()
 
     async def close(self):
         import asyncio
 
-        for worker in (self.worker, self.notification_worker):
+        workers = (self.worker, self.notification_worker, self.community_worker)
+        for worker in workers:
             worker.cancel()
-        for worker in (self.worker, self.notification_worker):
+        for worker in workers:
             if worker.get_task():
                 try:
                     await worker.get_task()
@@ -112,4 +118,15 @@ class EventBot(discord.Client):
 
     @notification_worker.before_loop
     async def before_notifications(self):
+        await self.wait_until_ready()
+
+    @tasks.loop(seconds=20)
+    async def community_worker(self):
+        try:
+            await self.community.process()
+        except Exception:
+            log.exception("Community delivery cycle failed")
+
+    @community_worker.before_loop
+    async def before_community(self):
         await self.wait_until_ready()

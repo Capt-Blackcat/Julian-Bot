@@ -868,13 +868,14 @@ class EventActions(SafeView):
         embed = discord.Embed(
             title=f"Событие #{self.event_id} · {event['title']}"[:256],
             description=f"**{EVENT_STATES[event['state']]}**\n"
-            f"Ведут событие · {display_people(event, limit=8)}",
+            f"Ведут событие · {display_people(event, limit=8)}\n"
+            f"Явка · /событие завершить событие:{self.event_id}",
             color=0xA878FF,
         )
         self.clear_items()
         planning = ("draft", "planning", "ready")
         stages = (
-            ("draft", "planning", "ready", "live", "done")
+            ("draft", "planning", "ready", "live")
             if not event["discord_id"]
             else planning
             if event["state"] in planning

@@ -77,6 +77,10 @@ class NativeEvent:
         for user_id in self.user_ids:
             yield SimpleNamespace(id=user_id, bot=False)
 
+    async def edit(self, *, status, reason):
+        self.status = status
+        return self
+
 
 class Guild:
     def __init__(self, events):
@@ -95,6 +99,9 @@ class Guild:
 
     async def fetch_scheduled_events(self):
         return self.events
+
+    async def fetch_scheduled_event(self, event_id, *, with_counts):
+        return next(event for event in self.events if event.id == event_id)
 
     async def fetch_member(self, user_id):
         if user_id not in self.members:
@@ -175,6 +182,75 @@ async def test_event_deletion(db):
     await sync.reconcile()
     await sync.event_changed(event, deleted=True)
     assert not member.role_ids
+
+
+async def test_native_completion_checks_roster_and_never_penalizes_blocked_people(db):
+    live = NativeEvent(100, [42, 43, 44], status="active")
+    upcoming = NativeEvent(101, [43])
+    guild = Guild([live, upcoming])
+    player, also_interested, blocked = (guild.member(i) for i in (42, 43, 44))
+    sync = sync_for(db, guild)
+    await sync.attendance.reset(blocked.id, 1, 14, "Действующее ограничение")
+    await sync.reconcile()
+    assert player.role_ids == also_interested.role_ids == {2}
+    assert not blocked.role_ids
+    event_id = (await db.one("SELECT id FROM events WHERE discord_id=100"))["id"]
+    _, roster = await sync.preview_attendance(event_id)
+    assert roster == {player.id, also_interested.id}
+    with pytest.raises(UserError, match="Список записи изменился"):
+        await sync.complete_with_attendance(event_id, 1, {42}, set(), set())
+    assert live.status == discord.EventStatus.active
+    assert await sync.complete_with_attendance(event_id, 1, roster, {42}, set()) == (1, 1)
+    assert live.status == discord.EventStatus.completed
+    assert not player.role_ids and also_interested.role_ids == {2}
+    assert not await db.one("SELECT 1 FROM profiles.attendance WHERE user_id=44")
+    await sync.event_changed(live, deleted=True)
+    assert (await sync.bot.planner.event(event_id))["state"] == "done"
+    assert len(await db.rows("SELECT 1 FROM profiles.jobs WHERE kind='review_setup'")) == 1
+
+
+async def test_external_completion_freezes_roll_call_before_role_removal(db):
+    live = NativeEvent(100, [42], status="active")
+    guild = Guild([live])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    live.status = discord.EventStatus.completed
+    await sync.event_changed(live)
+    assert not member.role_ids and not await db.rows("SELECT 1 FROM interests")
+    assert await sync.attendance.roster(1) == {42}
+    assert not await db.rows("SELECT 1 FROM profiles.attendance")
+    assert await db.one("SELECT 1 FROM profiles.jobs WHERE kind='roll_call'")
+
+
+async def test_active_event_end_time_prompts_staff_even_without_discord_finish(db):
+    live = NativeEvent(100, [42], status="active")
+    guild = Guild([live])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    await db.write("UPDATE role_events SET ends=? WHERE id=100", (int(time.time()) - 1,))
+    await sync.expire()
+    await sync.expire()
+    assert not member.role_ids
+    assert await sync.attendance.roster(1) == {42}
+    jobs = await db.rows("SELECT kind FROM profiles.jobs WHERE kind!='interest_dm'")
+    assert jobs == [{"kind": "roll_call"}]
+    assert (await db.one("SELECT closed_at FROM profiles.event_closures"))["closed_at"] is None
+
+
+async def test_interest_click_while_blocked_creates_private_notice_without_role(db):
+    upcoming = NativeEvent(100)
+    guild = Guild([upcoming])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.attendance.reset(member.id, 1, 14, "Действующее ограничение")
+    await sync.reconcile()
+    await sync.delta(upcoming, member.id, True)
+    await sync.delta(upcoming, member.id, True)
+    assert not member.calls
+    notices = await db.rows("SELECT data FROM profiles.jobs WHERE kind='interest_dm'")
+    assert len(notices) == 1 and json.loads(notices[0]["data"])["blocked_until"]
 
 
 async def test_restart_removes_stale_untracked_roles(db):

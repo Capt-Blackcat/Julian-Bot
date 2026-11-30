@@ -204,9 +204,17 @@ async def update_task_assignees(conn, task_id, previous, people, actor):
             "DELETE FROM task_assignees WHERE task_id=? AND user_id=?",
             [(task_id, user_id) for user_id in removed],
         )
+        await conn.executemany(
+            "DELETE FROM task_assignment_dm WHERE task_id=? AND user_id=?",
+            [(task_id, user_id) for user_id in removed],
+        )
     if added:
         await conn.executemany(
             "INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(?,?,?)",
+            [(task_id, user_id, actor) for user_id in added],
+        )
+        await conn.executemany(
+            "INSERT INTO task_assignment_dm(task_id,user_id,actor_id) VALUES(?,?,?)",
             [(task_id, user_id, actor) for user_id in added],
         )
 
@@ -863,8 +871,8 @@ class Planner:
             ):
                 return None
             old = await fetch_one(conn, "SELECT * FROM events WHERE discord_id=?", (native["id"],))
-            if old and old["state"] == "canceled":
-                # Keep local planning edits once the linked Discord event is terminal.
+            if old and old["state"] in ("canceled", "done"):
+                # Terminal native events can still emit a delete after completion.
                 return old["id"]
             stage = states[native["status"]]
             if (

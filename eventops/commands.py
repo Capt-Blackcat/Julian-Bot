@@ -3,6 +3,7 @@ from datetime import datetime
 import discord
 from discord import app_commands
 
+from .community_commands import install_community_commands
 from .domain import TASK_STATES, UserError, audit, group_key
 from .help import HelpView
 from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
@@ -462,11 +463,25 @@ def install_commands(bot):
             "SELECT count(*) AS total FROM event_announcements "
             "WHERE status IN ('sending','uncertain')"
         )
+        community = await bot.db.one("SELECT * FROM profiles.settings WHERE id=1")
+        delivery = await bot.db.one(
+            "SELECT count(*) FILTER(WHERE status='queued') AS queued, "
+            "count(*) FILTER(WHERE status='uncertain') AS uncertain "
+            "FROM profiles.jobs"
+        )
+        setup = (
+            f"Роль <@&{community['restriction_role']}> · Отзывы <#{community['feedback_channel']}>"
+            if community
+            else "владелец сервера может подключить через /сервис сообщество"
+        )
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
             f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:900]}\n"
             f"Посты в очереди · {pending['total']}. Без подтверждения · {unconfirmed['total']}\n"
-            f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}",
+            f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}\n"
+            f"Сообщество · {setup}\n"
+            f"Сообщения сообщества в очереди · {delivery['queued']}, "
+            f"без подтверждения · {delivery['uncertain']}",
             ephemeral=True,
         )
 
@@ -499,6 +514,8 @@ def install_commands(bot):
 
     for command_group in (calendar, event, task, journal, service, group, remind):
         bot.tree.add_command(command_group)
+
+    install_community_commands(bot, event, service)
 
     @bot.tree.error
     async def on_error(interaction, error):
