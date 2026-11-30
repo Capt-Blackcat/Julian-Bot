@@ -127,6 +127,8 @@ def datetime_input(value, tz):
 
 def parse_event_datetime(value, tz, *, end=False, default_day=None):
     value = value.strip()
+    if value in ("", "-"):
+        return None
     if default_day and ":" in value and not any(char in value for char in ". T"):
         value = f"{default_day} {value}"
     day, _, clock = value.partition(" ")
@@ -149,6 +151,8 @@ def parse_deadline(value, tz):
 
 
 def interval(row, tz):
+    if row["starts"] is None:
+        return "Без расписания"
     start = stamp(row["starts"], tz)
     if row.get("open_end"):
         return start
@@ -164,6 +168,8 @@ def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
         dates = interval(row, tz)
         if private:
             owner = display_people(row, limit=2)
+            if row.get("deadline") is not None:
+                dates += f" · срок до {stamp(row['deadline'], tz)}"
             lines.append(
                 f"**#{row['id']} · {escaped(row['title'])[:185]}**\n"
                 f"{dates}\n{escaped(row['group_name'])[:85]} · {EVENT_STATES[row['state']]}"
@@ -553,9 +559,13 @@ class TaskView(SafeView):
         embed = discord.Embed(title=f"#{event['id']} · {event['title']}"[:256], color=0xA878FF)
         done = sum(r["state"] == "done" for r in self.rows)
         blocked = sum(r["state"] == "blocked" for r in self.rows)
+        tz = self.bot.config.timezone
+        schedule = interval(event, tz)
+        if event["deadline"] is not None:
+            schedule += f"\nДедлайн · {stamp(event['deadline'], tz)}"
         embed.description = (
             f"{escaped(event['group_name'])} · {EVENT_STATES[event['state']]}\n"
-            f"{interval(event, self.bot.config.timezone)}\n"
+            f"{schedule}\n"
             f"Ведут событие · {display_people(event, limit=4)}\n"
             f"✅ {done}/{len(self.rows)} · ⛔ {blocked}"
         )
@@ -715,6 +725,16 @@ class TaskView(SafeView):
 
         edit_event.callback = edit
         self.add_item(edit_event)
+        deadline = discord.ui.Button(label="Дедлайн события", row=4)
+
+        async def edit_deadline(interaction):
+            current = await self.bot.planner.event(self.event_id)
+            if not current:
+                raise UserError("Событие уже в архиве.")
+            await interaction.response.send_modal(EventDeadlineModal(self, current["deadline"]))
+
+        deadline.callback = edit_deadline
+        self.add_item(deadline)
         if event["discord_id"] and event["state"] != "canceled":
             self.add_item(
                 discord.ui.Button(
@@ -723,7 +743,7 @@ class TaskView(SafeView):
                     row=4,
                 )
             )
-        else:
+        elif event["starts"] is not None:
             label = "Повторить анонс" if event["discord_id"] else "Опубликовать в Discord"
             publish = discord.ui.Button(label=label, row=4)
 
@@ -749,7 +769,7 @@ class EventFieldsModal(discord.ui.Modal):
         self.initial = {
             "title": event["title"],
             "description": event["description"],
-            "starts": datetime_input(event["starts"], tz),
+            "starts": datetime_input(event["starts"], tz) if event["starts"] is not None else "",
             "ends": "" if event["open_end"] else datetime_input(event["ends"], tz),
             "group_name": event["group_name"],
         }
@@ -757,7 +777,7 @@ class EventFieldsModal(discord.ui.Modal):
         for key, label, limit, required, hint in (
             ("title", "Название", EVENT_TITLE_LIMIT, True, None),
             ("description", "Описание", EVENT_DESCRIPTION_LIMIT, False, None),
-            ("starts", "Начало", 40, True, "Например, 20.4 19:00"),
+            ("starts", "Начало", 40, False, "Например, 20.4 19:00. Пусто — без расписания."),
             ("ends", "Окончание", 40, False, "Пусто — без окончания. Пример: 21.4 01:00"),
             ("group_name", "Группа в календаре", 60, True, None),
         ):
@@ -782,16 +802,43 @@ class EventFieldsModal(discord.ui.Modal):
             value = str(field).strip()
             if value != self.initial[key]:
                 if key in ("starts", "ends"):
-                    value = (
-                        None
-                        if key == "ends" and value in ("", "-")
-                        else parse_event_datetime(value, bot.config.timezone, end=key == "ends")
-                    )
+                    value = parse_event_datetime(value, bot.config.timezone, end=key == "ends")
                 changes[key] = value
         await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
         if changes:
             await bot.roles.edit_calendar_event(card.event_id, interaction.user.id, **changes)
         await refresh_card(card, interaction, "Событие обновлено." if changes else "Без правок.")
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class EventDeadlineModal(discord.ui.Modal, title="Дедлайн события"):
+    def __init__(self, card, deadline):
+        super().__init__(timeout=600)
+        self.card = card
+        tz = card.bot.config.timezone
+        self.due = discord.ui.TextInput(
+            default=datetime_input(deadline, tz) if deadline is not None else None,
+            placeholder="Например, 20.4 или 20.4 19:00",
+            required=False,
+            max_length=40,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Срок выполнения",
+                description="Дата без времени означает до 23:59. Пустое поле снимает дедлайн.",
+                component=self.due,
+            )
+        )
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        deadline = parse_deadline(str(self.due), card.bot.config.timezone)
+        await interaction.response.defer()
+        await card.bot.planner.edit_event(card.event_id, interaction.user.id, deadline=deadline)
+        await refresh_card(card, interaction, "Дедлайн обновлён.")
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
@@ -1000,7 +1047,11 @@ def add_event_picker(view, rows):
             discord.SelectOption(
                 label=r["title"][:100],
                 value=str(r["id"]),
-                description=f"#{r['id']} · {stamp(r['starts'], view.bot.config.timezone)}",
+                description=(
+                    f"#{r['id']} · {stamp(r['starts'], view.bot.config.timezone)}"
+                    if r["starts"] is not None
+                    else f"#{r['id']} · Без расписания"
+                ),
             )
             for r in rows
         ],

@@ -14,24 +14,31 @@ CREATE TABLE IF NOT EXISTS event_publish_defaults (
 )
 """
 
+EVENT_COLUMNS = """
+ id INTEGER PRIMARY KEY,
+ title TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
+ group_name TEXT NOT NULL DEFAULT 'Общее',
+ starts INTEGER,
+ ends INTEGER,
+ deadline INTEGER,
+ state TEXT NOT NULL DEFAULT 'planning'
+   CHECK(state IN ('draft','planning','ready','live','done','canceled')),
+ owner_id INTEGER,
+ discord_id INTEGER UNIQUE,
+ open_end INTEGER NOT NULL DEFAULT 0,
+ archived INTEGER NOT NULL DEFAULT 0,
+ CHECK((starts IS NULL AND ends IS NULL AND open_end=1)
+    OR (starts IS NOT NULL AND ends IS NOT NULL AND ends > starts))
+"""
+
 SCHEMA = f"""
 PRAGMA foreign_keys=ON;
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS events (
- id INTEGER PRIMARY KEY,
- title TEXT NOT NULL,
- description TEXT NOT NULL DEFAULT '',
- group_name TEXT NOT NULL DEFAULT 'Общее',
- starts INTEGER NOT NULL,
- ends INTEGER NOT NULL CHECK(ends > starts),
- state TEXT NOT NULL DEFAULT 'planning'
-   CHECK(state IN ('draft','planning','ready','live','done','canceled')),
- owner_id INTEGER,
- discord_id INTEGER UNIQUE,
- open_end INTEGER NOT NULL DEFAULT 0,
- archived INTEGER NOT NULL DEFAULT 0
+ {EVENT_COLUMNS}
 );
 CREATE INDEX IF NOT EXISTS events_dates ON events(archived, starts, ends);
 CREATE TABLE IF NOT EXISTS superseded_events (
@@ -90,7 +97,7 @@ CREATE TABLE IF NOT EXISTS panels (
  ends INTEGER
 );
 {PUBLISH_DEFAULTS_TABLE};
-PRAGMA user_version=5;
+PRAGMA user_version=6;
 COMMIT;
 """
 
@@ -107,7 +114,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5):
+            if version not in (0, 4, 5, 6):
                 raise RuntimeError(
                     f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
                     f"Существующая база: {self.path} (версия {version})."
@@ -119,18 +126,39 @@ class Database:
                 )
                 if tables:
                     raise RuntimeError(f"Укажи новый DATABASE_PATH в .env: {self.path}.")
-            if version == 4:
-                async with self.transaction() as conn:
-                    if (await conn.execute_fetchall("PRAGMA user_version"))[0][0] == 4:
-                        await conn.execute(
-                            "ALTER TABLE events ADD COLUMN description TEXT NOT NULL DEFAULT ''"
-                        )
-                        await conn.execute(PUBLISH_DEFAULTS_TABLE)
-                        await conn.execute("PRAGMA user_version=5")
+            if version in (4, 5):
+                await self.migrate_events()
             await self.conn.executescript(SCHEMA)
         except BaseException:
             await self.close()
             raise
+
+    async def migrate_events(self):
+        # Keep child tables and event IDs while replacing the old NOT NULL columns.
+        await self.conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            async with self.transaction() as conn:
+                version = (await conn.execute_fetchall("PRAGMA user_version"))[0][0]
+                if version == 6:
+                    return
+                description = "description" if version == 5 else "''"
+                fields = (
+                    "id,title,group_name,starts,ends,state,owner_id,discord_id,open_end,archived"
+                )
+                await conn.execute(f"CREATE TABLE events_v6 ({EVENT_COLUMNS})")
+                await conn.execute(
+                    f"INSERT INTO events_v6({fields},description) "
+                    f"SELECT {fields},{description} FROM events"
+                )
+                await conn.execute("DROP TABLE events")
+                await conn.execute("ALTER TABLE events_v6 RENAME TO events")
+                await conn.execute("CREATE INDEX events_dates ON events(archived, starts, ends)")
+                violations = await conn.execute_fetchall("PRAGMA foreign_key_check")
+                if violations:
+                    raise RuntimeError("Нарушены связи в базе. Обновление отменено.")
+                await conn.execute("PRAGMA user_version=6")
+        finally:
+            await self.conn.execute("PRAGMA foreign_keys=ON")
 
     async def close(self):
         if self.conn:

@@ -43,7 +43,7 @@ Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exac
 
 Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
 
-Task and event assignees are stored in separate association tables. Schema version 5 adds event descriptions and announcement defaults, with an atomic upgrade from schema version 4. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry. Earlier blocker changes remain visible in the Problems filter.
+Task and event assignees are stored in separate association tables. Schema version 6 supports an optional event schedule and a separate deadline, with an atomic upgrade from versions 4 and 5. Unscheduled projects appear in the event list and search. Native announcements require a scheduled start. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry.
 
 ## Information boundaries
 

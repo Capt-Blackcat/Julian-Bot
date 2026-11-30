@@ -267,6 +267,8 @@ class RoleSync:
                 if "description" in fields:
                     patch["description"] = fields["description"] or None
                 if "starts" in fields:
+                    if fields["starts"] is None:
+                        raise UserError("У опубликованного события Discord должно быть начало.")
                     if native.status != discord.EventStatus.scheduled:
                         raise UserError("Уже нельзя перенести начало запущенного события.")
                     if fields["starts"] <= time.time():
@@ -297,7 +299,12 @@ class RoleSync:
                 if exc.status >= 500:
                     self.requested = True
                 raise event_request_error(exc) from exc
-            await self.bot.planner.sync_native(native_data(native), actor=actor, group_name=group)
+            await self.bot.planner.sync_native(
+                native_data(native),
+                actor=actor,
+                group_name=group,
+                deadline=changes.get("deadline", ...),
+            )
             if patch:
                 self.requested = True
 
@@ -315,6 +322,8 @@ class RoleSync:
                 raise UserError("Это событие уже связано с нативным событием Discord.")
             if replaced_id is None and event["state"] not in ("planning", "ready"):
                 raise UserError("Для анонса переведи событие в подготовку или готово.")
+            if event["starts"] is None:
+                raise UserError("Для анонса укажи дату и время начала в карточке события.")
             if event["starts"] <= time.time():
                 raise UserError("Для анонса начало должно быть в будущем.")
             title = clean(event["title"], DISCORD_EVENT_TITLE_LIMIT, "Название события Discord")

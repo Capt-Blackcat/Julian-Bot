@@ -9,7 +9,7 @@ import pytest
 from discord.app_commands.namespace import ResolveKey
 
 from eventops.commands import install_commands
-from eventops.domain import assignee_ids
+from eventops.domain import UserError, assignee_ids
 from eventops.roles import RoleSync
 from eventops.ui import AuditView, EventsView, MonthView, TaskSettings, TaskView
 
@@ -495,6 +495,38 @@ async def test_calendar_panel_and_month_are_private(task_ui):
     interaction.user.roles = []
     assert not await launcher.interaction_check(interaction)
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
+    await client.close()
+
+
+@pytest.mark.parametrize("schedule", [{}, {"дата": "-", "время": "-"}])
+async def test_internal_event_without_schedule_accepts_deadline_later(task_ui, planner, schedule):
+    view, interaction, _, _ = task_ui
+    client = discord.Client(intents=discord.Intents.none())
+    bot = view.bot
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    events = bot.tree.get_command("событие")
+    await events.get_command("добавить").callback(interaction, название="Джулиан", **schedule)
+    card = interaction.followup.send.await_args.kwargs["view"]
+    event = await planner.event(card.event_id)
+    assert event["starts"] is event["ends"] is event["deadline"] is None
+    assert "Без расписания" in interaction.followup.send.await_args.kwargs["embed"].description
+    assert "Джулиан" in (await EventsView(bot, 42, "").render()).description
+    with pytest.raises(UserError, match="дату и время начала"):
+        await bot.roles.announce(card.event_id, None, 42)
+
+    modal = await open_form(card, interaction, "Дедлайн события")
+    await submit_fields(modal, interaction, [{"value": "2030-04-21"}])
+    result = await planner.event(card.event_id)
+    due = datetime.fromtimestamp(result["deadline"], ZoneInfo("UTC"))
+    assert (due.hour, due.minute) == (23, 59)
+    assert result["starts"] is None
+    edit = events.get_command("изменить")
+    await edit.callback(interaction, событие=card.event_id, начало="2030-04-20 19:00")
+    assert (await planner.event(card.event_id))["starts"] is not None
+    await edit.callback(interaction, событие=card.event_id, начало="-", дедлайн="-")
+    result = await planner.event(card.event_id)
+    assert result["starts"] is result["ends"] is result["deadline"] is None
     await client.close()
 
 

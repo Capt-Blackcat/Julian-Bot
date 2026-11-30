@@ -57,7 +57,7 @@ async def test_v4_event_records_are_editable_after_upgrade(tmp_path):
         assert event["title"] == "Old" and event["description"] == ""
         await planner.edit_event(5, 42, description="Добавили описание")
         await planner.set_announcement_defaults(channel_id=99, duration=120)
-        assert (await database.one("PRAGMA user_version"))["user_version"] == 5
+        assert (await database.one("PRAGMA user_version"))["user_version"] == 6
     finally:
         await database.close()
     await database.open()

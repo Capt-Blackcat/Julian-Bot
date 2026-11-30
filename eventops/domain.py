@@ -99,10 +99,16 @@ def changed_event_details(event, changes):
     if "starts" in changes or "ends" in changes:
         start = changes.get("starts", event["starts"])
         end = changes.get("ends", None if event["open_end"] else event["ends"])
+        if start is None:
+            if changes.get("ends") is not None:
+                raise UserError("Чтобы указать окончание, сначала задай начало.")
+            end = None
         if end is not None and end <= start:
             raise UserError("Конец события должен быть позже начала.")
         details.update(
-            starts=start, ends=end if end is not None else start + 1, open_end=int(end is None)
+            starts=start,
+            ends=end if end is not None or start is None else start + 1,
+            open_end=int(end is None),
         )
     return {key: value for key, value in details.items() if value != event[key]}
 
@@ -213,19 +219,44 @@ class Planner:
         self.db = db
 
     async def create_event(
-        self, title, starts, ends, group, owner, actor, *, open_end=False, description=""
+        self,
+        title,
+        starts,
+        ends,
+        group,
+        owner,
+        actor,
+        *,
+        open_end=False,
+        description="",
+        deadline=None,
     ):
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
         group = clean(group, 60, "Группа")
         description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание", optional=True)
         people = normalize_people(owner)
-        if ends <= starts:
+        if starts is None:
+            if ends is not None:
+                raise UserError("Чтобы указать окончание, сначала задай начало.")
+            open_end = True
+        elif ends is None:
+            ends, open_end = starts + 1, True
+        elif ends <= starts:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO events(title,description,starts,ends,group_name,owner_id,open_end) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (title, description, starts, ends, group, next(iter(people), None), int(open_end)),
+                "INSERT INTO events(title,description,starts,ends,group_name,owner_id,open_end,"
+                "deadline) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    title,
+                    description,
+                    starts,
+                    ends,
+                    group,
+                    next(iter(people), None),
+                    int(open_end),
+                    deadline,
+                ),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
             await audit(
@@ -238,6 +269,7 @@ class Planner:
                     "description": description,
                     "starts": starts,
                     "ends": ends,
+                    "deadline": deadline,
                     "group_name": group,
                     "assignees": people,
                 },
@@ -247,7 +279,7 @@ class Planner:
     async def edit_event(self, event_id, actor, *, assignees=..., **changes):
         if assignees is not ...:
             changes["owner_id"] = assignees
-        allowed = {*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state"}
+        allowed = {*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state", "deadline"}
         if not changes or set(changes) - allowed:
             raise UserError("Не указаны допустимые изменения.")
         async with self.db.transaction() as conn:
@@ -273,6 +305,7 @@ class Planner:
                 raise UserError("Данные связанного события нужно обновить одновременно в Discord.")
             new = old | changed_event_details(old, changes)
             new["state"] = state
+            new["deadline"] = changes.get("deadline", old["deadline"])
             if "group_name" in changes:
                 new["group_name"] = clean(changes["group_name"], 60, "Группа")
             people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
@@ -289,7 +322,14 @@ class Planner:
                     raise UserError(
                         f"Сначала закрой задачу #{pending['id']} и остальные открытые задачи."
                     )
-            fields = (*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state", "open_end")
+            fields = (
+                *NATIVE_EVENT_FIELDS,
+                "group_name",
+                "owner_id",
+                "state",
+                "open_end",
+                "deadline",
+            )
             detail = {
                 k: {"was": old[k], "now": new[k]}
                 for k in fields
@@ -303,7 +343,7 @@ class Planner:
             if detail:
                 await conn.execute(
                     "UPDATE events SET title=?,description=?,starts=?,ends=?,group_name=?,"
-                    "owner_id=?,state=?,open_end=? WHERE id=?",
+                    "owner_id=?,state=?,open_end=?,deadline=? WHERE id=?",
                     tuple(new[k] for k in fields) + (event_id,),
                 )
                 await audit(conn, event_id, actor, "event.edit", detail)
@@ -370,7 +410,9 @@ class Planner:
 
     async def all_events(self):
         return await self.db.rows(
-            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 ORDER BY starts,id"
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 "
+            "ORDER BY starts IS NOT NULL, CASE WHEN starts IS NULL THEN deadline IS NULL END,"
+            "COALESCE(starts,deadline),id"
         )
 
     async def event(self, event_id):
@@ -625,7 +667,7 @@ class Planner:
             (user_id,),
         )
 
-    async def sync_native(self, native, *, actor=None, group_name=None):
+    async def sync_native(self, native, *, actor=None, group_name=None, deadline=...):
         """Import/update native event metadata; never resurrect archived planner entries."""
         states = {
             "scheduled": "planning",
@@ -659,6 +701,7 @@ class Planner:
             }
             if old:
                 values["group_name"] = old["group_name"] if group_name is None else group_name
+                values["deadline"] = old["deadline"] if deadline is ... else deadline
                 changes = {
                     key: {"was": old[key], "now": value}
                     for key, value in values.items()
@@ -667,7 +710,7 @@ class Planner:
                 if changes:
                     await conn.execute(
                         "UPDATE events SET title=?,description=?,starts=?,ends=?,state=?,"
-                        "open_end=?,group_name=? WHERE id=?",
+                        "open_end=?,group_name=?,deadline=? WHERE id=?",
                         (*values.values(), old["id"]),
                     )
                     await audit(

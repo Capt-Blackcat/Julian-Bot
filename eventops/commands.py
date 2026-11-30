@@ -96,39 +96,43 @@ def install_commands(bot):
 
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
-        дата="Например 20.4 или 2027-04-20",
-        время="Начало, например 19:00",
+        дата="Например 20.4. Для внутреннего проекта оставь пустым.",
+        время="Начало, например 19:00. Для внутреннего проекта оставь пустым.",
         конец="Например 22:00 или 21.4 01:00. Пусто — без окончания",
         описание="Описание из календаря перейдёт в Discord при публикации",
+        дедлайн="Срок выполнения, например 21.4 или 21.4 19:00",
     )
     async def add_event(
         interaction: discord.Interaction,
         название: str,
-        дата: str,
-        время: str,
+        дата: str | None = None,
+        время: str | None = None,
         конец: str | None = None,
         группа: str = "Общее",
         описание: str | None = None,
+        дедлайн: str | None = None,
     ):
         await privileged(bot, interaction)
         tz = bot.config.timezone
-        start = parse_event_datetime(f"{дата.strip()} {время.strip()}", tz)
-        end = (
-            parse_event_datetime(
-                конец, tz, end=True, default_day=datetime.fromtimestamp(start, tz).date()
-            )
-            if конец
-            else None
+        day, clock = (
+            value.strip() if value and value.strip() != "-" else "" for value in (дата, время)
         )
+        if bool(day) != bool(clock):
+            raise UserError(
+                "Для начала нужны и дата, и время. Если нужен только срок, укажи дедлайн."
+            )
+        start = parse_event_datetime(f"{day} {clock}", tz)
+        start_day = datetime.fromtimestamp(start, tz).date() if start is not None else None
+        end = parse_event_datetime(конец or "", tz, end=True, default_day=start_day)
         eid = await bot.planner.create_event(
             название,
             start,
-            end if end is not None else start + 1,
+            end,
             группа,
             interaction.user.id,
             interaction.user.id,
-            open_end=end is None,
             description=описание or "",
+            deadline=parse_deadline(дедлайн or "", tz),
         )
         await send_tasks(bot, interaction, eid)
 
@@ -137,9 +141,10 @@ def install_commands(bot):
     )
     @app_commands.describe(
         событие="Номер из карточки. Если поля правки пустые, откроется форма.",
-        начало="Дата и время, например 20.4 19:00",
+        начало="Дата и время, например 20.4 19:00. Введи - для снятия расписания",
         конец="Например 21.4 01:00. Введи - для снятия окончания",
         описание="Введи - для очистки описания при правке командой",
+        дедлайн="Срок выполнения. Введи - для снятия дедлайна",
     )
     async def edit_event(
         interaction: discord.Interaction,
@@ -149,6 +154,7 @@ def install_commands(bot):
         конец: str | None = None,
         группа: str | None = None,
         описание: str | None = None,
+        дедлайн: str | None = None,
     ):
         require_organizer(bot, interaction)
         changes = {}
@@ -157,15 +163,13 @@ def install_commands(bot):
         if начало is not None:
             changes["starts"] = parse_event_datetime(начало, bot.config.timezone)
         if конец is not None:
-            changes["ends"] = (
-                None
-                if конец.strip() == "-"
-                else parse_event_datetime(конец, bot.config.timezone, end=True)
-            )
+            changes["ends"] = parse_event_datetime(конец, bot.config.timezone, end=True)
         if группа is not None:
             changes["group_name"] = группа
         if описание is not None:
             changes["description"] = "" if описание.strip() == "-" else описание
+        if дедлайн is not None:
+            changes["deadline"] = parse_deadline(дедлайн, bot.config.timezone)
         if not changes:
             current = await bot.planner.event(событие)
             if not current:
