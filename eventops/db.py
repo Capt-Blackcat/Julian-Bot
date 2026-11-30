@@ -4,7 +4,17 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA = """
+PUBLISH_DEFAULTS_TABLE = """
+CREATE TABLE IF NOT EXISTS event_publish_defaults (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ voice_channel_id INTEGER,
+ location TEXT,
+ duration_minutes INTEGER CHECK(duration_minutes > 0),
+ CHECK(voice_channel_id IS NULL OR location IS NULL)
+)
+"""
+
+SCHEMA = f"""
 PRAGMA foreign_keys=ON;
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
@@ -12,6 +22,7 @@ BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY,
  title TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
  group_name TEXT NOT NULL DEFAULT 'Общее',
  starts INTEGER NOT NULL,
  ends INTEGER NOT NULL CHECK(ends > starts),
@@ -75,7 +86,8 @@ CREATE TABLE IF NOT EXISTS panels (
  starts INTEGER,
  ends INTEGER
 );
-PRAGMA user_version=4;
+{PUBLISH_DEFAULTS_TABLE};
+PRAGMA user_version=5;
 COMMIT;
 """
 
@@ -92,18 +104,26 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
+            if version not in (0, 4, 5):
+                raise RuntimeError(
+                    f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
+                    f"Существующая база: {self.path} (версия {version})."
+                )
             if version == 0:
                 tables = await self.conn.execute_fetchall(
                     "SELECT name FROM sqlite_master WHERE type='table' "
                     "AND name NOT LIKE 'sqlite_%' LIMIT 1"
                 )
-            else:
-                tables = []
-            if version not in (0, 4) or tables:
-                raise RuntimeError(
-                    f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
-                    f"Существующая база: {self.path} (версия {version})."
-                )
+                if tables:
+                    raise RuntimeError(f"Укажи новый DATABASE_PATH в .env: {self.path}.")
+            if version == 4:
+                async with self.transaction() as conn:
+                    if (await conn.execute_fetchall("PRAGMA user_version"))[0][0] == 4:
+                        await conn.execute(
+                            "ALTER TABLE events ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                        )
+                        await conn.execute(PUBLISH_DEFAULTS_TABLE)
+                        await conn.execute("PRAGMA user_version=5")
             await self.conn.executescript(SCHEMA)
         except BaseException:
             await self.close()

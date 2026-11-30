@@ -8,10 +8,10 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 
 - Grants the **existing** configured event role when a human subscribes to a native Discord scheduled event. Removes it after unsubscribe, completion, cancellation, deletion, or an explicit scheduled end. Keeps the role while **any other eligible subscription** remains.
 - Reconciles all subscriptions and actual role holders on startup, reconnect and every 10 minutes. Processes normal gateway changes immediately; explicit end times are checked every 30 seconds. Failed REST reads never overwrite the previous subscription snapshot.
-- Imports existing native events automatically. Internal calendar events can be announced as native external events without losing their checklist or history.
+- Imports existing native events automatically. Organizers can edit an event in its checklist and publish it as a native voice or external event with an uploaded cover. Linked edits update the same Discord event. Venue and duration can default to saved settings.
 - Opens an organizer-only monthly grid, event search, and task lists by assignee. Shared cards contain only an entry button.
 - Supports multiple assignees per event or task, up to four levels of subtasks, descriptions, deadlines, and prerequisites. Task settings put editable fields, links, status and the task journal on one card. Notes and blockers can be sent to a chosen Discord channel with specific mentions.
-- Provides a complete guide in Discord through `/помощь` and `/help`.
+- Provides a complete organizer guide through `/помощь` and `/help`. Both show an access notice for other members.
 - Stores shared calendar cards and data across restarts. Refreshes changed cards within 30 seconds and avoids unchanged message edits.
 
 ## Run locally
@@ -58,7 +58,9 @@ Invite with `bot` and `applications.commands` scopes, **Server Install**, and th
 | Embed Links | Render cards |
 | Read Message History | Operate on existing calendar messages |
 | Manage Roles | Add/remove the configured event role |
-| Create Events | Optional: `/событие анонсировать` |
+| Create Events | Publish a native event and edit events Julian created |
+| Connect | Publish or edit an event in the selected voice channel |
+| Manage Events | Edit native events created by other members |
 
 Do **not** grant Administrator. Put the bot's highest role **above “Ивентовый”**. The existing event role must be a dedicated normal role, not `@everyone`, a managed role or the organizer role. Its membership is controlled by this bot: manual assignments without subscriptions are removed during reconciliation.
 
@@ -73,7 +75,7 @@ Set `GUILD_ID`, `EVENT_ROLE_ID`, `ORGANIZER_ROLE_ID` by ID, not by name. Adminis
 | `EVENT_ROLE_ID` | Existing “Ивентовый” role |
 | `ORGANIZER_ROLE_ID` | Existing organizer role |
 | `TIMEZONE` | Default `Europe/Moscow`; stored timestamps use UTC |
-| `DATABASE_PATH` | Default `data/julian-1.4.sqlite3` |
+| `DATABASE_PATH` | Default `data/julian-1.5.sqlite3` |
 | `RECONCILE_SECONDS` | Default `600`, minimum `60` |
 
 Only guild-scoped slash commands are registered. Deploy this as a separate bot application; syncing replaces the configured guild's command set for that application.
@@ -82,7 +84,7 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Version 1.4 starts with a fresh database. To run it with an existing installation, set `DATABASE_PATH=data/julian-1.4.sqlite3` in `.env`. Julian will import the events currently on Discord after startup.
+Version 1.5 can open a fresh database or upgrade an existing version 1.4 SQLite database in place. With a fresh database, Julian imports the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
 

@@ -7,9 +7,17 @@ from datetime import UTC, datetime
 
 import discord
 
-from .domain import UserError, audit, clean, require_event
+from .domain import (
+    NATIVE_EVENT_FIELDS,
+    UserError,
+    audit,
+    changed_event_details,
+    clean,
+    require_event,
+)
 
 log = logging.getLogger(__name__)
+DISCORD_EVENT_TITLE_LIMIT = 100
 
 
 def native_data(event):
@@ -17,6 +25,7 @@ def native_data(event):
     return {
         "id": event.id,
         "title": event.name,
+        "description": event.description or "",
         "starts": start,
         "ends": int(event.end_time.timestamp()) if event.end_time else start + 1,
         "status": event.status.name,
@@ -26,6 +35,19 @@ def native_data(event):
 
 def eligible(status, ends, now=None):
     return status in ("scheduled", "active") and (ends is None or ends > (now or time.time()))
+
+
+def event_request_error(exc):
+    if isinstance(exc, discord.NotFound):
+        return UserError("Discord больше не находит событие или его канал.")
+    if isinstance(exc, discord.Forbidden):
+        return UserError(
+            "Discord не дал Julian права на событие. Проверь права на события, "
+            "а для голосового канала — доступ и подключение."
+        )
+    if 400 <= exc.status < 500:
+        return UserError(f"Discord отклонил запрос: {exc.text[:500]}")
+    return UserError("Discord не подтвердил операцию. Проверь список событий перед повтором.")
 
 
 class RoleSync:
@@ -216,8 +238,74 @@ class RoleSync:
                 self.failed(exc)
                 return False
 
-    async def announce(self, event_id, location, actor):
-        location = clean(location, 100, "Место или ссылка")
+    def announcement_guild(self):
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if not guild or guild.unavailable:
+            raise UserError("Julian пока не видит сервер. Попробуй ещё раз после подключения.")
+        return guild
+
+    async def edit_calendar_event(self, event_id, actor, **changes):
+        async with self.lock:
+            event = await self.bot.planner.event(event_id)
+            if not event:
+                raise UserError("Событие не найдено или архивировано.")
+            if not event["discord_id"] or not set(changes).intersection(NATIVE_EVENT_FIELDS):
+                await self.bot.planner.edit_event(event_id, actor, **changes)
+                self.bot.dirty = True
+                return
+
+            group = clean(changes["group_name"], 60, "Группа") if "group_name" in changes else None
+            guild = self.announcement_guild()
+            try:
+                native = await guild.fetch_scheduled_event(event["discord_id"], with_counts=False)
+                original = native_data(native)
+                fields = changed_event_details(original, changes)
+                patch = {}
+                if "title" in fields:
+                    patch["name"] = clean(fields["title"], DISCORD_EVENT_TITLE_LIMIT, "Название")
+                if "description" in fields:
+                    patch["description"] = fields["description"] or None
+                if "starts" in fields:
+                    if native.status != discord.EventStatus.scheduled:
+                        raise UserError("Уже нельзя перенести начало запущенного события.")
+                    if fields["starts"] <= time.time():
+                        raise UserError("Новое начало события Discord должно быть в будущем.")
+                    patch["start_time"] = datetime.fromtimestamp(fields["starts"], UTC)
+                old_end = None if original["open_end"] else original["ends"]
+                end = (
+                    None
+                    if fields.get("open_end", original["open_end"])
+                    else fields.get("ends", original["ends"])
+                )
+                if end != old_end:
+                    if end is None and native.entity_type == discord.EntityType.external:
+                        raise UserError("Для внешнего события Discord нужен конец.")
+                    patch["end_time"] = (
+                        datetime.fromtimestamp(end, UTC) if end is not None else None
+                    )
+                if patch:
+                    if native.status in (
+                        discord.EventStatus.completed,
+                        discord.EventStatus.canceled,
+                    ):
+                        raise UserError("Событие в Discord уже закрыто.")
+                    native = await native.edit(
+                        **patch, reason=f"Изменение события #{event_id}; организатор {actor}"
+                    )
+            except discord.HTTPException as exc:
+                if exc.status >= 500:
+                    self.requested = True
+                raise event_request_error(exc) from exc
+            await self.bot.planner.sync_native(native_data(native), actor=actor, group_name=group)
+            self.bot.dirty = True
+            if patch:
+                self.requested = True
+
+    async def announce(self, event_id, location, actor, *, channel_id=None, image=None):
+        if channel_id is not None and location is not None:
+            raise UserError("Выбери голосовой канал или внешнее место.")
+        if location is not None:
+            location = clean(location, 100, "Место или ссылка")
         # Keep gateway import and concurrent announce commands behind the same lock.
         async with self.lock:
             async with self.db.transaction() as conn:
@@ -228,20 +316,56 @@ class RoleSync:
                 raise UserError("Для анонса переведи событие в подготовку или готово.")
             if event["starts"] <= time.time():
                 raise UserError("Для анонса начало должно быть в будущем.")
-            if event["open_end"]:
-                raise UserError("Для анонса сначала задай окончание через /событие изменить.")
-            if len(event["title"]) > 100:
-                raise UserError("Для нативного события сократи название до 100 символов.")
-            guild = self.bot.get_guild(self.bot.config.guild_id)
-            native = await guild.create_scheduled_event(
-                name=event["title"],
+            title = clean(event["title"], DISCORD_EVENT_TITLE_LIMIT, "Название события Discord")
+            defaults = await self.bot.planner.announcement_defaults()
+            if channel_id is None and location is None:
+                channel_id, location = defaults["voice_channel_id"], defaults["location"]
+            if channel_id is None and location is None:
+                raise UserError("Выбери канал, укажи место или задай /событие настройки.")
+            end = None if event["open_end"] else event["ends"]
+            if end is None and defaults["duration_minutes"]:
+                end = event["starts"] + defaults["duration_minutes"] * 60
+            if location is not None and end is None:
+                raise UserError(
+                    "Для внешнего события нужен конец. Укажи его в карточке "
+                    "или задай длительность через /событие настройки."
+                )
+            try:
+                end_time = datetime.fromtimestamp(end, UTC) if end is not None else None
+            except (OverflowError, OSError, ValueError):
+                raise UserError(
+                    "С такой длительностью дата окончания выходит за диапазон."
+                ) from None
+            guild = self.announcement_guild()
+            if channel_id is not None:
+                channel = guild.get_channel(channel_id)
+                if not isinstance(channel, discord.VoiceChannel):
+                    raise UserError(
+                        "Голосовой канал недоступен. Выбери другой канал для публикации."
+                    )
+                venue = {"channel": channel, "entity_type": discord.EntityType.voice}
+            else:
+                venue = {"location": location, "entity_type": discord.EntityType.external}
+            options = dict(
+                name=title,
                 start_time=datetime.fromtimestamp(event["starts"], UTC),
-                end_time=datetime.fromtimestamp(event["ends"], UTC),
-                entity_type=discord.EntityType.external,
+                end_time=end_time,
                 privacy_level=discord.PrivacyLevel.guild_only,
-                location=location,
                 reason=f"Анонс события #{event_id}; организатор {actor}",
+                **venue,
             )
+            if event["description"]:
+                options["description"] = event["description"]
+            if image is not None:
+                options["image"] = image
+            try:
+                native = await guild.create_scheduled_event(**options)
+            except ValueError as exc:
+                if image is not None:
+                    raise UserError("Для обложки нужен файл PNG, JPEG, GIF или WebP.") from exc
+                raise
+            except discord.HTTPException as exc:
+                raise event_request_error(exc) from exc
             try:
                 async with self.db.transaction() as conn:
                     current = await require_event(conn, event_id)

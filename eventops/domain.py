@@ -20,6 +20,9 @@ TASK_STATE_LABELS = {
 MAX_SELECTED_MEMBERS = 25
 MAX_TASK_DEPTH = 4
 TASK_DESCRIPTION_LIMIT = 1500
+EVENT_TITLE_LIMIT = 120
+EVENT_DESCRIPTION_LIMIT = 1000
+NATIVE_EVENT_FIELDS = ("title", "description", "starts", "ends")
 
 EVENT_FIELDS = """
 e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees
@@ -83,6 +86,25 @@ def date_range(start: str | None, end: str | None, tz: ZoneInfo):
     if b <= a:
         raise UserError("Конец диапазона должен быть позже начала.")
     return a, b
+
+
+def changed_event_details(event, changes):
+    details = {}
+    if "title" in changes:
+        details["title"] = clean(changes["title"], EVENT_TITLE_LIMIT, "Название")
+    if "description" in changes:
+        details["description"] = clean_entry(
+            changes["description"], EVENT_DESCRIPTION_LIMIT, "Описание", optional=True
+        )
+    if "starts" in changes or "ends" in changes:
+        start = changes.get("starts", event["starts"])
+        end = changes.get("ends", None if event["open_end"] else event["ends"])
+        if end is not None and end <= start:
+            raise UserError("Конец события должен быть позже начала.")
+        details.update(
+            starts=start, ends=end if end is not None else start + 1, open_end=int(end is None)
+        )
+    return {key: value for key, value in details.items() if value != event[key]}
 
 
 async def audit(conn, event_id, actor, action, detail, *, task_id=None):
@@ -190,16 +212,20 @@ class Planner:
     def __init__(self, db):
         self.db = db
 
-    async def create_event(self, title, starts, ends, group, owner, actor, *, open_end=False):
-        title, group = clean(title, 120, "Название"), clean(group, 60, "Группа")
+    async def create_event(
+        self, title, starts, ends, group, owner, actor, *, open_end=False, description=""
+    ):
+        title = clean(title, EVENT_TITLE_LIMIT, "Название")
+        group = clean(group, 60, "Группа")
+        description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание", optional=True)
         people = normalize_people(owner)
         if ends <= starts:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO events(title,starts,ends,group_name,owner_id,open_end) "
-                "VALUES(?,?,?,?,?,?)",
-                (title, starts, ends, group, next(iter(people), None), int(open_end)),
+                "INSERT INTO events(title,description,starts,ends,group_name,owner_id,open_end) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (title, description, starts, ends, group, next(iter(people), None), int(open_end)),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
             await audit(
@@ -209,6 +235,7 @@ class Planner:
                 "event.create",
                 {
                     "title": title,
+                    "description": description,
                     "starts": starts,
                     "ends": ends,
                     "group_name": group,
@@ -220,38 +247,33 @@ class Planner:
     async def edit_event(self, event_id, actor, *, assignees=..., **changes):
         if assignees is not ...:
             changes["owner_id"] = assignees
-        allowed = {"title", "starts", "ends", "group_name", "owner_id", "state"}
+        allowed = {*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state"}
         if not changes or set(changes) - allowed:
             raise UserError("Не указаны допустимые изменения.")
         async with self.db.transaction() as conn:
             old = await require_event(conn, event_id)
-            new = old | changes
-            people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
-            if people is not None:
-                new["owner_id"] = next(iter(people), None)
-            new["title"] = clean(new["title"], 120, "Название")
-            new["group_name"] = clean(new["group_name"], 60, "Группа")
-            if "ends" in changes:
-                new["open_end"] = 0
-            elif new["open_end"] and "starts" in changes:
-                new["ends"] = new["starts"] + 1
-            if new["ends"] <= new["starts"]:
-                raise UserError("Конец события должен быть позже начала.")
-            if new["state"] not in EVENT_STATES:
+            state = changes.get("state", old["state"])
+            if state not in EVENT_STATES:
                 raise UserError("Неизвестный статус события.")
             native_stage = (
                 old["discord_id"]
                 and "state" in changes
                 and (
                     old["state"] not in ("draft", "planning", "ready")
-                    or new["state"] not in ("draft", "planning", "ready")
+                    or state not in ("draft", "planning", "ready")
                 )
             )
-            if old["discord_id"] and (set(changes) & {"title", "starts", "ends"} or native_stage):
-                raise UserError(
-                    "Название, даты, запуск и завершение связанного события "
-                    "меняй в Discord → События."
-                )
+            if native_stage:
+                raise UserError("Запускай и заверши опубликованное событие в Discord → События.")
+            if old["discord_id"] and set(changes).intersection(NATIVE_EVENT_FIELDS):
+                raise UserError("Данные связанного события нужно обновить одновременно в Discord.")
+            new = old | changed_event_details(old, changes)
+            new["state"] = state
+            if "group_name" in changes:
+                new["group_name"] = clean(changes["group_name"], 60, "Группа")
+            people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
+            if people is not None:
+                new["owner_id"] = next(iter(people), None)
             if changes.get("state") in ("ready", "done"):
                 pending = await fetch_one(
                     conn,
@@ -263,29 +285,65 @@ class Planner:
                     raise UserError(
                         f"Сначала закрой задачу #{pending['id']} и остальные открытые задачи."
                     )
-            await conn.execute(
-                "UPDATE events SET title=?,starts=?,ends=?,group_name=?,owner_id=?,state=? "
-                ",open_end=? WHERE id=?",
-                tuple(
-                    new[k]
-                    for k in (
-                        "title",
-                        "starts",
-                        "ends",
-                        "group_name",
-                        "owner_id",
-                        "state",
-                        "open_end",
-                    )
-                )
-                + (event_id,),
-            )
-            detail = {k: {"was": old[k], "now": new[k]} for k in changes if k != "owner_id"}
+            fields = (*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state", "open_end")
+            detail = {
+                k: {"was": old[k], "now": new[k]}
+                for k in fields
+                if k != "owner_id" and old[k] != new[k]
+            }
             if people is not None:
                 previous = await read_assignees(conn, "event", event_id)
-                await write_assignees(conn, "event", event_id, people)
-                detail["assignees"] = {"was": previous, "now": people}
-            await audit(conn, event_id, actor, "event.edit", detail)
+                if previous != people:
+                    await write_assignees(conn, "event", event_id, people)
+                    detail["assignees"] = {"was": previous, "now": people}
+            if detail:
+                await conn.execute(
+                    "UPDATE events SET title=?,description=?,starts=?,ends=?,group_name=?,"
+                    "owner_id=?,state=?,open_end=? WHERE id=?",
+                    tuple(new[k] for k in fields) + (event_id,),
+                )
+                await audit(conn, event_id, actor, "event.edit", detail)
+
+    async def announcement_defaults(self):
+        return await self.db.one("SELECT * FROM event_publish_defaults WHERE id=1") or {
+            "voice_channel_id": None,
+            "location": None,
+            "duration_minutes": None,
+        }
+
+    async def set_announcement_defaults(
+        self, *, channel_id=None, location=None, duration=None, reset=False
+    ):
+        if reset and any(value is not None for value in (channel_id, location, duration)):
+            raise UserError("Для сброса оставь остальные поля пустыми.")
+        if reset:
+            await self.db.write("DELETE FROM event_publish_defaults WHERE id=1")
+            return
+        if channel_id is not None and location is not None:
+            raise UserError("Выбери голосовой канал или внешнее место.")
+        venue_changed = channel_id is not None or location is not None
+        if location is not None:
+            location = None if location.strip() == "-" else clean(location, 100, "Место или ссылка")
+        if duration is not None and duration < 0:
+            raise UserError("Длительность укажи в минутах. Для сброса введи 0.")
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO event_publish_defaults(id,voice_channel_id,location,duration_minutes) "
+                "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "voice_channel_id=CASE WHEN ? THEN excluded.voice_channel_id "
+                "ELSE voice_channel_id END, "
+                "location=CASE WHEN ? THEN excluded.location ELSE location END, "
+                "duration_minutes=CASE WHEN ? THEN excluded.duration_minutes "
+                "ELSE duration_minutes END",
+                (
+                    channel_id,
+                    location,
+                    duration or None,
+                    venue_changed,
+                    venue_changed,
+                    duration is not None,
+                ),
+            )
 
     async def archive_event(self, event_id, actor):
         async with self.db.transaction() as conn:
@@ -563,7 +621,7 @@ class Planner:
             (user_id,),
         )
 
-    async def sync_native(self, native):
+    async def sync_native(self, native, *, actor=None, group_name=None):
         """Import/update native event metadata; never resurrect archived planner entries."""
         states = {
             "scheduled": "planning",
@@ -580,31 +638,39 @@ class Planner:
                 and old["state"] in ("draft", "planning", "ready")
             ):
                 stage = old["state"]
-            values = (
-                native["title"][:120],
-                native["starts"],
-                native["ends"],
-                stage,
-                int(native.get("open_end", False)),
-            )
+            values = {
+                "title": native["title"][:EVENT_TITLE_LIMIT],
+                "description": (native.get("description") or "")[:EVENT_DESCRIPTION_LIMIT],
+                "starts": native["starts"],
+                "ends": native["ends"],
+                "state": stage,
+                "open_end": int(native.get("open_end", False)),
+            }
             if old:
-                changed = any(
-                    old[k] != v
-                    for k, v in zip(
-                        ("title", "starts", "ends", "state", "open_end"), values, strict=True
-                    )
-                )
-                if changed:
+                values["group_name"] = old["group_name"] if group_name is None else group_name
+                changes = {
+                    key: {"was": old[key], "now": value}
+                    for key, value in values.items()
+                    if old[key] != value
+                }
+                if changes:
                     await conn.execute(
-                        "UPDATE events SET title=?,starts=?,ends=?,state=?,open_end=? WHERE id=?",
-                        values + (old["id"],),
+                        "UPDATE events SET title=?,description=?,starts=?,ends=?,state=?,"
+                        "open_end=?,group_name=? WHERE id=?",
+                        (*values.values(), old["id"]),
                     )
-                    await audit(conn, old["id"], None, "discord.update", native)
+                    await audit(
+                        conn,
+                        old["id"],
+                        actor,
+                        "discord.update" if actor is None else "event.edit",
+                        native if actor is None else changes,
+                    )
                 return old["id"]
             cur = await conn.execute(
-                "INSERT INTO events(title,starts,ends,state,open_end,discord_id) "
-                "VALUES(?,?,?,?,?,?)",
-                values + (native["id"],),
+                "INSERT INTO events(title,description,starts,ends,state,open_end,discord_id) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (*values.values(), native["id"]),
             )
             await audit(conn, cur.lastrowid, None, "discord.import", native)
             return cur.lastrowid

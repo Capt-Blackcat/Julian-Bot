@@ -10,6 +10,7 @@ from discord.app_commands.namespace import ResolveKey
 
 from eventops.commands import install_commands
 from eventops.domain import assignee_ids
+from eventops.roles import RoleSync
 from eventops.ui import AuditView, EventsView, TaskSettings, TaskView
 
 
@@ -52,6 +53,7 @@ def task_ui(db, planner, eid):
         config=SimpleNamespace(guild_id=1, organizer_role_id=3, timezone=ZoneInfo("UTC")),
         dirty=False,
     )
+    bot.roles = RoleSync(bot)
     return TaskView(bot, organizer.id, eid), interaction, assignee, channel
 
 
@@ -66,7 +68,7 @@ async def open_form(view, interaction, button):
     return interaction.response.send_modal.await_args.args[0]
 
 
-async def submit_fields(form, interaction, selected, *, people=(), channel=None):
+async def submit_fields(form, interaction, selected, *, people=(), channel=None, attachment=None):
     fields = form.to_dict()["components"]
     components = [
         {
@@ -82,6 +84,8 @@ async def submit_fields(form, interaction, selected, *, people=(), channel=None)
     resolved = {ResolveKey(id=str(user.id), type=6): user for user in people}
     if channel:
         resolved[ResolveKey(id=str(channel.id), type=7)] = discord.Object(channel.id)
+    if attachment:
+        resolved[ResolveKey(id=str(attachment.id), type=11)] = attachment
     await form._scheduled_task(interaction, components, resolved)
 
 
@@ -398,6 +402,103 @@ async def test_event_can_have_more_than_one_organizer(task_ui, planner, eid):
     )
     assert assignee_ids(await planner.event(eid)) == [42, 43]
     assert "Ведут событие · <@42> <@43>" in (await view.render()).description
+
+
+async def test_edit_calendar_event_from_its_prefilled_card(task_ui, planner, eid):
+    view, interaction, _, _ = task_ui
+    form = await open_form(view, interaction, "Редактировать событие")
+    fields = [item["component"] for item in form.to_dict()["components"]]
+    assert len(fields) == 5
+    assert fields[0]["value"] == "Закрытый турнир" and fields[4]["value"] == "Секретная группа"
+    assert fields[2]["value"] and fields[3]["value"]
+    await submit_fields(
+        form,
+        interaction,
+        [
+            {"value": "Новый турнир"},
+            {"value": "Как играем\nГде встречаемся"},
+            {"value": "2030-04-20 19:00"},
+            {"value": "2030-04-21 01:00"},
+            {"value": "Игры"},
+        ],
+    )
+    event = await planner.event(eid)
+    assert event["title"] == "Новый турнир" and event["group_name"] == "Игры"
+    assert event["description"] == "Как играем\nГде встречаемся"
+    assert event["ends"] - event["starts"] == 6 * 3600
+    assert "Как играем" in interaction.edit_original_response.await_args.kwargs["embed"].description
+
+    form = await open_form(view, interaction, "Редактировать событие")
+    data = [{"value": value} for value in form.initial.values()]
+    data[1], data[3] = {"value": ""}, {"value": ""}
+    await submit_fields(form, interaction, data)
+    event = await planner.event(eid)
+    assert event["open_end"] and event["ends"] == event["starts"] + 1
+    assert event["description"] == ""
+
+    form = await open_form(view, interaction, "Редактировать событие")
+    interaction.user.roles = []
+    data[0] = {"value": "Запрещённая правка"}
+    await submit_fields(form, interaction, data)
+    assert (await planner.event(eid))["title"] == "Новый турнир"
+
+
+async def test_publish_button_reads_cover_selected_in_modal(task_ui):
+    view, interaction, _, _ = task_ui
+    view.bot.roles.announce = AsyncMock(return_value=456)
+    cover = Mock(spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"image"))
+    form = await open_form(view, interaction, "Опубликовать в Discord")
+    assert [item["component"]["type"] for item in form.to_dict()["components"]] == [8, 4, 19]
+    await submit_fields(
+        form,
+        interaction,
+        [{"values": []}, {"value": ""}, {"values": ["124"]}],
+        attachment=cover,
+    )
+    cover.read.assert_awaited_once()
+    view.bot.roles.announce.assert_awaited_once_with(
+        view.event_id, None, interaction.user.id, channel_id=None, image=b"image"
+    )
+    assert "https://discord.com/events/1/456" in interaction.followup.send.await_args.args[0]
+
+
+async def test_event_slash_options_open_editor_and_configure_publication(task_ui, planner):
+    view, interaction, _, _ = task_ui
+    client = discord.Client(intents=discord.Intents.none())
+    bot = view.bot
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    group = bot.tree.get_command("событие")
+    create = group.get_command("добавить")
+    await create.callback(
+        interaction,
+        название="Новый ивент",
+        дата="2030-04-20",
+        время="19:00",
+        конец="2030-04-21 01:00",
+        описание="Ура!",
+    )
+    event = next(event for event in await planner.all_events() if event["title"] == "Новый ивент")
+    assert event["ends"] - event["starts"] == 6 * 3600 and event["description"] == "Ура!"
+
+    edit = group.get_command("изменить")
+    await edit.callback(interaction, событие=event["id"])
+    assert interaction.response.send_modal.await_args.args[0].initial["description"] == "Ура!"
+    await edit.callback(interaction, событие=event["id"], описание="-", конец="-")
+    result = await planner.event(event["id"])
+    assert result["description"] == "" and result["open_end"]
+
+    settings = group.get_command("настройки")
+    voice = Mock(spec=discord.VoiceChannel, id=55)
+    await settings.callback(interaction, канал=voice, длительность=120)
+    assert "<#55>" in interaction.followup.send.await_args.args[0]
+    await settings.callback(interaction, место="Форум")
+    defaults = await planner.announcement_defaults()
+    assert defaults["location"] == "Форум" and defaults["voice_channel_id"] is None
+    assert defaults["duration_minutes"] == 120
+    await settings.callback(interaction, сброс=True)
+    assert all(value is None for value in (await planner.announcement_defaults()).values())
+    await client.close()
 
 
 async def test_checklist_accepts_title_and_opens_an_event_picker_without_argument(task_ui):

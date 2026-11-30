@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import discord
@@ -132,14 +133,43 @@ async def test_command_tree_constructs_and_serializes():
         if not isinstance(command, discord.app_commands.Group)
     }
     view = HelpView(bot, 42)
+    interaction = SimpleNamespace(guild_id=1, user=member([3]))
     documented = []
     for page, (_, _, entries) in enumerate(HELP_SECTIONS):
-        embed = view.render(page)
+        embed = view.render(interaction, page)
         assert len(embed) <= 6000
         documented.extend(field.name.removeprefix("/") for field in embed.fields)
         assert len(embed.fields) == len(entries)
     assert set(documented) == registered and len(documented) == len(registered)
     assert bot.tree.get_command("помощь").callback is bot.tree.get_command("help").callback
+    await bot.close()
+
+
+async def test_both_help_commands_hide_commands_without_organizer_role():
+    bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
+    user = member(admin=True)
+    user.id = 42
+    interaction = SimpleNamespace(
+        guild_id=1,
+        user=user,
+        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+    )
+    for name in ("помощь", "help"):
+        await bot.tree.get_command(name).callback(interaction)
+        message = interaction.response.send_message.await_args.kwargs
+        assert message["ephemeral"]
+        assert message["embed"].title == "Доступ закрыт"
+        assert not message["embed"].fields and message["view"] is discord.utils.MISSING
+
+    user.roles = [SimpleNamespace(id=3)]
+    await bot.tree.get_command("help").callback(interaction)
+    view = interaction.response.send_message.await_args.kwargs["view"]
+    next_page = next(item for item in view.children if getattr(item, "label", "") == "Дальше →")
+    user.roles = []
+    await next_page.callback(interaction)
+    new = interaction.response.edit_message.await_args.kwargs
+    assert new["embed"].title == "Доступ закрыт"
+    assert not new["embed"].fields and new["view"] is None
     await bot.close()
 
 

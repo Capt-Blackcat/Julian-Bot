@@ -1,11 +1,14 @@
+import asyncio
+import json
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
 
-from eventops.domain import Planner
+from eventops.domain import Planner, UserError
 from eventops.roles import RoleSync
 
 
@@ -54,7 +57,9 @@ class Member:
 class NativeEvent:
     def __init__(self, event_id, users=(), *, status="scheduled", end=None):
         self.id, self.name, self.guild_id = event_id, f"Native {event_id}", 1
-        self.status = SimpleNamespace(name=status)
+        self.description = None
+        self.entity_type = discord.EntityType.external
+        self.status = discord.EventStatus[status]
         self.start_time = datetime.fromtimestamp(int(time.time()) + 500, UTC)
         self.end_time = datetime.fromtimestamp(end, UTC) if end else None
         self.user_ids = list(users)
@@ -157,7 +162,7 @@ async def test_end_or_cancel_removes_only_final_subscription(db, status):
     member = guild.member()
     sync = sync_for(db, guild)
     await sync.reconcile()
-    event.status.name = status
+    event.status = discord.EventStatus[status]
     await sync.event_changed(event)
     assert not member.role_ids
     assert not await db.rows("SELECT * FROM interests")
@@ -303,8 +308,6 @@ async def test_stable_reconcile_does_not_fetch_every_subscriber_again(db):
 
 
 async def test_announce_preserves_tasks_and_prevents_duplicates(db):
-    from unittest.mock import AsyncMock
-
     guild = Guild([])
     native = NativeEvent(500)
     guild.create_scheduled_event = AsyncMock(return_value=native)
@@ -316,11 +319,122 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     await sync.event_changed(native)
     assert len(await db.rows("SELECT * FROM events")) == 1
     assert (await sync.bot.planner.tasks(eid))[0]["id"] == tid
-    from eventops.domain import UserError
-
     with pytest.raises(UserError, match="уже связано"):
         await sync.announce(eid, "Discord voice", 42)
     guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_publish_defaults_copy_description_and_send_cover_once(db):
+    guild = Guild([])
+    channel = Mock(spec=discord.VoiceChannel, id=77)
+    guild.get_channel = {77: channel}.get
+    start = int(time.time()) + 7_200
+    native = NativeEvent(500, end=start + 5_400)
+    native.start_time = datetime.fromtimestamp(start, UTC)
+    native.name, native.description = "Турнир", "Раунд 1\nРаунд 2"
+    guild.create_scheduled_event = AsyncMock(return_value=native)
+    sync = sync_for(db, guild)
+    planner = sync.bot.planner
+    event = await planner.create_event(
+        native.name,
+        start,
+        start + 1,
+        "Тест",
+        42,
+        42,
+        open_end=True,
+        description=native.description,
+    )
+    await planner.set_announcement_defaults(channel_id=77)
+    await planner.set_announcement_defaults(duration=90)
+    image = b"\x89PNG\r\n\x1a\n"
+    # A concurrent retry waits for the first announcement's local link.
+    results = await asyncio.gather(
+        sync.announce(event, None, 42, image=image),
+        sync.announce(event, None, 43, image=image),
+        return_exceptions=True,
+    )
+    assert results[0] == 500 and isinstance(results[1], UserError)
+    guild.create_scheduled_event.assert_awaited_once()
+    options = guild.create_scheduled_event.await_args.kwargs
+    assert options["channel"] is channel and options["entity_type"] == discord.EntityType.voice
+    assert "location" not in options
+    assert options["description"] == native.description and options["image"] == image
+    assert options["end_time"] == native.end_time
+    assert (await planner.event(event))["ends"] == start + 5_400
+
+    second = await planner.create_event("Вторая игра", start, start + 10, "Тест", 42, 42)
+    guild.create_scheduled_event.return_value = NativeEvent(501)
+    await sync.announce(second, "Внешняя площадка", 42)
+    options = guild.create_scheduled_event.await_args.kwargs
+    assert options["entity_type"] == discord.EntityType.external and "channel" not in options
+    assert options["location"] == "Внешняя площадка" and "image" not in options
+    assert options["end_time"] == datetime.fromtimestamp(start + 10, UTC)
+    assert (await planner.announcement_defaults())["voice_channel_id"] == 77
+
+
+async def test_voice_can_publish_without_end_but_external_needs_one(db):
+    guild = Guild([])
+    channel = Mock(spec=discord.VoiceChannel, id=77)
+    guild.get_channel = {77: channel}.get
+    guild.create_scheduled_event = AsyncMock(return_value=NativeEvent(500))
+    sync = sync_for(db, guild)
+    start = int(time.time()) + 500
+    event = await sync.bot.planner.create_event(
+        "Party", start, start + 1, "Group", 42, 42, open_end=True
+    )
+    with pytest.raises(UserError, match="нужен конец"):
+        await sync.announce(event, "Внешнее место", 42)
+    guild.create_scheduled_event.assert_not_awaited()
+    await sync.announce(event, None, 42, channel_id=77)
+    assert guild.create_scheduled_event.await_args.kwargs["end_time"] is None
+
+
+async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db):
+    guild = Guild([])
+    sync = sync_for(db, guild)
+    start = int(time.time()) + 10_000
+    native = NativeEvent(500, end=start + 3_600)
+    native.start_time = datetime.fromtimestamp(start, UTC)
+    native.description = "Старое"
+    await sync.event_changed(native)
+    row = await db.one("SELECT id FROM events WHERE discord_id=500")
+    event_id = row["id"]
+    await sync.bot.planner.add_task(event_id, "План", 42, None, None, 42)
+    guild.fetch_scheduled_event = AsyncMock(return_value=native)
+    native.name = "Переименовано в Discord"
+
+    async def edit(**kwargs):
+        native.description = kwargs["description"]
+        native.start_time = kwargs["start_time"]
+        return native
+
+    native.edit = AsyncMock(side_effect=edit)
+    await sync.edit_calendar_event(
+        event_id, 42, description="Свежее", starts=start + 60, group_name="Турниры"
+    )
+    guild.fetch_scheduled_event.assert_awaited_once_with(500, with_counts=False)
+    sent = native.edit.await_args.kwargs
+    assert sent["description"] == "Свежее"
+    assert sent["start_time"] == datetime.fromtimestamp(start + 60, UTC)
+    assert "end_time" not in sent and "name" not in sent
+    event = await sync.bot.planner.event(event_id)
+    assert event["discord_id"] == 500 and event["title"] == native.name
+    assert event["description"] == "Свежее" and event["group_name"] == "Турниры"
+    assert len(await sync.bot.planner.tasks(event_id)) == 1
+    audit = await db.one("SELECT * FROM audit ORDER BY id DESC LIMIT 1")
+    assert audit["actor_id"] == 42
+    assert json.loads(audit["detail"])["description"] == {"was": "Старое", "now": "Свежее"}
+
+    native.edit.side_effect = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
+    )
+    with pytest.raises(UserError, match="права"):
+        await sync.edit_calendar_event(event_id, 42, description="", group_name="Не сохранилась")
+    assert native.edit.await_args.kwargs["description"] is None
+    assert (await sync.bot.planner.event(event_id))["group_name"] == "Турниры"
+    with pytest.raises(UserError, match="нужен конец"):
+        await sync.edit_calendar_event(event_id, 42, ends=None)
 
 
 async def test_finish_one_event_keeps_other_subscription_role(db):
@@ -329,7 +443,7 @@ async def test_finish_one_event_keeps_other_subscription_role(db):
     member = guild.member()
     sync = sync_for(db, guild)
     await sync.reconcile()
-    first.status.name = "completed"
+    first.status = discord.EventStatus.completed
     await sync.event_changed(first)
     assert member.role_ids == {2}
 

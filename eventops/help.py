@@ -1,6 +1,6 @@
 import discord
 
-from .ui import SafeView
+from .ui import SafeView, organizer
 
 HELP_SECTIONS = (
     (
@@ -19,13 +19,20 @@ HELP_SECTIONS = (
         "Событие в Julian хранит план, ведущих, задачи и журнал. "
         "После создания сразу откроется его чек-лист.",
         (
-            ("событие добавить", "Укажи название, дату и время начала. Конец и группа по желанию."),
+            (
+                "событие добавить",
+                "Укажи название, дату и время начала. Конец, группа и описание по желанию. "
+                "Для конца в другой день введи дату и время, например `21.4 01:00`.",
+            ),
             ("событие список", "Все события вне архива. Выбери нужное из списка."),
             ("событие найти", "Найди событие по части названия или номеру."),
             (
                 "событие изменить",
-                "Для внутреннего события можно поменять название, начало, конец и группу. "
-                "Даты и название уже связанного события меняй в Discord.",
+                "Укажи номер без других полей, чтобы открыть форму. Та же форма в чек-листе "
+                "под кнопкой **Редактировать событие**. Можно менять название, описание, "
+                "начало, конец и группу. Для опубликованного события Julian обновит "
+                "связанную карточку Discord, если у него есть права. "
+                "При правке командой `-` очищает описание или конец.",
             ),
             (
                 "событие назначить",
@@ -115,10 +122,20 @@ HELP_SECTIONS = (
             ("календарь плашка", "Публикует в текущем текстовом канале кнопку входа в календарь."),
             ("календарь убрать", "Удаляет плашку по ID её сообщения."),
             (
+                "событие настройки",
+                "Без параметров показывает настройки. Укажи голосовой канал или внешнее место "
+                "по умолчанию и, по желанию, длительность в минутах для событий без окончания. "
+                "`место:-` очищает канал и место. `длительность:0` очищает длительность. "
+                "`сброс:Да` очищает всё.",
+            ),
+            (
                 "событие анонсировать",
-                "Укажи номер события и место или ссылку. Нужны этап **Подготовка** или **Готово**, "
-                "начало в будущем, заданный конец и право Julian создавать события в Discord. "
-                "Это свяжет карточку Julian с новым событием Discord.",
+                "Укажи номер или нажми **Опубликовать в Discord** в чек-листе. "
+                "Julian переносит название, описание и даты. Канал или место можно выбрать "
+                "для этой публикации. Обложка — файл, который прикладываешь вручную. "
+                "Нужны этап **Подготовка** или **Готово**, начало в будущем и право Julian "
+                "создавать события. Для внешнего события нужен конец или длительность "
+                "по умолчанию.",
             ),
         ),
     ),
@@ -139,13 +156,19 @@ class HelpView(SafeView):
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id, private=False)
 
-    def render(self, page=0):
+    def render(self, interaction, page=0):
+        self.clear_items()
+        if not organizer(self.bot, interaction):
+            return discord.Embed(
+                title="Доступ закрыт",
+                description="Справка Julian доступна с ролью «Организатор».",
+                color=0xA878FF,
+            )
         title, intro, entries = HELP_SECTIONS[page]
         embed = discord.Embed(title=f"Julian · {title}", description=intro, color=0xA878FF)
         for command, description in entries:
             embed.add_field(name=f"/{command}", value=description, inline=False)
         embed.set_footer(text=f"{page + 1}/{len(HELP_SECTIONS)}")
-        self.clear_items()
         select = discord.ui.Select(
             placeholder="Раздел справки",
             row=0,
@@ -156,9 +179,7 @@ class HelpView(SafeView):
         )
 
         async def choose(interaction):
-            await interaction.response.edit_message(
-                embed=self.render(int(select.values[0])), view=self
-            )
+            await self.show(interaction, int(select.values[0]))
 
         select.callback = choose
         self.add_item(select)
@@ -168,8 +189,12 @@ class HelpView(SafeView):
             )
 
             async def turn(interaction, next_page=target):
-                await interaction.response.edit_message(embed=self.render(next_page), view=self)
+                await self.show(interaction, next_page)
 
             button.callback = turn
             self.add_item(button)
         return embed
+
+    async def show(self, interaction, page):
+        embed = self.render(interaction, page)
+        await interaction.response.edit_message(embed=embed, view=self if self.children else None)

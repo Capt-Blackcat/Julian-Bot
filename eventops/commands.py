@@ -1,20 +1,25 @@
+from datetime import datetime
+
 import discord
 from discord import app_commands
 
-from .domain import EVENT_STATES, TASK_STATE_LABELS, TASK_STATES, UserError, audit, parse_time
+from .domain import EVENT_STATES, TASK_STATE_LABELS, TASK_STATES, UserError, audit
 from .help import HelpView
 from .ui import (
     AuditView,
+    EventFieldsModal,
     PublicPanel,
     ResultsView,
     TaskSettings,
+    TaskView,
     error_reply,
     escaped,
     event_number,
-    local_date,
     matching_events,
     organizer,
     parse_deadline,
+    parse_event_datetime,
+    publish_event,
     require_organizer,
     send_event_list,
     send_month,
@@ -102,9 +107,10 @@ def install_commands(bot):
 
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
-        дата="День и месяц, например 20.4",
+        дата="Например 20.4 или 2027-04-20",
         время="Начало, например 19:00",
-        конец="Необязательно. Например 22:00. Пусто — без окончания",
+        конец="Например 22:00 или 21.4 01:00. Пусто — без окончания",
+        описание="Описание из календаря перейдёт в Discord при публикации",
     )
     async def add_event(
         interaction: discord.Interaction,
@@ -113,25 +119,38 @@ def install_commands(bot):
         время: str,
         конец: str | None = None,
         группа: str = "Общее",
+        описание: str | None = None,
     ):
         await privileged(bot, interaction)
         tz = bot.config.timezone
-        day = local_date(дата, tz)
-        a = parse_time(f"{day} {время}", tz)
-        b = parse_time(f"{day} {конец}", tz) if конец else a + 1
+        start = parse_event_datetime(f"{дата.strip()} {время.strip()}", tz)
+        end = (
+            parse_event_datetime(
+                конец, tz, end=True, default_day=datetime.fromtimestamp(start, tz).date()
+            )
+            if конец
+            else None
+        )
         eid = await bot.planner.create_event(
             название,
-            a,
-            b,
+            start,
+            end if end is not None else start + 1,
             группа,
             interaction.user.id,
             interaction.user.id,
-            open_end=конец is None,
+            open_end=end is None,
+            description=описание or "",
         )
         await send_tasks(bot, interaction, eid)
 
     @event.command(
-        name="изменить", description="Изменить название, даты или группу внутреннего события"
+        name="изменить", description="Открыть редактор события или изменить поля прямо командой"
+    )
+    @app_commands.describe(
+        событие="Номер из карточки. Если поля правки пустые, откроется форма.",
+        начало="Дата и время, например 20.4 19:00",
+        конец="Например 21.4 01:00. Введи - для снятия окончания",
+        описание="Введи - для очистки описания при правке командой",
     )
     async def edit_event(
         interaction: discord.Interaction,
@@ -140,19 +159,34 @@ def install_commands(bot):
         начало: str | None = None,
         конец: str | None = None,
         группа: str | None = None,
+        описание: str | None = None,
     ):
-        await privileged(bot, interaction)
+        require_organizer(bot, interaction)
         changes = {}
         if название is not None:
             changes["title"] = название
-        if начало:
-            changes["starts"] = parse_event_edit(начало, bot.config.timezone)
-        if конец:
-            changes["ends"] = parse_event_edit(конец, bot.config.timezone, end=True)
+        if начало is not None:
+            changes["starts"] = parse_event_datetime(начало, bot.config.timezone)
+        if конец is not None:
+            changes["ends"] = (
+                None
+                if конец.strip() == "-"
+                else parse_event_datetime(конец, bot.config.timezone, end=True)
+            )
         if группа is not None:
             changes["group_name"] = группа
-        await bot.planner.edit_event(событие, interaction.user.id, **changes)
-        await saved(bot, interaction)
+        if описание is not None:
+            changes["description"] = "" if описание.strip() == "-" else описание
+        if not changes:
+            current = await bot.planner.event(событие)
+            if not current:
+                raise UserError("Событие не найдено или архивировано.")
+            view = TaskView(bot, interaction.user.id, событие)
+            await interaction.response.send_modal(EventFieldsModal(view, current))
+            return
+        await interaction.response.defer(ephemeral=True)
+        await bot.roles.edit_calendar_event(событие, interaction.user.id, **changes)
+        await saved(bot, interaction, "Событие обновлено.")
 
     @event.command(name="этап", description="Черновик → подготовка → готово → идёт → завершено")
     @app_commands.choices(
@@ -167,16 +201,63 @@ def install_commands(bot):
         name="анонсировать", description="Создать нативное событие Discord с кнопкой «Интересно»"
     )
     @app_commands.describe(
-        место="Место проведения или ссылка на канал; название станет видно в Событиях Discord"
+        место="Место или ссылка для внешнего события",
+        канал="Голосовой канал для этой публикации",
+        обложка="Файл PNG, JPEG, GIF или WebP до 8 МиБ",
     )
-    async def announce(interaction: discord.Interaction, событие: int, место: str):
+    async def announce(
+        interaction: discord.Interaction,
+        событие: int,
+        место: str | None = None,
+        канал: discord.VoiceChannel | None = None,
+        обложка: discord.Attachment | None = None,
+    ):
         await privileged(bot, interaction)
-        native_id = await bot.roles.announce(событие, место, interaction.user.id)
-        await saved(
+        message = await publish_event(
             bot,
             interaction,
-            f"Анонс в эфире! https://discord.com/events/{bot.config.guild_id}/{native_id}\n"
-            "Теперь можно жать «Интересно».",
+            событие,
+            channel_id=канал.id if канал else None,
+            location=место,
+            cover=обложка,
+        )
+        await saved(bot, interaction, message)
+
+    @event.command(name="настройки", description="Показать или изменить настройки публикации")
+    @app_commands.describe(
+        канал="Голосовой канал по умолчанию",
+        место="Внешнее место или ссылка. Введи - для сброса места и канала",
+        длительность="Минуты для событий без окончания. 0 — сбросить длительность",
+        сброс="Очистить все настройки публикации",
+    )
+    async def announcement_defaults(
+        interaction: discord.Interaction,
+        канал: discord.VoiceChannel | None = None,
+        место: str | None = None,
+        длительность: int | None = None,
+        сброс: bool = False,
+    ):
+        await privileged(bot, interaction)
+        if сброс or any(value is not None for value in (канал, место, длительность)):
+            await bot.planner.set_announcement_defaults(
+                channel_id=канал.id if канал else None,
+                location=место,
+                duration=длительность,
+                reset=сброс,
+            )
+        defaults = await bot.planner.announcement_defaults()
+        if channel_id := defaults["voice_channel_id"]:
+            venue = f"<#{channel_id}>"
+        elif defaults["location"]:
+            venue = escaped(defaults["location"])
+        else:
+            venue = "выбирается при публикации"
+        minutes = defaults["duration_minutes"]
+        await interaction.followup.send(
+            "**Настройки публикации**\n"
+            f"Канал или место · {venue}\n"
+            f"Длительность · {f'{minutes} мин' if minutes else 'по календарю'}",
+            ephemeral=True,
         )
 
     @event.command(
@@ -368,9 +449,10 @@ def install_commands(bot):
 
     async def help_command(interaction: discord.Interaction):
         view = HelpView(bot, interaction.user.id)
+        embed = view.render(interaction)
         await interaction.response.send_message(
-            embed=view.render(),
-            view=view,
+            embed=embed,
+            view=view if view.children else discord.utils.MISSING,
             ephemeral=True,
         )
 
@@ -438,10 +520,3 @@ class AssignedView(ResultsView):
             self.add_item(picker)
         self.page_controls(total)
         return embed
-
-
-def parse_event_edit(value, tz, *, end=False):
-    date, _, clock = value.strip().partition(" ")
-    if "." in date and "-" not in date:
-        value = f"{local_date(date, tz)} {clock}" if clock else str(local_date(date, tz))
-    return parse_time(value, tz, end_of_day=end)

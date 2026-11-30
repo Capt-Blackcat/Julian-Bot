@@ -6,7 +6,9 @@ from datetime import date, datetime, time, timedelta
 import discord
 
 from .domain import (
+    EVENT_DESCRIPTION_LIMIT,
     EVENT_STATES,
+    EVENT_TITLE_LIMIT,
     MAX_SELECTED_MEMBERS,
     TASK_DESCRIPTION_LIMIT,
     TASK_STATE_LABELS,
@@ -21,6 +23,7 @@ log = logging.getLogger(__name__)
 PAGE_SIZE = 8
 TASK_PAGE_SIZE = 6
 TASK_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
+EVENT_COVER_LIMIT = 8 * 1024 * 1024
 
 
 def escaped(text):
@@ -110,6 +113,26 @@ def local_date(value, tz):
         return datetime.now(tz).date().replace(day=day, month=month)
     except ValueError:
         raise UserError("Дата в формате Д.М, например 20.4.") from None
+
+
+def datetime_input(value, tz):
+    local = datetime.fromtimestamp(value, tz)
+    if (
+        local.year == datetime.now(tz).year
+        and local.utcoffset() == local.replace(fold=1 - local.fold).utcoffset()
+    ):
+        return stamp(value, tz)
+    return local.isoformat(sep=" ", timespec="minutes")
+
+
+def parse_event_datetime(value, tz, *, end=False, default_day=None):
+    value = value.strip()
+    if default_day and ":" in value and not any(char in value for char in ". T"):
+        value = f"{default_day} {value}"
+    day, _, clock = value.partition(" ")
+    if "." in day and "-" not in day:
+        value = f"{local_date(day, tz)} {clock.strip()}".strip()
+    return parse_time(value, tz, end_of_day=end)
 
 
 def parse_deadline(value, tz):
@@ -289,17 +312,11 @@ class TaskFieldsModal(discord.ui.Modal):
         self.parent_task_id = parent
         self.task = task
         saved = task or {}
-        self.initial_due = ""
-        if saved.get("deadline") is not None:
-            tz = card.bot.config.timezone
-            local = datetime.fromtimestamp(saved["deadline"], tz)
-            if (
-                local.year == datetime.now(tz).year
-                and local.utcoffset() == local.replace(fold=1 - local.fold).utcoffset()
-            ):
-                self.initial_due = stamp(saved["deadline"], tz)
-            else:
-                self.initial_due = local.isoformat(sep=" ", timespec="minutes")
+        self.initial_due = (
+            datetime_input(saved["deadline"], card.bot.config.timezone)
+            if saved.get("deadline") is not None
+            else ""
+        )
         self.task_title = discord.ui.TextInput(max_length=160, default=saved.get("title"))
         self.description = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
@@ -563,6 +580,14 @@ class TaskView(SafeView):
                 inline=False,
             )
         embed.set_footer(text=f"{self.page + 1}/{total} · кнопки для выбранной задачи")
+        if event["description"]:
+            heading = "\n\n**Описание**\n"
+            room = min(500, 6000 - len(embed) - len(heading))
+            if room > 1:
+                description = escaped(event["description"])
+                if len(description) > room:
+                    description = description[: room - 1] + "…"
+                embed.description += heading + description
         self.clear_items()
         if page_rows:
             select = discord.ui.Select(
@@ -684,6 +709,32 @@ class TaskView(SafeView):
 
         event_people.callback = configure_event
         self.add_item(event_people)
+        edit_event = discord.ui.Button(label="Редактировать событие", row=4)
+
+        async def edit(interaction):
+            current = await self.bot.planner.event(self.event_id)
+            if not current:
+                raise UserError("Событие уже в архиве.")
+            await interaction.response.send_modal(EventFieldsModal(self, current))
+
+        edit_event.callback = edit
+        self.add_item(edit_event)
+        if event["discord_id"]:
+            self.add_item(
+                discord.ui.Button(
+                    label="Открыть в Discord",
+                    url=native_event_url(self.bot, event["discord_id"]),
+                    row=4,
+                )
+            )
+        else:
+            publish = discord.ui.Button(label="Опубликовать в Discord", row=4)
+
+            async def open_publish(interaction):
+                await interaction.response.send_modal(EventPublishModal(self))
+
+            publish.callback = open_publish
+            self.add_item(publish)
         return embed
 
 
@@ -691,6 +742,124 @@ async def send_tasks(bot, interaction, event_id):
     require_organizer(bot, interaction)
     view = TaskView(bot, interaction.user.id, event_id)
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+
+class EventFieldsModal(discord.ui.Modal):
+    def __init__(self, card, event):
+        super().__init__(title=f"Редактировать событие #{event['id']}", timeout=600)
+        self.card = card
+        tz = card.bot.config.timezone
+        self.initial = {
+            "title": event["title"],
+            "description": event["description"],
+            "starts": datetime_input(event["starts"], tz),
+            "ends": "" if event["open_end"] else datetime_input(event["ends"], tz),
+            "group_name": event["group_name"],
+        }
+        self.fields = {}
+        for key, label, limit, required, hint in (
+            ("title", "Название", EVENT_TITLE_LIMIT, True, None),
+            ("description", "Описание", EVENT_DESCRIPTION_LIMIT, False, None),
+            ("starts", "Начало", 40, True, "Например, 20.4 19:00"),
+            ("ends", "Окончание", 40, False, "Пусто — без окончания. Пример: 21.4 01:00"),
+            ("group_name", "Группа в календаре", 60, True, None),
+        ):
+            field = discord.ui.TextInput(
+                default=self.initial[key] or None,
+                required=required,
+                placeholder=hint,
+                max_length=limit,
+                style=(
+                    discord.TextStyle.paragraph if key == "description" else discord.TextStyle.short
+                ),
+            )
+            self.fields[key] = field
+            self.add_item(discord.ui.Label(text=label, component=field))
+
+    async def on_submit(self, interaction):
+        card = self.card
+        bot = card.bot
+        require_organizer(bot, interaction, user_id=card.user_id)
+        changes = {}
+        for key, field in self.fields.items():
+            value = str(field).strip()
+            if value != self.initial[key]:
+                if key in ("starts", "ends"):
+                    value = (
+                        None
+                        if key == "ends" and value in ("", "-")
+                        else parse_event_datetime(value, bot.config.timezone, end=key == "ends")
+                    )
+                changes[key] = value
+        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
+        if changes:
+            await bot.roles.edit_calendar_event(card.event_id, interaction.user.id, **changes)
+        await refresh_card(card, interaction, "Событие обновлено." if changes else "Без правок.")
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+def native_event_url(bot, native_id):
+    return f"https://discord.com/events/{bot.config.guild_id}/{native_id}"
+
+
+async def publish_event(bot, interaction, event_id, *, channel_id, location, cover):
+    image = None
+    if cover is not None:
+        if not 0 < cover.size <= EVENT_COVER_LIMIT:
+            raise UserError("Обложка должна быть файлом до 8 МиБ.")
+        try:
+            image = await cover.read()
+        except discord.HTTPException as exc:
+            raise UserError("Обложка не загрузилась. Прикрепи файл ещё раз.") from exc
+    native_id = await bot.roles.announce(
+        event_id, location, interaction.user.id, channel_id=channel_id, image=image
+    )
+    return f"Анонс в эфире! {native_event_url(bot, native_id)}\nТеперь можно жать «Интересно»."
+
+
+class EventPublishModal(discord.ui.Modal):
+    def __init__(self, card):
+        super().__init__(title=f"Опубликовать событие #{card.event_id}", timeout=600)
+        self.card = card
+        self.channel = discord.ui.ChannelSelect(
+            channel_types=[discord.ChannelType.voice], min_values=0, required=False
+        )
+        self.location = discord.ui.TextInput(max_length=100, required=False)
+        self.cover = discord.ui.FileUpload(min_values=0, max_values=1, required=False)
+        self.add_item(
+            discord.ui.Label(
+                text="Голосовой канал",
+                component=self.channel,
+                description="Пустые канал и место — возьму настройки по умолчанию.",
+            )
+        )
+        self.add_item(discord.ui.Label(text="Внешнее место или ссылка", component=self.location))
+        self.add_item(
+            discord.ui.Label(
+                text="Обложка (до 8 МиБ)",
+                component=self.cover,
+                description="Название, описание и даты Julian возьмёт из календаря.",
+            )
+        )
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
+        reply = await publish_event(
+            card.bot,
+            interaction,
+            card.event_id,
+            channel_id=selected_channel(self.channel),
+            location=str(self.location).strip() or None,
+            cover=self.cover.values[0] if self.cover.values else None,
+        )
+        await refresh_card(card, interaction, reply)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class EventPeopleModal(discord.ui.Modal):

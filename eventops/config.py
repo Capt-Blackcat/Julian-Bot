@@ -39,6 +39,6 @@ class Config:
             ids["EVENT_ROLE_ID"],
             ids["ORGANIZER_ROLE_ID"],
             ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow")),
-            Path(os.getenv("DATABASE_PATH", "data/julian-1.4.sqlite3")),
+            Path(os.getenv("DATABASE_PATH", "data/julian-1.5.sqlite3")),
             seconds,
         )

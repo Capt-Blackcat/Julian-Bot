@@ -34,6 +34,40 @@ async def test_fresh_database_does_not_open_legacy_schema(tmp_path):
         await fresh.close()
 
 
+async def test_v4_event_records_are_editable_after_upgrade(tmp_path):
+    path = tmp_path / "v4.db"
+    with closing(sqlite3.connect(path)) as old, old:
+        old.executescript(
+            """CREATE TABLE events(
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, group_name TEXT NOT NULL,
+                starts INTEGER NOT NULL, ends INTEGER NOT NULL, state TEXT NOT NULL,
+                owner_id INTEGER, discord_id INTEGER UNIQUE,
+                open_end INTEGER NOT NULL, archived INTEGER NOT NULL
+            );
+            INSERT INTO events VALUES(5,'Old','Общее',100,200,'planning',NULL,NULL,0,0);
+            PRAGMA user_version=4;"""
+        )
+    from eventops.domain import Planner
+
+    database = Database(path)
+    await database.open()
+    try:
+        planner = Planner(database)
+        event = await planner.event(5)
+        assert event["title"] == "Old" and event["description"] == ""
+        await planner.edit_event(5, 42, description="Добавили описание")
+        await planner.set_announcement_defaults(channel_id=99, duration=120)
+        assert (await database.one("PRAGMA user_version"))["user_version"] == 5
+    finally:
+        await database.close()
+    await database.open()
+    try:
+        assert (await planner.event(5))["description"] == "Добавили описание"
+        assert (await planner.announcement_defaults())["duration_minutes"] == 120
+    finally:
+        await database.close()
+
+
 async def test_month_search_and_assignments(db, planner):
     tz = ZoneInfo("Europe/Moscow")
     now = datetime.now(tz)
