@@ -719,7 +719,7 @@ class TaskView(SafeView):
 
         edit_event.callback = edit
         self.add_item(edit_event)
-        if event["discord_id"]:
+        if event["discord_id"] and event["state"] != "canceled":
             self.add_item(
                 discord.ui.Button(
                     label="Открыть в Discord",
@@ -728,7 +728,8 @@ class TaskView(SafeView):
                 )
             )
         else:
-            publish = discord.ui.Button(label="Опубликовать в Discord", row=4)
+            label = "Повторить анонс" if event["discord_id"] else "Опубликовать в Discord"
+            publish = discord.ui.Button(label=label, row=4)
 
             async def open_publish(interaction):
                 await interaction.response.send_modal(EventPublishModal(self))
@@ -1380,6 +1381,7 @@ AUDIT_FIELDS = {
     "deadline": "Дедлайн",
     "reason": "Причина",
     "id": "ID Discord",
+    "previous_discord_id": "ID отменённого события Discord",
     "open_end": "Окончание не задано",
 }
 

@@ -249,7 +249,11 @@ class RoleSync:
             event = await self.bot.planner.event(event_id)
             if not event:
                 raise UserError("Событие не найдено или архивировано.")
-            if not event["discord_id"] or not set(changes).intersection(NATIVE_EVENT_FIELDS):
+            if (
+                not event["discord_id"]
+                or event["state"] == "canceled"
+                or not set(changes).intersection(NATIVE_EVENT_FIELDS)
+            ):
                 await self.bot.planner.edit_event(event_id, actor, **changes)
                 self.bot.dirty = True
                 return
@@ -310,9 +314,10 @@ class RoleSync:
         async with self.lock:
             async with self.db.transaction() as conn:
                 event = await require_event(conn, event_id)
-            if event["discord_id"]:
+            replaced_id = event["discord_id"] if event["state"] == "canceled" else None
+            if event["discord_id"] and replaced_id is None:
                 raise UserError("Это событие уже связано с нативным событием Discord.")
-            if event["state"] not in ("planning", "ready"):
+            if replaced_id is None and event["state"] not in ("planning", "ready"):
                 raise UserError("Для анонса переведи событие в подготовку или готово.")
             if event["starts"] <= time.time():
                 raise UserError("Для анонса начало должно быть в будущем.")
@@ -369,12 +374,23 @@ class RoleSync:
             try:
                 async with self.db.transaction() as conn:
                     current = await require_event(conn, event_id)
-                    if current["discord_id"]:
+                    if current["discord_id"] != replaced_id or (
+                        replaced_id is not None and current["state"] != "canceled"
+                    ):
                         raise UserError("Событие уже было анонсировано.")
+                    if replaced_id is not None:
+                        await conn.execute(
+                            "INSERT INTO superseded_events(discord_id) VALUES(?)", (replaced_id,)
+                        )
+                    state = "planning" if replaced_id is not None else current["state"]
                     await conn.execute(
-                        "UPDATE events SET discord_id=? WHERE id=?", (native.id, event_id)
+                        "UPDATE events SET discord_id=?,state=? WHERE id=?",
+                        (native.id, state, event_id),
                     )
-                    await audit(conn, event_id, actor, "event.announce", {"id": native.id})
+                    detail = {"id": native.id}
+                    if replaced_id is not None:
+                        detail["previous_discord_id"] = replaced_id
+                    await audit(conn, event_id, actor, "event.announce", detail)
             except Exception:
                 # Compensate a failed local link so retrying cannot create an orphan duplicate.
                 try:

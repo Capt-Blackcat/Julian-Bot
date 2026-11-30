@@ -390,6 +390,45 @@ async def test_voice_can_publish_without_end_but_external_needs_one(db):
     assert guild.create_scheduled_event.await_args.kwargs["end_time"] is None
 
 
+async def test_reannounce_canceled_event_keeps_task_and_ignores_old_discord_updates(db):
+    guild = Guild([])
+    sync = sync_for(db, guild)
+    planner = sync.bot.planner
+    start = int(time.time()) + 7200
+    old = NativeEvent(500, end=start + 3600)
+    old.start_time = datetime.fromtimestamp(start, UTC)
+    await sync.event_changed(old)
+    event = (await planner.all_events())[0]["id"]
+    task = await planner.add_task(event, "План", 42, None, None, 42)
+    old.status = discord.EventStatus.canceled
+    await sync.event_changed(old)
+    await sync.edit_calendar_event(event, 42, starts=start + 60, title="Снова в эфире")
+    await sync.event_changed(old, deleted=True)
+    assert (await planner.event(event))["title"] == "Снова в эфире"
+
+    new = NativeEvent(501, end=start + 3600)
+    new.name = "Снова в эфире"
+    new.start_time = datetime.fromtimestamp(start + 60, UTC)
+    guild.create_scheduled_event = AsyncMock(
+        side_effect=discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
+        )
+    )
+    with pytest.raises(UserError, match="права"):
+        await sync.announce(event, "Площадка", 42)
+    assert (await planner.event(event))["discord_id"] == 500
+
+    guild.create_scheduled_event.side_effect = None
+    guild.create_scheduled_event.return_value = new
+    assert await sync.announce(event, "Площадка", 42) == 501
+    await sync.event_changed(old, deleted=True)
+    rows = await planner.all_events()
+    assert [(row["id"], row["discord_id"], row["state"]) for row in rows] == [
+        (event, 501, "planning")
+    ]
+    assert (await planner.tasks(event))[0]["id"] == task
+
+
 async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db):
     guild = Guild([])
     sync = sync_for(db, guild)

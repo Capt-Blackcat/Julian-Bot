@@ -462,6 +462,14 @@ async def test_publish_button_reads_cover_selected_in_modal(task_ui):
     assert "https://discord.com/events/1/456" in interaction.followup.send.await_args.args[0]
 
 
+async def test_canceled_card_offers_repeat_instead_of_old_link(task_ui, eid):
+    view, interaction, _, _ = task_ui
+    await view.bot.db.write("UPDATE events SET discord_id=500,state='canceled' WHERE id=?", (eid,))
+    form = await open_form(view, interaction, "Повторить анонс")
+    assert form.card is view
+    assert all(getattr(item, "url", None) is None for item in view.children)
+
+
 async def test_event_slash_options_open_editor_and_configure_publication(task_ui, planner):
     view, interaction, _, _ = task_ui
     client = discord.Client(intents=discord.Intents.none())

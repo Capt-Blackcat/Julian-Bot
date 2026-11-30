@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS events (
  archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS events_dates ON events(archived, starts, ends);
+CREATE TABLE IF NOT EXISTS superseded_events (
+ discord_id INTEGER PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS tasks (
  id INTEGER PRIMARY KEY,
  event_id INTEGER NOT NULL REFERENCES events(id),

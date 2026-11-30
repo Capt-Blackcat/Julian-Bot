@@ -265,7 +265,11 @@ class Planner:
             )
             if native_stage:
                 raise UserError("Запускай и заверши опубликованное событие в Discord → События.")
-            if old["discord_id"] and set(changes).intersection(NATIVE_EVENT_FIELDS):
+            if (
+                old["discord_id"]
+                and old["state"] != "canceled"
+                and set(changes).intersection(NATIVE_EVENT_FIELDS)
+            ):
                 raise UserError("Данные связанного события нужно обновить одновременно в Discord.")
             new = old | changed_event_details(old, changes)
             new["state"] = state
@@ -630,7 +634,14 @@ class Planner:
             "canceled": "canceled",
         }
         async with self.db.transaction() as conn:
+            if await fetch_one(
+                conn, "SELECT 1 FROM superseded_events WHERE discord_id=?", (native["id"],)
+            ):
+                return None
             old = await fetch_one(conn, "SELECT * FROM events WHERE discord_id=?", (native["id"],))
+            if old and old["state"] == "canceled":
+                # Keep local planning edits once the linked Discord event is terminal.
+                return old["id"]
             stage = states[native["status"]]
             if (
                 old
