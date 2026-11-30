@@ -144,7 +144,7 @@ async def test_command_tree_constructs_and_serializes():
 
 
 async def test_long_note_is_visible_in_full_in_journal(db, planner, eid):
-    from eventops.commands import AuditView
+    from eventops.ui import AuditView
 
     text = "Подробная заметка " * 80
     await planner.note(eid, 42, text)

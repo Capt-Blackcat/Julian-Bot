@@ -11,6 +11,14 @@ EVENT_STATES = {
     "canceled": "Отменено",
 }
 TASK_STATES = {"todo": "⬜", "doing": "🔧", "blocked": "⛔", "done": "✅"}
+MAX_SELECTED_MEMBERS = 25
+
+EVENT_FIELDS = """
+e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees
+"""
+TASK_FIELDS = """
+t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
+"""
 
 
 class UserError(Exception):
@@ -89,6 +97,36 @@ async def require_task(conn, task_id):
     return row
 
 
+def assignee_ids(row):
+    return sorted(map(int, row["assignees"].split(","))) if row["assignees"] else []
+
+
+def normalize_people(value):
+    if isinstance(value, int):
+        value = [value]
+    people = sorted(set(value or ()))
+    if len(people) > MAX_SELECTED_MEMBERS:
+        raise UserError(f"За раз можно выбрать до {MAX_SELECTED_MEMBERS} человек.")
+    return people
+
+
+async def write_assignees(conn, kind, item_id, people):
+    # 'kind' is set by the planner, never from a Discord argument.
+    await conn.execute(f"DELETE FROM {kind}_assignees WHERE {kind}_id=?", (item_id,))
+    await conn.executemany(
+        f"INSERT INTO {kind}_assignees({kind}_id,user_id) VALUES(?,?)",
+        [(item_id, user_id) for user_id in people],
+    )
+
+
+async def read_assignees(conn, kind, item_id):
+    rows = await conn.execute_fetchall(
+        f"SELECT user_id FROM {kind}_assignees WHERE {kind}_id=? ORDER BY user_id",
+        (item_id,),
+    )
+    return [row["user_id"] for row in rows]
+
+
 async def validate_dependencies(conn, event_id):
     rows = await conn.execute_fetchall(
         "SELECT id,parent_id,depends_on FROM tasks WHERE event_id=? AND archived=0", (event_id,)
@@ -122,14 +160,16 @@ class Planner:
 
     async def create_event(self, title, starts, ends, group, owner, actor, *, open_end=False):
         title, group = clean(title, 120, "Название"), clean(group, 60, "Группа")
+        people = normalize_people(owner)
         if ends <= starts:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
                 "INSERT INTO events(title,starts,ends,group_name,owner_id,open_end) "
                 "VALUES(?,?,?,?,?,?)",
-                (title, starts, ends, group, owner, int(open_end)),
+                (title, starts, ends, group, next(iter(people), None), int(open_end)),
             )
+            await write_assignees(conn, "event", cur.lastrowid, people)
             await audit(
                 conn,
                 cur.lastrowid,
@@ -140,18 +180,23 @@ class Planner:
                     "starts": starts,
                     "ends": ends,
                     "group_name": group,
-                    "owner_id": owner,
+                    "assignees": people,
                 },
             )
             return cur.lastrowid
 
-    async def edit_event(self, event_id, actor, **changes):
+    async def edit_event(self, event_id, actor, *, assignees=..., **changes):
+        if assignees is not ...:
+            changes["owner_id"] = assignees
         allowed = {"title", "starts", "ends", "group_name", "owner_id", "state"}
         if not changes or set(changes) - allowed:
             raise UserError("Не указаны допустимые изменения.")
         async with self.db.transaction() as conn:
             old = await require_event(conn, event_id)
             new = old | changes
+            people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
+            if people is not None:
+                new["owner_id"] = next(iter(people), None)
             new["title"] = clean(new["title"], 120, "Название")
             new["group_name"] = clean(new["group_name"], 60, "Группа")
             if "ends" in changes:
@@ -203,13 +248,12 @@ class Planner:
                 )
                 + (event_id,),
             )
-            await audit(
-                conn,
-                event_id,
-                actor,
-                "event.edit",
-                {k: {"was": old[k], "now": new[k]} for k in changes},
-            )
+            detail = {k: {"was": old[k], "now": new[k]} for k in changes if k != "owner_id"}
+            if people is not None:
+                previous = await read_assignees(conn, "event", event_id)
+                await write_assignees(conn, "event", event_id, people)
+                detail["assignees"] = {"was": previous, "now": people}
+            await audit(conn, event_id, actor, "event.edit", detail)
 
     async def archive_event(self, event_id, actor):
         async with self.db.transaction() as conn:
@@ -219,7 +263,7 @@ class Planner:
 
     async def list_events(self, starts, ends, *, private, group=None):
         sql = (
-            "SELECT * FROM events WHERE archived=0 AND starts<? "
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 AND starts<? "
             "AND (ends>? OR (open_end=1 AND state='live'))"
         )
         args = [ends, starts]
@@ -230,8 +274,19 @@ class Planner:
             args.append(group)
         return await self.db.rows(sql + " ORDER BY starts,id", args)
 
+    async def all_events(self):
+        return await self.db.rows(
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 ORDER BY starts,id"
+        )
+
+    async def event(self, event_id):
+        return await self.db.one(
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE id=? AND archived=0", (event_id,)
+        )
+
     async def add_task(self, event_id, title, owner, parent, dependency, actor, *, deadline=None):
         title = clean(title, 160, "Задача")
+        people = normalize_people(owner)
         async with self.db.transaction() as conn:
             event = await require_event(conn, event_id)
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
@@ -263,8 +318,9 @@ class Planner:
             cur = await conn.execute(
                 "INSERT INTO tasks(event_id,parent_id,title,owner_id,depends_on,deadline) "
                 "VALUES(?,?,?,?,?,?)",
-                (event_id, parent, title, owner, dependency, deadline),
+                (event_id, parent, title, next(iter(people), None), dependency, deadline),
             )
+            await write_assignees(conn, "task", cur.lastrowid, people)
             await validate_dependencies(conn, event_id)
             await audit(
                 conn,
@@ -274,7 +330,7 @@ class Planner:
                 {
                     "task": cur.lastrowid,
                     "title": title,
-                    "owner": owner,
+                    "assignees": people,
                     "parent": parent,
                     "depends_on": dependency,
                     "deadline": deadline,
@@ -287,7 +343,16 @@ class Planner:
             return cur.lastrowid
 
     async def change_task(
-        self, task_id, actor, *, state=None, problem=None, owner=..., title=None, deadline=...
+        self,
+        task_id,
+        actor,
+        *,
+        state=None,
+        problem=None,
+        owner=...,
+        title=None,
+        deadline=...,
+        tags=(),
     ):
         async with self.db.transaction() as conn:
             old = await require_task(conn, task_id)
@@ -303,7 +368,8 @@ class Planner:
             if title is not None:
                 new["title"] = clean(title, 160, "Задача")
             if owner is not ...:
-                new["owner_id"] = owner
+                people = normalize_people(owner)
+                new["owner_id"] = next(iter(people), None)
             if new["state"] in ("doing", "done") and old["depends_on"]:
                 dependency = await require_task(conn, old["depends_on"])
                 if dependency["state"] != "done":
@@ -344,19 +410,30 @@ class Planner:
                 "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=? WHERE id=?",
                 tuple(new[k] for k in fields) + (task_id,),
             )
-            await audit(
-                conn,
-                old["event_id"],
-                actor,
-                "task.edit",
-                {
-                    "task": task_id,
-                    **{k: {"was": old[k], "now": new[k]} for k in fields if old[k] != new[k]},
+            detail = {
+                "task": task_id,
+                **{
+                    k: {"was": old[k], "now": new[k]}
+                    for k in fields
+                    if k != "owner_id" and old[k] != new[k]
                 },
-            )
+            }
+            if owner is not ...:
+                previous = await read_assignees(conn, "task", task_id)
+                await write_assignees(conn, "task", task_id, people)
+                if previous != people:
+                    detail["assignees"] = {"was": previous, "now": people}
+            action = "task.edit"
+            if state == "blocked":
+                action = "task.block"
+                detail.update(task_title=new["title"], text=new["problem"])
+                if tags:
+                    detail["tags"] = normalize_people(tags)
+            await audit(conn, old["event_id"], actor, action, detail)
             if new["state"] != "done" and event["state"] == "ready":
                 await conn.execute("UPDATE events SET state='planning' WHERE id=?", (event["id"],))
                 await audit(conn, event["id"], actor, "event.reopen", {"reason": "Открыта задача"})
+            return new
 
     async def remove_task(self, task_id, actor):
         async with self.db.transaction() as conn:
@@ -379,15 +456,36 @@ class Planner:
             await conn.executemany("UPDATE tasks SET archived=1 WHERE id=?", [(i,) for i in ids])
             await audit(conn, task["event_id"], actor, "task.archive", {"tasks": sorted(ids)})
 
-    async def note(self, event_id, actor, text):
+    async def note(self, event_id, actor, text, *, tags=()):
         text = clean(text, 1500, "Заметка")
+        detail = {"text": text}
+        if tags:
+            detail["tags"] = normalize_people(tags)
         async with self.db.transaction() as conn:
             await require_event(conn, event_id)
-            await audit(conn, event_id, actor, "note", {"text": text})
+            await audit(conn, event_id, actor, "note", detail)
+        return text
 
     async def tasks(self, event_id):
         return await self.db.rows(
-            "SELECT * FROM tasks WHERE event_id=? AND archived=0 ORDER BY id", (event_id,)
+            f"SELECT {TASK_FIELDS} FROM tasks AS t WHERE event_id=? AND archived=0 ORDER BY id",
+            (event_id,),
+        )
+
+    async def task(self, task_id):
+        return await self.db.one(
+            f"SELECT {TASK_FIELDS},e.title AS event_title FROM tasks AS t "
+            "JOIN events AS e ON e.id=t.event_id WHERE t.id=? AND t.archived=0 AND e.archived=0",
+            (task_id,),
+        )
+
+    async def assigned_tasks(self, user_id):
+        return await self.db.rows(
+            "SELECT t.*,e.title AS event_title FROM task_assignees AS a "
+            "JOIN tasks AS t ON t.id=a.task_id JOIN events AS e ON e.id=t.event_id "
+            "WHERE a.user_id=? AND t.archived=0 AND e.archived=0 "
+            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",
+            (user_id,),
         )
 
     async def sync_native(self, native):

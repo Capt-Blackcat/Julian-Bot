@@ -34,6 +34,17 @@ CREATE TABLE IF NOT EXISTS tasks (
  archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_event ON tasks(event_id, archived);
+CREATE TABLE IF NOT EXISTS event_assignees (
+ event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL,
+ PRIMARY KEY(event_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS task_assignees (
+ task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL,
+ PRIMARY KEY(task_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS task_assignees_by_user ON task_assignees(user_id, task_id);
 CREATE TABLE IF NOT EXISTS audit (
  id INTEGER PRIMARY KEY,
  event_id INTEGER NOT NULL,
@@ -74,14 +85,23 @@ class Database:
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
         version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-        if version not in (0, 1, 2):
+        if version not in (0, 1, 2, 3):
             raise RuntimeError(f"Неизвестная версия базы: {version}")
         await self.conn.executescript(SCHEMA)
         async with self.transaction() as conn:
             columns = await conn.execute_fetchall("PRAGMA table_info(tasks)")
             if not any(column[1] == "deadline" for column in columns):
                 await conn.execute("ALTER TABLE tasks ADD COLUMN deadline INTEGER")
-            await conn.execute("PRAGMA user_version=2")
+            if version < 3:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO task_assignees(task_id,user_id) "
+                    "SELECT id,owner_id FROM tasks WHERE owner_id IS NOT NULL"
+                )
+                await conn.execute(
+                    "INSERT OR IGNORE INTO event_assignees(event_id,user_id) "
+                    "SELECT id,owner_id FROM events WHERE owner_id IS NOT NULL"
+                )
+                await conn.execute("PRAGMA user_version=3")
 
     async def close(self):
         if self.conn:

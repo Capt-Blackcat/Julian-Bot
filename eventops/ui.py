@@ -1,10 +1,19 @@
 import calendar
+import json
 import logging
 from datetime import datetime, time, timedelta
 
 import discord
 
-from .domain import EVENT_STATES, TASK_STATES, UserError, date_range, parse_time
+from .domain import (
+    EVENT_STATES,
+    MAX_SELECTED_MEMBERS,
+    TASK_STATES,
+    UserError,
+    assignee_ids,
+    date_range,
+    parse_time,
+)
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 8
@@ -14,6 +23,45 @@ TASK_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
 
 def escaped(text):
     return discord.utils.escape_markdown(discord.utils.escape_mentions(str(text)))
+
+
+def user_tags(user_ids):
+    return " ".join(f"<@{user_id}>" for user_id in user_ids)
+
+
+def display_people(row, limit=None):
+    ids = assignee_ids(row)
+    shown = user_tags(ids[:limit])
+    if limit is not None and len(ids) > limit:
+        shown += f" +{len(ids) - limit}"
+    return shown or "Пока никто"
+
+
+def selected_people(interaction, values):
+    people = set()
+    for value in values:
+        user_id = int(getattr(value, "id", value))
+        member = (
+            value if isinstance(value, discord.Member) else interaction.guild.get_member(user_id)
+        )
+        if member is None or member.bot:
+            raise UserError("Выбери людей с этого сервера. Боты тут за компанию.")
+        people.add(user_id)
+    return sorted(people)
+
+
+def default_users(user_ids):
+    return [
+        discord.SelectDefaultValue(id=user_id, type=discord.SelectDefaultValueType.user)
+        for user_id in user_ids
+    ]
+
+
+def selected_channel(select):
+    if not select.values:
+        return None
+    value = select.values[0]
+    return int(getattr(value, "id", value))
 
 
 def organizer(bot, interaction):
@@ -90,10 +138,10 @@ def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
     for row in selected:
         dates = interval(row, tz)
         if private:
-            owner = f"<@{row['owner_id']}>" if row["owner_id"] else "не назначен"
+            owner = display_people(row, limit=2)
             lines.append(
-                f"**#{row['id']} · {escaped(row['title'])}**\n"
-                f"{dates}\n{escaped(row['group_name'])} · {EVENT_STATES[row['state']]}"
+                f"**#{row['id']} · {escaped(row['title'])[:185]}**\n"
+                f"{dates}\n{escaped(row['group_name'])[:85]} · {EVENT_STATES[row['state']]}"
                 f" · {owner}"
             )
         else:
@@ -243,6 +291,19 @@ def ordered_tasks(rows):
     return result
 
 
+async def refresh_checklist(card, interaction, reply, *, task_id=None):
+    try:
+        embed = await card.render(focus_task_id=task_id)
+        if interaction.message is None:
+            await interaction.followup.send(reply, embed=embed, view=card, ephemeral=True)
+            return
+        await interaction.edit_original_response(embed=embed, view=card)
+    except (discord.HTTPException, UserError):
+        log.warning("Could not refresh event %s checklist", card.event_id, exc_info=True)
+        reply += "\nКарточка не обновилась. Открой /чеклист заново."
+    await interaction.followup.send(reply, ephemeral=True)
+
+
 class TaskCreateModal(discord.ui.Modal):
     def __init__(self, card, parent=None):
         super().__init__(
@@ -252,7 +313,10 @@ class TaskCreateModal(discord.ui.Modal):
         self.parent_task_id = parent
         self.task_title = discord.ui.TextInput(max_length=160)
         self.assignee = discord.ui.UserSelect(
-            placeholder="Выбери человека", min_values=0, required=False
+            placeholder="Можно выбрать нескольких",
+            min_values=0,
+            max_values=MAX_SELECTED_MEMBERS,
+            required=False,
         )
         self.due = discord.ui.TextInput(placeholder="20.4 19:00", required=False, max_length=20)
         self.ping_channel = discord.ui.ChannelSelect(
@@ -280,7 +344,7 @@ class TaskCreateModal(discord.ui.Modal):
             discord.ui.Label(
                 text="Куда пингануть?",
                 component=self.ping_channel,
-                description="Выбери канал, чтобы сразу тегнуть ответственного. Можно пропустить.",
+                description="Выбери канал для пинга ответственных. Можно пропустить.",
             )
         )
 
@@ -288,20 +352,14 @@ class TaskCreateModal(discord.ui.Modal):
         bot = self.card.bot
         require_organizer(bot, interaction, user_id=self.card.user_id)
         actor = interaction.user
-        owner = self.assignee.values[0] if self.assignee.values else actor
-        if not isinstance(owner, discord.Member):
-            owner = interaction.guild.get_member(int(getattr(owner, "id", owner)))
-        if owner is None or owner.bot:
-            raise UserError("Выбери участника сервера. Боты тут за компанию.")
+        people = selected_people(interaction, self.assignee.values) or [actor.id]
         deadline = parse_deadline(str(self.due), bot.config.timezone)
-        target = self.ping_channel.values[0] if self.ping_channel.values else None
-        channel_id = int(getattr(target, "id", target)) if target is not None else None
-        has_card = interaction.message is not None
-        await interaction.response.defer(ephemeral=True, thinking=not has_card)
+        channel_id = selected_channel(self.ping_channel)
+        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
         task_id = await bot.planner.add_task(
             self.card.event_id,
             str(self.task_title),
-            owner.id,
+            people,
             self.parent_task_id,
             None,
             actor.id,
@@ -311,24 +369,105 @@ class TaskCreateModal(discord.ui.Modal):
         reply = f"Закинул задачу #{task_id} в список."
         if channel_id is not None:
             try:
-                channel = await ping_assignee(bot, interaction, task_id, channel_id)
+                channel = await ping_assignees(bot, interaction, task_id, channel_id)
             except UserError as exc:
                 reply += f"\nПинг не долетел. {exc}"
             else:
                 reply += f" Пинг долетел в {channel.mention}."
 
-        try:
-            embed = await self.card.render(focus_task_id=task_id)
-            if not has_card:
-                await interaction.followup.send(reply, embed=embed, view=self.card, ephemeral=True)
-                return
-            await interaction.edit_original_response(embed=embed, view=self.card)
-        except (discord.HTTPException, UserError):
-            log.warning(
-                "Could not refresh the checklist after creating task %s", task_id, exc_info=True
+        await refresh_checklist(self.card, interaction, reply, task_id=task_id)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class JournalEntryModal(discord.ui.Modal):
+    def __init__(self, card, task_id=None):
+        problem = task_id is not None
+        super().__init__(title="Где застряли?" if problem else "Заметка", timeout=600)
+        self.card = card
+        self.task_id = task_id
+        self.text = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=800 if problem else 1500
+        )
+        self.tags = discord.ui.UserSelect(
+            placeholder="Можно выбрать нескольких",
+            min_values=0,
+            max_values=MAX_SELECTED_MEMBERS,
+            required=False,
+        )
+        self.channel = discord.ui.ChannelSelect(
+            placeholder="Только в журнал",
+            channel_types=list(TASK_CHANNEL_TYPES),
+            min_values=0,
+            required=False,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Что мешает и чем помочь?" if problem else "Что записать?", component=self.text
             )
-            reply += "\nКарточка не обновилась. Открой /чеклист заново."
-        await interaction.followup.send(reply, ephemeral=True)
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Кого тегнуть?",
+                component=self.tags,
+                description="Пинг будет только если выберешь канал.",
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Куда отправить?",
+                component=self.channel,
+                description="Запись увидят все, у кого есть доступ к выбранному каналу.",
+            )
+        )
+
+    async def on_submit(self, interaction):
+        card = self.card
+        bot = card.bot
+        require_organizer(bot, interaction, user_id=card.user_id)
+        tags = selected_people(interaction, self.tags.values)
+        channel_id = selected_channel(self.channel)
+        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
+        event = await bot.planner.event(card.event_id)
+        if not event:
+            raise UserError("Событие уже в архиве.")
+        task_line = ""
+        if self.task_id is None:
+            text = await bot.planner.note(
+                card.event_id, interaction.user.id, str(self.text), tags=tags
+            )
+            title = "📝 Заметка"
+            reply = "Записал в журнал. Памяти не доверяю."
+        else:
+            task = await bot.planner.change_task(
+                self.task_id,
+                interaction.user.id,
+                state="blocked",
+                problem=str(self.text),
+                tags=tags,
+            )
+            text = task["problem"]
+            task_line = f"\nЗадача #{task['id']} · {escaped(task['title'])}"
+            title = "⛔ Проблема"
+            reply = "Пометил задачу как проблемную и записал причину в журнал."
+        bot.dirty = True
+        if channel_id is not None:
+            notice = discord.Embed(
+                title=title,
+                description=f"**{escaped(event['title'])}**{task_line}\n\n{escaped(text)}",
+                color=0xD95757 if self.task_id is not None else 0xA878FF,
+            )
+            notice.add_field(name="Записал", value=interaction.user.mention)
+            try:
+                target = await post_notice(interaction, channel_id, tags, notice)
+            except UserError as exc:
+                reply += f"\nСообщение не долетело. {exc}"
+            else:
+                reply += f" Отправил в {target.mention}."
+        elif tags:
+            reply += " Теги оставил в журнале."
+        await refresh_checklist(card, interaction, reply, task_id=self.task_id)
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
@@ -343,9 +482,7 @@ class TaskView(SafeView):
         self.rows = []
 
     async def render(self, *, focus_task_id=None):
-        event = await self.bot.db.one(
-            "SELECT * FROM events WHERE id=? AND archived=0", (self.event_id,)
-        )
+        event = await self.bot.planner.event(self.event_id)
         if not event:
             raise UserError("Событие архивировано.")
         self.rows = await self.bot.planner.tasks(self.event_id)
@@ -367,12 +504,13 @@ class TaskView(SafeView):
         embed.description = (
             f"{escaped(event['group_name'])} · {EVENT_STATES[event['state']]}\n"
             f"{interval(event, self.bot.config.timezone)}\n"
+            f"Ведут событие · {display_people(event, limit=4)}\n"
             f"✅ {done}/{len(self.rows)} · ⛔ {blocked}"
         )
         if not page_rows:
             embed.add_field(name="Задач пока ноль", value="Закинь первую кнопкой ниже.")
         for row, depth in page_rows:
-            owner = f"<@{row['owner_id']}>" if row["owner_id"] else "ответственный не назначен"
+            owner = display_people(row, limit=5)
             dependency = f" · зависит от #{row['depends_on']}" if row["depends_on"] else ""
             parent = f"↳ #{row['parent_id']} · " if depth else ""
             deadline = (
@@ -411,7 +549,7 @@ class TaskView(SafeView):
         for label, state in [
             ("В работу", "doing"),
             ("Готово", "done"),
-            ("Открыть", "todo"),
+            ("Вернуть в очередь", "todo"),
             ("Проблема", "blocked"),
         ]:
             button = discord.ui.Button(
@@ -425,25 +563,10 @@ class TaskView(SafeView):
 
             async def status(interaction, new_state=state):
                 task_id = self.selected
+                if task_id is None:
+                    raise UserError("Сначала выбери задачу.")
                 if new_state == "blocked":
-
-                    async def save(text, actor):
-                        await self.bot.planner.change_task(
-                            task_id, actor, state="blocked", problem=text
-                        )
-
-                    await interaction.response.send_modal(
-                        InputModal(
-                            self.bot,
-                            interaction.user.id,
-                            "Где застряли?",
-                            "Что мешает и чем помочь?",
-                            save,
-                            long=True,
-                            limit=800,
-                            refresh=self,
-                        )
-                    )
+                    await interaction.response.send_modal(JournalEntryModal(self, task_id))
                 else:
                     await interaction.response.defer()
                     await self.bot.planner.change_task(
@@ -466,27 +589,25 @@ class TaskView(SafeView):
             async def add(interaction, kind=action):
                 if kind != "note":
                     parent = self.selected if kind == "child" else None
+                    if kind == "child" and parent is None:
+                        raise UserError("Выбери, к какой задаче добавить подзадачу.")
                     await interaction.response.send_modal(TaskCreateModal(self, parent))
                     return
 
-                async def save(text, actor):
-                    await self.bot.planner.note(self.event_id, actor, text)
-                    return "Записал в журнал. Памяти не доверяю."
-
-                await interaction.response.send_modal(
-                    InputModal(
-                        self.bot,
-                        interaction.user.id,
-                        "Заметка",
-                        "Что записать?",
-                        save,
-                        long=True,
-                        refresh=self,
-                    )
-                )
+                await interaction.response.send_modal(JournalEntryModal(self))
 
             button.callback = add
             self.add_item(button)
+
+        journal = discord.ui.Button(label="Журнал", row=2)
+
+        async def open_journal(interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            view = AuditView(self.bot, interaction.user.id, self.event_id)
+            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+        journal.callback = open_journal
+        self.add_item(journal)
         for label, delta in [("←", -1), ("Обновить", 0), ("→", 1)]:
             button = discord.ui.Button(
                 label=label,
@@ -502,6 +623,7 @@ class TaskView(SafeView):
 
             button.callback = turn
             self.add_item(button)
+        add_all_events_button(self, row=3)
         settings = discord.ui.Button(
             label="Настроить задачу", row=4, disabled=self.selected is None
         )
@@ -513,6 +635,13 @@ class TaskView(SafeView):
 
         settings.callback = configure
         self.add_item(settings)
+        event_people = discord.ui.Button(label="Кто ведёт событие?", row=4)
+
+        async def configure_event(interaction):
+            await interaction.response.send_modal(EventPeopleModal(self, assignee_ids(event)))
+
+        event_people.callback = configure_event
+        self.add_item(event_people)
         return embed
 
 
@@ -520,6 +649,38 @@ async def send_tasks(bot, interaction, event_id):
     require_organizer(bot, interaction)
     view = TaskView(bot, interaction.user.id, event_id)
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+
+class EventPeopleModal(discord.ui.Modal):
+    def __init__(self, card, current_people):
+        super().__init__(title="Кто ведёт событие?", timeout=600)
+        self.card = card
+        self.people = discord.ui.UserSelect(
+            placeholder="Выбери участников",
+            min_values=0,
+            max_values=MAX_SELECTED_MEMBERS,
+            required=False,
+            default_values=default_users(current_people),
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Ответственные",
+                component=self.people,
+                description="Отметь весь список. Пустой выбор снимет назначения.",
+            )
+        )
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        ids = selected_people(interaction, self.people.values)
+        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
+        await card.bot.planner.edit_event(card.event_id, interaction.user.id, assignees=ids)
+        card.bot.dirty = True
+        await refresh_checklist(card, interaction, "Обновил список ответственных.")
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class PublicPanel(discord.ui.View):
@@ -608,6 +769,7 @@ class MonthView(SafeView):
 
             button.callback = turn
             self.add_item(button)
+        add_all_events_button(self, row=2)
         return embed
 
 
@@ -641,7 +803,18 @@ async def send_month(bot, interaction):
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
 
-async def ping_assignee(bot, interaction, task_id, channel_id):
+def add_all_events_button(view, *, row):
+    button = discord.ui.Button(label="Все события", row=row)
+
+    async def open_list(interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await send_event_list(view.bot, interaction)
+
+    button.callback = open_list
+    view.add_item(button)
+
+
+async def post_notice(interaction, channel_id, user_ids, notice):
     guild = interaction.guild
     channel = guild.get_channel(channel_id) if channel_id else None
     if not isinstance(channel, discord.TextChannel) or channel.type not in TASK_CHANNEL_TYPES:
@@ -649,35 +822,54 @@ async def ping_assignee(bot, interaction, task_id, channel_id):
     permissions = channel.permissions_for(interaction.user)
     if not permissions.view_channel or not permissions.send_messages:
         raise UserError("У тебя нет права писать в этот канал.")
-    task = await bot.db.one(
-        "SELECT t.*,e.title AS event_title FROM tasks t JOIN events e ON e.id=t.event_id "
-        "WHERE t.id=? AND t.archived=0 AND e.archived=0",
-        (task_id,),
-    )
-    if not task or not task["owner_id"]:
-        raise UserError("Сначала назначь ответственного.")
-
-    member = guild.get_member(task["owner_id"])
-    if not member or member.bot or not channel.permissions_for(member).view_channel:
-        raise UserError("Ответственный должен быть на сервере и видеть этот канал.")
-    deadline = (
-        stamp(task["deadline"], bot.config.timezone) if task["deadline"] is not None else "пока нет"
+    members = []
+    for user_id in user_ids:
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.HTTPException as exc:
+                raise UserError(f"Не нашёл участника <@{user_id}> на сервере.") from exc
+        if member.bot or not channel.permissions_for(member).view_channel:
+            raise UserError(f"<@{user_id}> должен видеть выбранный канал и быть участником.")
+        members.append(member)
+    tags = user_tags(user_ids)
+    if isinstance(notice, discord.Embed):
+        content, embed = tags or None, notice
+    else:
+        content, embed = (f"{tags}, {notice}" if tags else notice), None
+    allowed_mentions = discord.AllowedMentions(
+        everyone=False, roles=False, users=members, replied_user=False
     )
     try:
-        await channel.send(
-            f"{member.mention}, тебе задачка!\n"
-            f"**{escaped(task['event_title'])}** · {escaped(task['title'])}\n"
-            f"Дедлайн · {deadline}",
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=False, users=[member], replied_user=False
-            ),
-        )
+        await channel.send(content, embed=embed, allowed_mentions=allowed_mentions)
     except discord.Forbidden:
         raise UserError("Discord не дал мне написать туда. Проверь мои права в канале.") from None
     except discord.HTTPException as exc:
-        log.warning("Task %s notification failed: %s", task_id, exc)
-        raise UserError("Discord не принял сообщение. Пинг можно повторить из задачи.") from None
+        log.warning("Could not post notice to channel %s: %s", channel_id, exc)
+        raise UserError("Discord не принял сообщение.") from None
     return channel
+
+
+async def ping_assignees(bot, interaction, task_id, channel_id):
+    task = await bot.planner.task(task_id)
+    if not task:
+        raise UserError("Задача куда-то делась. Обнови чек-лист.")
+    people = assignee_ids(task)
+    if not people:
+        raise UserError("Сначала назначь ответственных.")
+    deadline = (
+        stamp(task["deadline"], bot.config.timezone) if task["deadline"] is not None else "пока нет"
+    )
+    address = "тебе" if len(people) == 1 else "вам"
+    return await post_notice(
+        interaction,
+        channel_id,
+        people,
+        f"{address} задачка!\n"
+        f"**{escaped(task['event_title'])}** · {escaped(task['title'])}\n"
+        f"Дедлайн · {deadline}",
+    )
 
 
 class TaskSettings(SafeView):
@@ -687,14 +879,10 @@ class TaskSettings(SafeView):
         self.channel_id = None
 
     async def render(self):
-        task = await self.bot.db.one(
-            "SELECT t.* FROM tasks t JOIN events e ON e.id=t.event_id "
-            "WHERE t.id=? AND t.archived=0 AND e.archived=0",
-            (self.task_id,),
-        )
+        task = await self.bot.planner.task(self.task_id)
         if not task:
             raise UserError("Задача куда-то делась. Обнови чек-лист.")
-        owner = f"<@{task['owner_id']}>" if task["owner_id"] else "Не назначен"
+        self.owner.default_values = default_users(assignee_ids(task))
         deadline = (
             stamp(task["deadline"], self.bot.config.timezone)
             if task["deadline"] is not None
@@ -703,19 +891,23 @@ class TaskSettings(SafeView):
         return discord.Embed(
             title=f"⚙ {task['title']}",
             description=(
-                f"Ответственный · {owner}\nДедлайн · {deadline}\n"
+                f"Ответственные · {display_people(task)}\nДедлайн · {deadline}\n"
                 + (f"Канал для уведомления · <#{self.channel_id}>" if self.channel_id else "")
             ),
             color=0xA878FF,
         )
 
-    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Кто берёт задачу?", row=0)
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="Кто берёт задачу?",
+        row=0,
+        min_values=0,
+        max_values=MAX_SELECTED_MEMBERS,
+    )
     async def owner(self, interaction, select):
         await interaction.response.defer()
-        member = select.values[0]
-        if not isinstance(member, discord.Member) or member.bot:
-            raise UserError("Выбери участника сервера.")
-        await self.bot.planner.change_task(self.task_id, interaction.user.id, owner=member.id)
+        people = selected_people(interaction, select.values)
+        await self.bot.planner.change_task(self.task_id, interaction.user.id, owner=people)
         await interaction.edit_original_response(embed=await self.render(), view=self)
 
     @discord.ui.select(
@@ -725,7 +917,7 @@ class TaskSettings(SafeView):
         channel_types=list(TASK_CHANNEL_TYPES),
     )
     async def channel(self, interaction, select):
-        self.channel_id = select.values[0].id
+        self.channel_id = selected_channel(select)
         await interaction.response.edit_message(embed=await self.render(), view=self)
 
     @discord.ui.button(label="Дедлайн", row=2)
@@ -750,5 +942,208 @@ class TaskSettings(SafeView):
     @discord.ui.button(label="Отправить с тегом", row=2)
     async def notify(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        channel = await ping_assignee(self.bot, interaction, self.task_id, self.channel_id)
+        channel = await ping_assignees(self.bot, interaction, self.task_id, self.channel_id)
         await interaction.followup.send(f"Пинг долетел в {channel.mention}.", ephemeral=True)
+
+
+class ResultsView(SafeView):
+    def __init__(self, bot, user_id):
+        super().__init__(bot, user_id)
+        self.page = 0
+
+    def page_controls(self, total):
+        for label, step in [("‹", -1), ("›", 1)]:
+            button = discord.ui.Button(
+                label=label, row=1, disabled=not 0 <= self.page + step < total
+            )
+
+            async def turn(interaction, offset=step):
+                await interaction.response.defer()
+                self.page += offset
+                await interaction.edit_original_response(embed=await self.render(), view=self)
+
+            button.callback = turn
+            self.add_item(button)
+
+
+class EventsView(ResultsView):
+    def __init__(self, bot, user_id, query):
+        super().__init__(bot, user_id)
+        self.query = query
+
+    async def render(self):
+        rows = await matching_events(self.bot, self.query)
+        embed, self.page, total = calendar_embed(
+            rows, self.bot.config.timezone, private=True, page=self.page
+        )
+        embed.title = "Поиск событий" if self.query else "Все события"
+        if not rows:
+            embed.description = "Ничего не нашёл. Может, название было чуть другим?"
+        self.clear_items()
+        add_event_picker(self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE])
+        self.page_controls(total)
+        return embed
+
+
+def event_number(query):
+    digits = query.removeprefix("#")
+    if digits.isascii() and digits.isdecimal() and len(digits) <= 18:
+        return int(digits)
+    return None
+
+
+async def matching_events(bot, query):
+    rows = await bot.planner.all_events()
+    value = query.strip().casefold()
+    number = event_number(value)
+    return [row for row in rows if value in row["title"].casefold() or row["id"] == number]
+
+
+async def send_event_list(bot, interaction, query=""):
+    require_organizer(bot, interaction)
+    view = EventsView(bot, interaction.user.id, query)
+    await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+
+AUDIT_ACTIONS = {
+    "event.create": "Создано событие",
+    "event.edit": "Изменено событие",
+    "event.archive": "Событие убрано в архив",
+    "event.restore": "Событие восстановлено",
+    "event.reopen": "Возобновлена подготовка",
+    "event.announce": "Опубликован анонс в Discord",
+    "task.create": "Добавлена задача",
+    "task.edit": "Изменена задача",
+    "task.block": "Проблема с задачей",
+    "task.archive": "Удалены задачи",
+    "note": "Заметка",
+    "discord.import": "Добавлено событие Discord",
+    "discord.update": "Обновлено событие Discord",
+    "discord.unavailable": "Событие завершено или удалено в Discord",
+}
+AUDIT_FIELDS = {
+    "title": "Название",
+    "group_name": "Группа",
+    "starts": "Начало",
+    "ends": "Конец",
+    "state": "Статус",
+    "status": "Статус Discord",
+    "owner_id": "Ответственный",
+    "owner": "Ответственный",
+    "assignees": "Ответственные",
+    "tags": "Кого отметили",
+    "parent": "Родительская задача",
+    "depends_on": "Зависит от",
+    "task": "Задача",
+    "tasks": "Задачи",
+    "problem": "Проблема",
+    "deadline": "Дедлайн",
+    "reason": "Причина",
+    "id": "ID Discord",
+    "open_end": "Окончание не задано",
+}
+
+
+def audit_value(key, value):
+    if value is None:
+        return "не задано"
+    if key in ("starts", "ends", "deadline"):
+        return f"<t:{value}:f>"
+    if key in ("owner", "owner_id"):
+        return f"<@{value}>"
+    if key in ("assignees", "tags"):
+        return user_tags(value) or "пока никто"
+    if key == "task":
+        return f"#{value}"
+    if key == "state":
+        return EVENT_STATES.get(
+            value,
+            {"todo": "Открыта", "doing": "В работе", "blocked": "Проблема", "done": "Готово"}.get(
+                value, value
+            ),
+        )
+    return escaped(value)
+
+
+def audit_body(detail):
+    lines = []
+    if "text" in detail:
+        if "task" in detail:
+            label = f"**Задача #{detail['task']}**"
+            if detail.get("task_title"):
+                label += f" · {escaped(detail['task_title'])}"
+            lines.append(label)
+        lines.append(escaped(detail["text"]))
+        if detail.get("tags"):
+            lines.append(f"**Кого отметили** · {user_tags(detail['tags'])}")
+        return "\n\n".join(lines)
+    for key, value in detail.items():
+        if isinstance(value, dict) and "was" in value:
+            text = f"{audit_value(key, value['was'])} → {audit_value(key, value['now'])}"
+        else:
+            text = audit_value(key, value)
+        lines.append(f"**{AUDIT_FIELDS.get(key, key)}:** {text}")
+    return "\n".join(lines) or "Без дополнительных данных."
+
+
+class AuditView(ResultsView):
+    def __init__(self, bot, user_id, event_id):
+        super().__init__(bot, user_id)
+        self.event_id = event_id
+        self.filter = "all"
+
+    async def render(self):
+        where = "event_id=?"
+        if self.filter == "notes":
+            where += " AND action='note'"
+        elif self.filter == "problems":
+            # Before v1.3, the blocker text was logged in the task.edit diff.
+            where += (
+                " AND (action='task.block' OR (action='task.edit' AND "
+                "(json_extract(detail,'$.state.now')='blocked' "
+                "OR json_extract(detail,'$.problem.now')<>'')))"
+            )
+        count = await self.bot.db.one(
+            f"SELECT count(*) AS n FROM audit WHERE {where}", (self.event_id,)
+        )
+        total = count["n"]
+        self.page = min(max(self.page, 0), max(0, total - 1))
+        row = await self.bot.db.one(
+            f"SELECT * FROM audit WHERE {where} ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (self.event_id, self.page),
+        )
+        embed = discord.Embed(
+            title=f"Журнал события #{self.event_id}",
+            description="Тут пока пусто.",
+            color=0xA878FF,
+        )
+        if row:
+            author = f"<@{row['actor_id']}>" if row["actor_id"] else "Discord / бот"
+            text = audit_body(json.loads(row["detail"]))
+            action = AUDIT_ACTIONS.get(row["action"], row["action"])
+            embed.title += f" · {action}"
+            embed.description = f"{author} · <t:{row['created']}:f>\n\n{text}"[:4096]
+            embed.set_footer(text=f"{self.page + 1}/{max(1, total)}")
+        self.clear_items()
+        select = discord.ui.Select(
+            placeholder="Что показать?",
+            row=0,
+            options=[
+                discord.SelectOption(label=label, value=key, default=key == self.filter)
+                for key, label in (
+                    ("all", "Весь журнал"),
+                    ("notes", "Заметки"),
+                    ("problems", "Проблемы"),
+                )
+            ],
+        )
+
+        async def choose(interaction):
+            await interaction.response.defer()
+            self.filter, self.page = select.values[0], 0
+            await interaction.edit_original_response(embed=await self.render(), view=self)
+
+        select.callback = choose
+        self.add_item(select)
+        self.page_controls(max(1, total))
+        return embed

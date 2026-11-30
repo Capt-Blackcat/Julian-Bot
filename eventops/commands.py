@@ -1,21 +1,20 @@
-import json
-
 import discord
 from discord import app_commands
 
 from .domain import EVENT_STATES, TASK_STATES, UserError, audit, parse_time
 from .ui import (
-    PAGE_SIZE,
+    AuditView,
     PublicPanel,
-    SafeView,
+    ResultsView,
     TaskSettings,
-    add_event_picker,
-    calendar_embed,
     error_reply,
     escaped,
+    event_number,
     local_date,
+    matching_events,
     organizer,
     require_organizer,
+    send_event_list,
     send_month,
     send_tasks,
     stamp,
@@ -30,112 +29,6 @@ async def privileged(bot, interaction):
 async def saved(bot, interaction, text="Записал. Можно выдыхать."):
     bot.dirty = True
     await interaction.followup.send(text, ephemeral=True)
-
-
-AUDIT_ACTIONS = {
-    "event.create": "Создано событие",
-    "event.edit": "Изменено событие",
-    "event.archive": "Событие убрано в архив",
-    "event.restore": "Событие восстановлено",
-    "event.reopen": "Возобновлена подготовка",
-    "event.announce": "Опубликован анонс в Discord",
-    "task.create": "Добавлена задача",
-    "task.edit": "Изменена задача",
-    "task.archive": "Удалены задачи",
-    "note": "Заметка",
-    "discord.import": "Добавлено событие Discord",
-    "discord.update": "Обновлено событие Discord",
-    "discord.unavailable": "Событие завершено или удалено в Discord",
-}
-AUDIT_FIELDS = {
-    "title": "Название",
-    "group_name": "Группа",
-    "starts": "Начало",
-    "ends": "Конец",
-    "state": "Статус",
-    "status": "Статус Discord",
-    "owner_id": "Ответственный",
-    "owner": "Ответственный",
-    "parent": "Родительская задача",
-    "depends_on": "Зависит от",
-    "task": "Задача",
-    "tasks": "Задачи",
-    "problem": "Проблема",
-    "deadline": "Дедлайн",
-    "reason": "Причина",
-    "id": "ID Discord",
-    "open_end": "Окончание не задано",
-}
-
-
-def audit_value(key, value):
-    if value is None:
-        return "не задано"
-    if key in ("starts", "ends", "deadline"):
-        return f"<t:{value}:f>"
-    if key in ("owner", "owner_id"):
-        return f"<@{value}>"
-    if key == "state":
-        return EVENT_STATES.get(
-            value,
-            {"todo": "Открыта", "doing": "В работе", "blocked": "Проблема", "done": "Готово"}.get(
-                value, value
-            ),
-        )
-    return escaped(value)
-
-
-def audit_body(detail):
-    if "text" in detail:
-        return escaped(detail["text"])
-    lines = []
-    for key, value in detail.items():
-        if isinstance(value, dict) and "was" in value:
-            text = f"{audit_value(key, value['was'])} → {audit_value(key, value['now'])}"
-        else:
-            text = audit_value(key, value)
-        lines.append(f"**{AUDIT_FIELDS.get(key, key)}:** {text}")
-    return "\n".join(lines) or "Без дополнительных данных."
-
-
-class AuditView(SafeView):
-    def __init__(self, bot, user_id, event_id):
-        super().__init__(bot, user_id)
-        self.event_id, self.page = event_id, 0
-
-    async def render(self):
-        rows = await self.bot.db.rows(
-            "SELECT * FROM audit WHERE event_id=? ORDER BY id DESC", (self.event_id,)
-        )
-        if not rows:
-            raise UserError("Пока нечего листать. Журнал пуст.")
-        total = len(rows)
-        self.page = min(max(self.page, 0), total - 1)
-        row = rows[self.page]
-        author = f"<@{row['actor_id']}>" if row["actor_id"] else "Discord / бот"
-        text = audit_body(json.loads(row["detail"]))
-        embed = discord.Embed(
-            title=f"Журнал #{self.event_id} · {AUDIT_ACTIONS.get(row['action'], row['action'])}",
-            description=f"{author} · <t:{row['created']}:f>\n\n{text}"[:4096],
-            color=0xA878FF,
-        )
-        embed.set_footer(text=f"{self.page + 1}/{total}")
-        self.clear_items()
-        for label, delta in [("←", -1), ("→", 1)]:
-            button = discord.ui.Button(
-                label=label,
-                disabled=(delta == -1 and self.page == 0)
-                or (delta == 1 and self.page + 1 >= total),
-            )
-
-            async def turn(interaction, step=delta):
-                await interaction.response.defer()
-                self.page += step
-                await interaction.edit_original_response(embed=await self.render(), view=self)
-
-            button.callback = turn
-            self.add_item(button)
-        return embed
 
 
 def install_commands(bot):
@@ -174,14 +67,12 @@ def install_commands(bot):
     @event.command(name="список", description="Открыть список существующих событий")
     async def event_list(interaction: discord.Interaction):
         await privileged(bot, interaction)
-        view = EventsView(bot, interaction.user.id, "")
-        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+        await send_event_list(bot, interaction)
 
     @event.command(name="найти", description="Найти событие по части названия")
     async def event_search(interaction: discord.Interaction, название: str):
         await privileged(bot, interaction)
-        view = EventsView(bot, interaction.user.id, название.strip())
-        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+        await send_event_list(bot, interaction, название.strip())
 
     @task.command(name="список", description="Задачи и дедлайны по участнику; без участника — мои")
     async def personal_tasks(
@@ -287,7 +178,7 @@ def install_commands(bot):
         )
 
     @event.command(
-        name="назначить", description="Назначить ответственного за событие; пусто — снять"
+        name="назначить", description="Назначить одного ведущего события. Пусто — снять всех."
     )
     async def event_owner(
         interaction: discord.Interaction, событие: int, участник: discord.Member | None = None
@@ -321,10 +212,36 @@ def install_commands(bot):
             await audit(conn, событие, interaction.user.id, "event.restore", {})
         await saved(bot, interaction)
 
-    @bot.tree.command(name="чеклист", description="Интерактивный список задач и подзадач события")
-    async def checklist(interaction: discord.Interaction, событие: int):
+    @bot.tree.command(name="чеклист", description="Открыть задачи события или список всех событий")
+    @app_commands.describe(
+        событие="Название или номер. Оставь пустым, чтобы посмотреть весь список."
+    )
+    async def checklist(interaction: discord.Interaction, событие: str | None = None):
         await privileged(bot, interaction)
-        await send_tasks(bot, interaction, событие)
+        query = (событие or "").strip()
+        if not query:
+            await send_event_list(bot, interaction)
+            return
+        event_id = event_number(query)
+        if event_id is not None and await bot.planner.event(event_id):
+            await send_tasks(bot, interaction, event_id)
+            return
+        matches = await matching_events(bot, query)
+        exact = [row for row in matches if row["title"].casefold() == query.casefold()]
+        if len(exact or matches) == 1:
+            await send_tasks(bot, interaction, (exact or matches)[0]["id"])
+        else:
+            await send_event_list(bot, interaction, query)
+
+    @checklist.autocomplete("событие")
+    async def suggest_event(interaction: discord.Interaction, current: str):
+        if not organizer(bot, interaction):
+            return []
+        rows = await matching_events(bot, current)
+        return [
+            app_commands.Choice(name=f"#{row['id']} · {row['title']}"[:100], value=f"#{row['id']}")
+            for row in rows[:25]
+        ]
 
     @task.command(name="добавить", description="Задача с ответственным, родителем или зависимостью")
     @app_commands.describe(
@@ -350,12 +267,12 @@ def install_commands(bot):
         )
         await saved(bot, interaction, f"Закинул задачу #{tid} в список.")
 
-    @task.command(name="статус", description="Открыта / в работе / проблема / готово")
+    @task.command(name="статус", description="В очереди / в работе / проблема / готово")
     @app_commands.choices(
         статус=[
             app_commands.Choice(name=v, value=k)
             for k, v in {
-                "todo": "Открыта",
+                "todo": "В очереди",
                 "doing": "В работе",
                 "blocked": "Проблема",
                 "done": "Готово",
@@ -369,7 +286,10 @@ def install_commands(bot):
         await bot.planner.change_task(задача, interaction.user.id, state=статус, problem=причина)
         await saved(bot, interaction)
 
-    @task.command(name="назначить", description="Назначить ответственного за задачу; пусто — снять")
+    @task.command(
+        name="назначить",
+        description="Заменить ответственных одним участником. Пусто — снять всех.",
+    )
     async def task_owner(
         interaction: discord.Interaction, задача: int, участник: discord.Member | None = None
     ):
@@ -446,8 +366,8 @@ def install_commands(bot):
             "**«Ивентовый»** выдаю за «Интересно» в событии Discord.\n"
             "**Организаторы:** /календарь показать, /событие список, /событие найти.\n"
             "**Новое событие:** /событие добавить. Дата 20.4, время 19:00.\n"
-            "**Задачи:** /чеклист → «Добавить задачу». Назначь человека, дедлайн и пинг там же.\n"
-            "**История:** /журнал заметка и /журнал показать.",
+            "**Задачи:** /чеклист по названию или номеру. Без параметров покажу все события.\n"
+            "**История:** «Журнал» в чек-листе. Из «Заметки» и «Проблемы» можно пингануть людей.",
             ephemeral=True,
         )
 
@@ -462,58 +382,13 @@ def install_commands(bot):
         await error_reply(interaction, error)
 
 
-class ResultsView(SafeView):
-    def __init__(self, bot, user_id):
-        super().__init__(bot, user_id)
-        self.page = 0
-
-    def page_controls(self, total):
-        for label, step in [("‹", -1), ("›", 1)]:
-            button = discord.ui.Button(
-                label=label, row=1, disabled=not 0 <= self.page + step < total
-            )
-
-            async def turn(interaction, offset=step):
-                await interaction.response.defer()
-                self.page += offset
-                await interaction.edit_original_response(embed=await self.render(), view=self)
-
-            button.callback = turn
-            self.add_item(button)
-
-
-class EventsView(ResultsView):
-    def __init__(self, bot, user_id, query):
-        super().__init__(bot, user_id)
-        self.query = query.casefold()
-
-    async def render(self):
-        rows = await self.bot.db.rows("SELECT * FROM events WHERE archived=0 ORDER BY starts,id")
-        rows = [r for r in rows if self.query in r["title"].casefold()]
-        embed, self.page, total = calendar_embed(
-            rows, self.bot.config.timezone, private=True, page=self.page
-        )
-        embed.title = "Поиск событий" if self.query else "Все события"
-        if not rows:
-            embed.description = "Ничего не нашёл. Может, название было чуть другим?"
-        self.clear_items()
-        add_event_picker(self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE])
-        self.page_controls(total)
-        return embed
-
-
 class AssignedView(ResultsView):
     def __init__(self, bot, user_id, owner_id):
         super().__init__(bot, user_id)
         self.owner_id = owner_id
 
     async def render(self):
-        rows = await self.bot.db.rows(
-            "SELECT t.*, e.title AS event_title FROM tasks t JOIN events e ON e.id=t.event_id "
-            "WHERE t.owner_id=? AND t.archived=0 AND e.archived=0 "
-            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",
-            (self.owner_id,),
-        )
+        rows = await self.bot.planner.assigned_tasks(self.owner_id)
         total = max(1, (len(rows) + 7) // 8)
         self.page = max(0, min(self.page, total - 1))
         shown = rows[self.page * 8 : (self.page + 1) * 8]

@@ -42,15 +42,17 @@ Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exac
 
 Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
 
+Task and event assignees are stored in separate association tables. Schema version 3 backfills the previous single owner on first start. Reopening a task clears its current blocker and retains the journal entry. Earlier blocker changes remain visible in the Problems filter.
+
 ## Information boundaries
 
-Public rendering receives records but interpolates only dates and the constant “Событие”. Titles, group names, responsible IDs, internal IDs and native links are absent from public embeds. Draft/terminal/archived events are excluded from the public list. A complete list is available through paginated private responses.
+The public calendar message contains only an entry button. The month and all non-archived events are opened privately.
 
-Organizer access uses configured role IDs or administrator permission, scoped to the configured guild. It is checked for every slash mutation, private component click and modal submission. A removed organizer role cannot keep using a previously opened view. All sends default to disabled mentions; responsible IDs display as mentions without sending notifications.
+Organizer access uses the configured role in the configured guild. It is checked for slash mutations, autocomplete, private component clicks and modal submissions. Notifications are optional. They are sent only to the organizer's selected channel, with the explicitly selected mentions or, for task notifications, the task's assignees.
 
 The bot cannot hide native event names in Discord's own UI, retroactively revoke screenshots, or render two different versions of one shared Discord message. Shared cards always use public rendering; a persistent button opens a caller-specific private response. Private responses are not posted into organizer channels by accident.
 
-Shared panels store only channel/message IDs and their fixed range or dynamic-range marker. They survive process restarts, and their buttons have stable custom IDs. Updates run every 30 seconds after changes and at least once a minute for moving ranges; unchanged content is not edited. Deleted messages/channels are removed from the panel registry, while permission failures are logged and retried. Personal views have a ten-minute lifetime and refresh on demand.
+Shared panels store channel/message IDs and survive process restarts. Unchanged panels are not edited. Deleted messages/channels are removed from the registry, while permission failures are logged and retried. Personal views have a ten-minute lifetime and refresh on demand.
 
 ## Validation boundary
 

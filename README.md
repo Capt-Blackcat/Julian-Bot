@@ -10,7 +10,7 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 - Reconciles all subscriptions and actual role holders on startup, reconnect and every 10 minutes. Processes normal gateway changes immediately; explicit end times are checked every 30 seconds. Failed REST reads never overwrite the previous subscription snapshot.
 - Imports existing native events automatically. Internal calendar events can be announced as native external events without losing their checklist or history.
 - Opens an organizer-only monthly grid, event search, and task lists by assignee. Shared cards contain only an entry button.
-- Provides tasks, up to four hierarchy levels, one responsible member per item, prerequisites, blocked reasons, status buttons, notes and author/time audit history. Rejects dependency cycles, unfinished parent completion and invalid prerequisite transitions.
+- Supports multiple assignees per event or task, up to four levels of subtasks, deadlines, and prerequisites. The event card opens its journal with separate filters for notes and blockers. Both can be sent to a chosen Discord channel with specific mentions.
 - Stores shared calendar cards and data across restarts. Refreshes changed cards within 30 seconds and avoids unchanged message edits.
 
 ## Run locally
