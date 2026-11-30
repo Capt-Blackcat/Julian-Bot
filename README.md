@@ -12,6 +12,7 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 - Opens an organizer-only monthly grid, event search, and task lists by assignee. Calendar launchers and organizer replies are private.
 - Organizes events into multiple groups. Group panels open events with expandable subtask lists and visible statuses.
 - Supports multiple assignees per event or task, up to four levels of subtasks, descriptions, deadlines, and prerequisites. Task settings put editable fields, links, status and the task journal on one card. Notes and blockers can be sent to a chosen Discord channel with specific mentions.
+- Supports scheduled reminders for Discord events, internal events, event deadlines and task deadlines. Discord reminders target the configured event role. Publication requires a private confirmation and queues a channel post.
 - Provides a complete organizer guide through `/помощь` and `/help`. Both show an access notice for other members.
 
 ## Run locally
@@ -64,7 +65,7 @@ Invite with `bot` and `applications.commands` scopes, **Server Install**, and th
 
 Do **not** grant Administrator. Put the bot's highest role **above “Ивентовый”**. The existing event role must be a dedicated normal role, not `@everyone`, a managed role or the organizer role. Its membership is controlled by this bot: manual assignments without subscriptions are removed during reconciliation.
 
-Set `GUILD_ID`, `EVENT_ROLE_ID`, `ORGANIZER_ROLE_ID` by ID, not by name. Administrators also need the configured organizer role. All mutations and private views check access at runtime, including callbacks and submitted forms. Command visibility alone is not authorization.
+Set `GUILD_ID`, `EVENT_ROLE_ID`, `ORGANIZER_ROLE_ID` by ID, not by name. Administrators also need the configured organizer role. All mutations and private views check access at runtime, including callbacks and submitted forms. To expose slash commands to organizers, open the server's **Integrations → Julian** settings and allow the organizer role for the app's commands. The bot registers commands with default permissions disabled.
 
 ## Configuration
 
@@ -84,7 +85,7 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Version 1.7 upgrades existing schema versions 4, 5 and 6 in place. It migrates each existing event group into a membership. With a fresh database, Julian imports the events currently on Discord after startup.
+Version 1.8 upgrades existing schema versions 4 through 7 in place and keeps event and task identifiers. With a fresh database, Julian imports the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
 

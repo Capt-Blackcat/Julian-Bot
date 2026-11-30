@@ -10,7 +10,8 @@ GROUP_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS groups (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
-        name_key TEXT NOT NULL UNIQUE
+        name_key TEXT NOT NULL UNIQUE,
+        archived INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS event_groups (
         event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -20,6 +21,7 @@ GROUP_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
 GROUP_SEEDS = ", ".join(f"('{name}','{group_key(name)}')" for name in DEFAULT_GROUPS)
+SCHEMA_VERSION = 8
 
 EVENT_COLUMNS = """
  id INTEGER PRIMARY KEY,
@@ -58,12 +60,17 @@ CREATE TABLE IF NOT EXISTS tasks (
  description TEXT NOT NULL DEFAULT '',
  deadline INTEGER,
  owner_id INTEGER,
+ creator_id INTEGER,
+ reminders_enabled INTEGER NOT NULL DEFAULT 1,
  state TEXT NOT NULL DEFAULT 'todo' CHECK(state IN ('todo','doing','blocked','done')),
  problem TEXT NOT NULL DEFAULT '',
  depends_on INTEGER REFERENCES tasks(id),
  archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_event ON tasks(event_id, archived);
+CREATE INDEX IF NOT EXISTS task_deadlines ON tasks(deadline)
+ WHERE archived=0 AND reminders_enabled=1;
+CREATE INDEX IF NOT EXISTS event_deadlines ON events(deadline) WHERE archived=0;
 CREATE TABLE IF NOT EXISTS event_assignees (
  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
  user_id INTEGER NOT NULL,
@@ -103,8 +110,37 @@ CREATE TABLE IF NOT EXISTS panels (
  ends INTEGER
 );
 {";".join(GROUP_SCHEMA)};
-INSERT INTO groups(name,name_key) VALUES {GROUP_SEEDS} ON CONFLICT(name_key) DO NOTHING;
-PRAGMA user_version=7;
+CREATE TABLE IF NOT EXISTS announcement_defaults (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ channel_id INTEGER NOT NULL,
+ role_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_announcements (
+ native_id INTEGER PRIMARY KEY,
+ event_id INTEGER NOT NULL REFERENCES events(id),
+ channel_id INTEGER NOT NULL,
+ role_id INTEGER NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending',
+ next_attempt INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reminder_settings (
+ kind TEXT PRIMARY KEY,
+ channel_id INTEGER,
+ offsets TEXT NOT NULL,
+ role_id INTEGER,
+ user_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+ kind TEXT NOT NULL,
+ subject_id INTEGER NOT NULL,
+ due INTEGER NOT NULL,
+ minutes INTEGER NOT NULL,
+ status TEXT NOT NULL,
+ retry_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(kind,subject_id,due,minutes)
+);
+{{group_seed}}
+PRAGMA user_version={SCHEMA_VERSION};
 COMMIT;
 """
 
@@ -121,7 +157,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5, 6, 7):
+            if version not in (0, 4, 5, 6, 7, SCHEMA_VERSION):
                 raise RuntimeError(
                     f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
                     f"Существующая база: {self.path} (версия {version})."
@@ -135,7 +171,15 @@ class Database:
                     raise RuntimeError(f"Укажи новый DATABASE_PATH в .env: {self.path}.")
             if version in (4, 5, 6):
                 await self.migrate_events()
-            await self.conn.executescript(SCHEMA)
+            if version in (4, 5, 6, 7):
+                await self.migrate_notifications()
+            seeds = ""
+            if version == 0:
+                seeds = (
+                    f"INSERT INTO groups(name,name_key) VALUES {GROUP_SEEDS} "
+                    "ON CONFLICT DO NOTHING;"
+                )
+            await self.conn.executescript(SCHEMA.replace("{group_seed}", seeds))
         except BaseException:
             await self.close()
             raise
@@ -146,7 +190,7 @@ class Database:
         try:
             async with self.transaction() as conn:
                 version = (await conn.execute_fetchall("PRAGMA user_version"))[0][0]
-                if version == 7:
+                if version >= 7:
                     return
                 description = "description" if version >= 5 else "''"
                 deadline = "deadline" if version >= 6 else "NULL"
@@ -185,6 +229,22 @@ class Database:
                 await conn.execute("PRAGMA user_version=7")
         finally:
             await self.conn.execute("PRAGMA foreign_keys=ON")
+
+    async def migrate_notifications(self):
+        async with self.transaction() as conn:
+            group_columns = await conn.execute_fetchall("PRAGMA table_info(groups)")
+            if "archived" not in {row["name"] for row in group_columns}:
+                await conn.execute("ALTER TABLE groups ADD archived INTEGER NOT NULL DEFAULT 0")
+            task_columns = await conn.execute_fetchall("PRAGMA table_info(tasks)")
+            if task_columns and "creator_id" not in {row["name"] for row in task_columns}:
+                await conn.execute("ALTER TABLE tasks ADD creator_id INTEGER")
+                await conn.execute(
+                    "ALTER TABLE tasks ADD reminders_enabled INTEGER NOT NULL DEFAULT 1"
+                )
+                await conn.execute(
+                    "UPDATE tasks SET creator_id=(SELECT actor_id FROM audit "
+                    "WHERE task_id=tasks.id AND action='task.create' ORDER BY id LIMIT 1)"
+                )
 
     async def close(self):
         if self.conn:

@@ -494,3 +494,25 @@ async def test_missing_native_event_offline_preserves_archive_and_history(db):
     assert row["state"] == "done"
     assert not member.role_ids
     assert await db.rows("SELECT * FROM audit WHERE action='discord.unavailable'")
+
+
+async def test_cancel_published_event_stops_upcoming_notifications_and_preserves_card(db):
+    guild = Guild([])
+    sync = sync_for(db, guild)
+    native = NativeEvent(500, end=int(time.time()) + 3600)
+    await sync.event_changed(native)
+    event = (await sync.bot.planner.all_events())[0]
+    guild.fetch_scheduled_event = AsyncMock(return_value=native)
+    native.edit = AsyncMock()
+    await db.write("INSERT INTO interests(event_id,user_id) VALUES(500,42)")
+    with pytest.raises(UserError, match="отменить"):
+        await sync.bot.planner.archive_event(event["id"], 42, unpublished_only=True)
+    await sync.cancel_event(event["id"], 42)
+    native.edit.assert_awaited_once()
+    assert native.edit.await_args.kwargs["status"] == discord.EventStatus.canceled
+    row = await sync.bot.planner.event(event["id"])
+    assert row["state"] == "canceled" and row["discord_id"] == 500
+    assert (await db.one("SELECT status FROM role_events WHERE id=500"))["status"] == "canceled"
+    assert not await db.rows("SELECT * FROM interests WHERE event_id=500")
+    entry = await db.one("SELECT actor_id FROM audit WHERE action='event.cancel'")
+    assert entry["actor_id"] == 42

@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +11,7 @@ from discord.app_commands.namespace import ResolveKey
 
 from eventops.commands import install_commands
 from eventops.domain import UserError, assignee_ids
+from eventops.notifications import Notifier
 from eventops.roles import RoleSync
 from eventops.ui import (
     AuditView,
@@ -41,8 +43,12 @@ def task_ui(db, planner, eid):
     interaction = SimpleNamespace(
         guild_id=1,
         guild=SimpleNamespace(
+            id=1,
+            unavailable=False,
+            me=object(),
             get_member={42: organizer, 43: assignee}.get,
             get_channel={123: channel}.get,
+            get_role=lambda _: None,
         ),
         user=organizer,
         message=object(),
@@ -59,9 +65,13 @@ def task_ui(db, planner, eid):
     bot = SimpleNamespace(
         db=db,
         planner=planner,
-        config=SimpleNamespace(guild_id=1, organizer_role_id=3, timezone=ZoneInfo("UTC")),
+        config=SimpleNamespace(
+            guild_id=1, organizer_role_id=3, event_role_id=5, timezone=ZoneInfo("UTC")
+        ),
+        get_guild=lambda _: interaction.guild,
     )
     bot.roles = RoleSync(bot)
+    bot.notifier = Notifier(bot)
     return TaskView(bot, organizer.id, eid), interaction, assignee, channel
 
 
@@ -82,7 +92,7 @@ async def choose_values(view, interaction, *values):
     await menu.callback(interaction)
 
 
-async def submit_fields(form, interaction, selected, *, people=(), channel=None):
+async def submit_fields(form, interaction, selected, *, people=(), channel=None, role=None):
     fields = form.to_dict()["components"]
     components = [
         {
@@ -98,6 +108,8 @@ async def submit_fields(form, interaction, selected, *, people=(), channel=None)
     resolved = {ResolveKey(id=str(user.id), type=6): user for user in people}
     if channel:
         resolved[ResolveKey(id=str(channel.id), type=7)] = discord.Object(channel.id)
+    if role:
+        resolved[ResolveKey(id=str(role.id), type=8)] = role
     await form._scheduled_task(interaction, components, resolved)
 
 
@@ -458,23 +470,60 @@ async def test_edit_calendar_event_from_its_prefilled_card(task_ui, planner, eid
     assert (await planner.event(eid))["title"] == "Новый турнир"
 
 
-async def test_publish_command_reads_cover_without_requesting_voice_for_external_venue(task_ui):
-    view, interaction, _, _ = task_ui
+async def test_publication_requires_confirmation_then_posts_and_remembers_settings(task_ui):
+    view, interaction, _, channel = task_ui
     bot = view.bot
-    bot.roles.announce = AsyncMock(return_value=456)
+    now = int(time.time())
+    await bot.planner.edit_event(view.event_id, 42, starts=now + 3600, ends=now + 7200)
+    role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
+    interaction.guild.get_role = {55: role}.get
+
+    async def create(**options):
+        assert options["location"] == "Сайт" and "channel" not in options
+        assert options["image"] == b"image"
+        return SimpleNamespace(
+            id=456,
+            name=options["name"],
+            description=options.get("description"),
+            start_time=options["start_time"],
+            end_time=options["end_time"],
+            status=discord.EventStatus.scheduled,
+        )
+
+    interaction.guild.create_scheduled_event = AsyncMock(side_effect=create)
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    command = bot.tree.get_command("событие").get_command("анонсировать")
+    group = bot.tree.get_command("событие")
+    command = group.get_command("анонсировать")
     cover = Mock(spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"image"))
-    await command.callback(interaction, событие=view.event_id, место="Сайт", обложка=cover)
-    cover.read.assert_awaited_once()
-    bot.roles.announce.assert_awaited_once_with(
-        view.event_id, "Сайт", interaction.user.id, channel_id=None, image=b"image"
+    options = dict(
+        событие=view.event_id, место="Сайт", обложка=cover, пост_канал=channel, пост_роль=role
     )
-    assert "https://discord.com/events/1/456" in interaction.followup.send.await_args.args[0]
-    assert interaction.followup.send.await_args.kwargs["ephemeral"]
-    interaction.response.send_modal.assert_not_awaited()
+    await command.callback(interaction, **options)
+    preview = interaction.followup.send.await_args.kwargs
+    assert preview["ephemeral"] and "видно участникам" in preview["embed"].description
+    interaction.guild.create_scheduled_event.assert_not_awaited()
+    cover.read.assert_not_awaited()
+    await preview["view"].cancel.callback(interaction)
+    interaction.guild.create_scheduled_event.assert_not_awaited()
+
+    await command.callback(interaction, **options)
+    prompt = interaction.followup.send.await_args.kwargs["view"]
+    await prompt.confirm.callback(interaction)
+    cover.read.assert_awaited_once()
+    interaction.guild.create_scheduled_event.assert_awaited_once()
+    assert "https://discord.com/events/1/456" in channel.send.await_args.args[0]
+    assert channel.send.await_args.kwargs["allowed_mentions"].to_dict()["roles"] == [55]
+    assert await bot.db.one("SELECT channel_id,role_id FROM announcement_defaults") == {
+        "channel_id": 123,
+        "role_id": 55,
+    }
+    changed_role = Mock(spec=discord.Role, id=56, mention="<@&56>", mentionable=True)
+    interaction.guild.get_role = {55: role, 56: changed_role}.get
+    await group.get_command("настройки_поста").callback(interaction, роль=changed_role)
+    assert (await bot.db.one("SELECT role_id FROM announcement_defaults"))["role_id"] == 56
+    assert (await bot.db.one("SELECT status FROM event_announcements"))["status"] == "sent"
     await client.close()
 
 
@@ -694,4 +743,111 @@ async def test_groups_select_changes_across_pages_and_move_keeps_other_membershi
     assert "Закрытый турнир" in interaction.followup.send.await_args.kwargs["embed"].description
     entries = await db.rows("SELECT * FROM audit WHERE action='event.groups'")
     assert len(entries) == 2 and all(entry["actor_id"] == 42 for entry in entries)
+    await client.close()
+
+
+async def test_create_in_group_then_rename_and_remove_its_membership(task_ui, planner):
+    view, interaction, _, _ = task_ui
+    bot = view.bot
+    client = discord.Client(intents=discord.Intents.none())
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    group = bot.tree.get_command("группа")
+    await group.get_command("показать").callback(interaction, группа="Дискорд")
+    events = interaction.followup.send.await_args.kwargs["view"]
+    create = await open_form(events, interaction, "Создать событие")
+    await submit_fields(
+        create,
+        interaction,
+        [{"value": value} for value in ("Новое событие", "Описание", "", "", "")],
+    )
+    card = interaction.edit_original_response.await_args.kwargs["view"]
+    event_id = card.event_id
+    await group.get_command("переименовать").callback(
+        interaction,
+        группа="Дискорд",
+        название="Дискорд проекты",
+    )
+    assert json.loads((await planner.event(event_id))["group_names"]) == ["Дискорд проекты"]
+    assert (await events.render()).title.endswith("Дискорд проекты")
+    remove = group.get_command("удалить")
+    with pytest.raises(UserError, match="подтвердить"):
+        await remove.callback(interaction, группа="Дискорд проекты", подтвердить=False)
+    await remove.callback(interaction, группа="Дискорд проекты", подтвердить=True)
+    assert json.loads((await planner.event(event_id))["group_names"]) == []
+    assert (await events.render()).title == "Группа удалена"
+    assert "Дискорд" not in {item["name"] for item in await planner.groups()}
+    await client.close()
+
+
+async def test_critical_event_and_note_actions_require_command_and_organizer(task_ui, planner, db):
+    view, interaction, _, channel = task_ui
+    bot = view.bot
+    client = discord.Client(intents=discord.Intents.none())
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    event_id = view.event_id
+    events = bot.tree.get_command("событие")
+    note_command = bot.tree.get_command("журнал").get_command("удалить_заметку")
+    local_id, _ = await planner.note(event_id, 42, "Локально")
+    posted_id, _ = await planner.note(event_id, 42, "Публично", posting=True)
+    await planner.note_delivery(posted_id, True)
+    view_with_notes = AuditView(bot, 42, event_id, selected_filter="notes")
+    assert f"Заметка #{posted_id}" in (await view_with_notes.render()).title
+
+    interaction.user.roles = []
+    with pytest.raises(UserError, match="роли организатора"):
+        await note_command.callback(interaction, заметка=local_id, подтвердить=True)
+    with pytest.raises(UserError, match="роли организатора"):
+        await events.get_command("удалить").callback(
+            interaction, событие=event_id, подтвердить=True
+        )
+    interaction.user.roles = [SimpleNamespace(id=3)]
+    with pytest.raises(UserError, match="Только в журнале"):
+        await note_command.callback(interaction, заметка=posted_id, подтвердить=True)
+    await note_command.callback(interaction, заметка=local_id, подтвердить=True)
+    assert not await db.one("SELECT id FROM audit WHERE id=?", (local_id,))
+    actions = EventActions(view)
+    await actions.render()
+    assert not any(getattr(component, "label", "") == "В архив" for component in actions.children)
+    assert "canceled" not in {option.value for option in actions.children[0].options}
+
+    await events.get_command("отменить").callback(interaction, событие=event_id, подтвердить=True)
+    assert (await planner.event(event_id))["state"] == "canceled"
+    await events.get_command("удалить").callback(interaction, событие=event_id, подтвердить=True)
+    assert await planner.event(event_id) is None
+    await events.get_command("восстановить").callback(interaction, событие=event_id)
+    assert await planner.event(event_id) is not None
+    channel.send.assert_not_awaited()
+    await client.close()
+
+
+async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(task_ui, planner):
+    view, interaction, assignee, channel = task_ui
+    bot = view.bot
+    client = discord.Client(intents=discord.Intents.none())
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
+    interaction.guild.get_role = {role.id: role}.get
+    reminder = bot.tree.get_command("напоминания")
+    await reminder.get_command("настроить").callback(interaction, тип="task_deadline")
+    form = interaction.response.send_modal.await_args.args[0]
+    await submit_fields(
+        form,
+        interaction,
+        [{"values": items} for items in (["1440", "15"], ["123"], ["55"], ["43"])],
+        channel=channel,
+        people=(assignee,),
+        role=role,
+    )
+    settings = await bot.notifier.settings("task_deadline")
+    assert settings["offsets"] == [15, 1440] and settings["channel_id"] == 123
+    assert settings["role_id"] == 55 and settings["user_id"] == 43
+    task_id = await planner.add_task(view.event_id, "Новая задача", None, None, None, 42)
+    task_view = TaskSettings(bot, 42, task_id)
+    await click_button(task_view, interaction, "Выключить напоминания")
+    assert not (await planner.task(task_id))["reminders_enabled"]
+    await click_button(task_view, interaction, "Включить напоминания")
+    assert (await planner.task(task_id))["reminders_enabled"]
     await client.close()

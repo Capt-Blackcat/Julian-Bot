@@ -119,11 +119,13 @@ async def test_command_tree_constructs_and_serializes():
         "журнал",
         "сервис",
         "группа",
+        "напоминания",
         "помощь",
         "help",
     }
     for command in commands:
         payload = command.to_dict(bot.tree)
+        assert payload["default_member_permissions"] == 0
         assert len(payload["description"]) <= 100
         assert len(payload.get("options", [])) <= 25
 

@@ -12,6 +12,7 @@ One Python process, one configured Discord guild, one SQLite database. No web se
 | `roles.py` | Native subscription union, REST recovery, event publication and editing |
 | `ui.py` | Masked/shared versus private rendering, pagination, forms, authorization |
 | `help.py` | In-Discord command reference and workflow |
+| `notifications.py` | Delivery ledger, reminder schedules, role and user mentions |
 | `commands.py` | Slash command adapters and organizer checks |
 | `bot.py` | Gateway listeners, command registration, periodic work |
 
@@ -43,7 +44,15 @@ Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exac
 
 Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
 
-Task and event assignees are stored in separate association tables. Schema version 7 adds a group catalogue and an event-to-group association table. Group names use normalized case-insensitive keys. The upgrade from schemas 4 through 6 preserves event IDs, tasks and existing group names. The association changes and audit entry share a transaction. Unscheduled projects appear in the event list and search. Native announcements require a scheduled start. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry.
+Task and event assignees are stored in separate association tables. Schema version 7 adds a group catalogue and an event-to-group association table. Group names use normalized case-insensitive keys. The upgrade to schema 8 preserves event IDs, tasks and groups and backfills task creators from the creation audit. The association changes and audit entry share a transaction. Unscheduled projects appear in the event list and search. Native announcements require a scheduled start. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry.
+
+## Notification delivery
+
+Publication records the announced event and the post destination in the same SQLite transaction. Julian shows a private preview and checks the public fields again after confirmation. An organizer can change the channel and role used by future posts.
+
+The notification worker evaluates four separate schedules every 30 seconds. It chooses the nearest elapsed threshold for a still-future deadline or start. Reminders are keyed by type, subject, time and offset. Discord's event role is used for all native reminders. Internal task deadlines can default to the creator and current assignees, with a toggle on the task itself.
+
+Each delivery is claimed in SQLite before the network call. Permission failures can be retried. Connections interrupted after a send may leave delivery uncertain, so Julian avoids automatically repeating an unconfirmed ping. Post delivery status is visible in the service command. Notes saved and sent to a channel track delivery separately so the deletion command can distinguish local entries.
 
 ## Information boundaries
 

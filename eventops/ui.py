@@ -18,11 +18,17 @@ from .domain import (
     date_range,
     parse_time,
 )
+from .notifications import (
+    REMINDER_OFFSETS,
+    REMINDER_TYPES,
+    TEXT_CHANNEL_TYPES,
+    destination,
+    discord_event_url,
+)
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 8
 TASK_PAGE_SIZE = 6
-TASK_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
 EVENT_COVER_LIMIT = 8 * 1024 * 1024
 
 
@@ -388,7 +394,7 @@ class TaskFieldsModal(discord.ui.Modal):
         if task is None:
             self.ping_channel = discord.ui.ChannelSelect(
                 placeholder="Тихий режим",
-                channel_types=list(TASK_CHANNEL_TYPES),
+                channel_types=list(TEXT_CHANNEL_TYPES),
                 min_values=0,
                 required=False,
             )
@@ -471,7 +477,7 @@ class JournalEntryModal(discord.ui.Modal):
         )
         self.channel = discord.ui.ChannelSelect(
             placeholder="Только в журнал",
-            channel_types=list(TASK_CHANNEL_TYPES),
+            channel_types=list(TEXT_CHANNEL_TYPES),
             min_values=0,
             required=False,
         )
@@ -507,16 +513,21 @@ class JournalEntryModal(discord.ui.Modal):
             raise UserError("Событие уже в архиве.")
         task_line = ""
         if not self.problem:
-            text = await bot.planner.note(
-                self.event_id, interaction.user.id, str(self.text), tags=tags, task_id=self.task_id
+            note_id, text = await bot.planner.note(
+                self.event_id,
+                interaction.user.id,
+                str(self.text),
+                tags=tags,
+                task_id=self.task_id,
+                posting=channel_id is not None,
             )
             if self.task_id is not None:
                 task_line = f"\nЗадача #{self.task_id}"
             title = "📝 Заметка"
             reply = (
-                "Записал в журнал задачи."
+                f"Заметка #{note_id} в журнале задачи."
                 if self.task_id is not None
-                else "Записал в журнал события. Памяти не доверяю."
+                else f"Заметка #{note_id} в журнале события."
             )
         else:
             task = await bot.planner.change_task(
@@ -540,8 +551,12 @@ class JournalEntryModal(discord.ui.Modal):
             try:
                 target = await post_notice(interaction, channel_id, tags, notice)
             except UserError as exc:
+                if not self.problem and getattr(exc.__cause__, "status", 0) < 500:
+                    await bot.planner.note_delivery(note_id, False)
                 reply += f"\nСообщение не долетело. {exc}"
             else:
+                if not self.problem:
+                    await bot.planner.note_delivery(note_id, True)
                 reply += f" Отправил в {target.mention}."
         elif tags:
             reply += " Теги оставил в журнале."
@@ -838,7 +853,7 @@ class EventActions(SafeView):
         self.clear_items()
         planning = ("draft", "planning", "ready")
         stages = (
-            tuple(EVENT_STATES)
+            ("draft", "planning", "ready", "live", "done")
             if not event["discord_id"]
             else planning
             if event["state"] in planning
@@ -880,51 +895,16 @@ class EventActions(SafeView):
             view = AuditView(self.bot, self.user_id, self.event_id)
             await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-        async def archive(interaction):
-            target = self.card.return_to or EventsView(self.bot, self.user_id, "")
-            prompt = ArchivePrompt(
-                self,
-                target,
-                self.event_id,
-                "Убрать событие в архив?",
-                self.bot.planner.archive_event,
-            )
-            await replace_view(interaction, prompt)
-
         for label, callback in (
             ("Кто ведёт событие?", people),
             ("Заметка", note),
             ("Журнал", journal),
-            ("В архив", archive),
         ):
             button = discord.ui.Button(label=label, row=1)
             button.callback = callback
             self.add_item(button)
         add_back_button(self, self.card, label="К событию", row=2)
         return embed
-
-
-class ArchivePrompt(SafeView):
-    def __init__(self, source, target, item_id, title, archive):
-        super().__init__(source.bot, source.user_id)
-        self.source = source
-        self.target = target
-        self.item_id = item_id
-        self.title = title
-        self.archive = archive
-
-    async def render(self):
-        return discord.Embed(title=self.title, color=0xA878FF)
-
-    @discord.ui.button(label="В архив", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction, button):
-        await interaction.response.defer()
-        await self.archive(self.item_id, self.user_id)
-        await interaction.edit_original_response(embed=await self.target.render(), view=self.target)
-
-    @discord.ui.button(label="Отмена")
-    async def cancel(self, interaction, button):
-        await replace_view(interaction, self.source)
 
 
 class EventFieldsModal(discord.ui.Modal):
@@ -1009,22 +989,182 @@ class EventDeadlineModal(discord.ui.Modal, title="Дедлайн события"
 
 
 def native_event_url(bot, native_id):
-    return f"https://discord.com/events/{bot.config.guild_id}/{native_id}"
+    return discord_event_url(bot.config.guild_id, native_id)
 
 
-async def publish_event(bot, interaction, event_id, *, channel_id, location, cover):
-    image = None
-    if cover is not None:
-        if not 0 < cover.size <= EVENT_COVER_LIMIT:
-            raise UserError("Обложка должна быть файлом до 8 МиБ.")
+class PublishConfirmation(SafeView):
+    def __init__(self, bot, user_id, event, *, voice_id, location, cover, post):
+        super().__init__(bot, user_id)
+        self.event = event
+        self.voice_id = voice_id
+        self.location = location
+        self.cover = cover
+        self.post = post
+        self.used = False
+
+    def render(self):
+        channel_id, role_id = self.post
+        venue = f"<#{self.voice_id}>" if self.voice_id else escaped(self.location)
+        description = escaped(self.event["description"])
+        return discord.Embed(
+            title="Опубликовать событие в Discord?",
+            description=(
+                "Событие станет видно участникам сервера с доступом к нему. "
+                "Julian также отправит пост в указанный канал.\n\n"
+                f"**{escaped(self.event['title'])}** · <t:{self.event['starts']}:F>\n"
+                f"Место · {venue}\n"
+                f"Пост в <#{channel_id}> с упоминанием <@&{role_id}>."
+                + (f"\n\n{description}" if description else "")
+            ),
+            color=0xA878FF,
+        )
+
+    @discord.ui.button(label="Подтвердить публикацию", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction, button):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if self.used:
+            raise UserError("Подтверждение уже обработано.")
+        self.used = True
+        await interaction.response.defer()
         try:
-            image = await cover.read()
-        except discord.HTTPException as exc:
-            raise UserError("Обложка не загрузилась. Прикрепи файл ещё раз.") from exc
-    native_id = await bot.roles.announce(
-        event_id, location, interaction.user.id, channel_id=channel_id, image=image
-    )
-    return f"Анонс в эфире! {native_event_url(bot, native_id)}\nТеперь можно жать «Интересно»."
+            channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
+            image = None
+            if self.cover is not None:
+                if not 0 < self.cover.size <= EVENT_COVER_LIMIT:
+                    raise UserError("Обложка должна быть файлом до 8 МиБ.")
+                try:
+                    image = await self.cover.read()
+                except discord.HTTPException as exc:
+                    raise UserError("Обложка не загрузилась. Прикрепи файл ещё раз.") from exc
+            expected = {
+                key: self.event[key]
+                for key in (
+                    "title",
+                    "description",
+                    "starts",
+                    "ends",
+                    "open_end",
+                    "discord_id",
+                    "state",
+                )
+            }
+            native_id = await self.bot.roles.announce(
+                self.event["id"],
+                self.location,
+                self.user_id,
+                channel_id=self.voice_id,
+                image=image,
+                post=self.post,
+                expected=expected,
+            )
+            result = await self.bot.notifier.post_announcement(native_id)
+        except UserError:
+            self.used = False
+            raise
+        link = native_event_url(self.bot, native_id)
+        status = {
+            "sent": f"Пост отправлен в {channel.mention}.",
+            "pending": "Пост в очереди. Если не появится, проверь доступ Julian к каналу и роли.",
+            "sending": "Пост отправляется.",
+            "skipped": "Событие отменено, пост снят с отправки.",
+        }.get(result, "Доставка поста не подтверждена. Проверь канал.")
+        await interaction.edit_original_response(
+            content=f"Событие опубликовано. {link}\n{status}", embed=None, view=None
+        )
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, interaction, button):
+        if self.used:
+            raise UserError("Публикация уже обрабатывается.")
+        self.used = True
+        await interaction.response.edit_message(
+            content="Публикация отменена.", embed=None, view=None
+        )
+
+
+class ReminderSettingsModal(discord.ui.Modal):
+    def __init__(self, bot, user_id, kind, settings):
+        super().__init__(title=REMINDER_TYPES[kind], timeout=600)
+        self.bot, self.user_id, self.kind = bot, user_id, kind
+        native = kind == "discord"
+        self.offsets = discord.ui.Select(
+            min_values=1,
+            max_values=len(REMINDER_OFFSETS),
+            options=[
+                discord.SelectOption(
+                    label=label, value=str(minutes), default=minutes in settings["offsets"]
+                )
+                for minutes, label in REMINDER_OFFSETS.items()
+            ],
+        )
+        self.channel = discord.ui.ChannelSelect(
+            channel_types=TEXT_CHANNEL_TYPES,
+            required=not native,
+            min_values=0 if native else 1,
+            default_values=[
+                discord.SelectDefaultValue(
+                    id=settings["channel_id"], type=discord.SelectDefaultValueType.channel
+                )
+            ]
+            if settings["channel_id"]
+            else [],
+        )
+        self.add_item(discord.ui.Label(text="Когда напоминать", component=self.offsets))
+        self.add_item(
+            discord.ui.Label(
+                text="Канал",
+                component=self.channel,
+                description=(
+                    "Без выбора Julian возьмёт канал поста или его сохранённый канал."
+                    if native
+                    else "В этот канал попадут названия и время."
+                ),
+            )
+        )
+        if not native:
+            self.role = discord.ui.RoleSelect(
+                min_values=0,
+                required=False,
+                default_values=[
+                    discord.SelectDefaultValue(
+                        id=settings["role_id"], type=discord.SelectDefaultValueType.role
+                    )
+                ]
+                if settings["role_id"]
+                else [],
+            )
+            self.user = discord.ui.UserSelect(
+                min_values=0,
+                required=False,
+                default_values=default_users([settings["user_id"]]) if settings["user_id"] else [],
+            )
+            self.add_item(discord.ui.Label(text="Роль для упоминания", component=self.role))
+            self.add_item(discord.ui.Label(text="Участник для упоминания", component=self.user))
+
+    async def on_submit(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        channel_id = selected_channel(self.channel)
+        native = self.kind == "discord"
+        role_id = None if native or not self.role.values else self.role.values[0].id
+        users = [] if native else selected_people(interaction, self.user.values)
+        if channel_id:
+            destination(
+                interaction.guild,
+                channel_id,
+                self.bot.config.event_role_id if native else role_id,
+                actor=interaction.user,
+            )
+        await self.bot.notifier.configure(
+            self.kind,
+            list(map(int, self.offsets.values)),
+            channel_id=channel_id,
+            role_id=role_id,
+            user_id=users[0] if users else None,
+        )
+        await interaction.response.send_message("Настройки напоминаний сохранены.", ephemeral=True)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class EventPeopleModal(discord.ui.Modal):
@@ -1218,7 +1358,7 @@ def add_all_events_button(view, *, row):
 async def post_notice(interaction, channel_id, user_ids, notice):
     guild = interaction.guild
     channel = guild.get_channel(channel_id) if channel_id else None
-    if not isinstance(channel, discord.TextChannel) or channel.type not in TASK_CHANNEL_TYPES:
+    if not isinstance(channel, discord.TextChannel) or channel.type not in TEXT_CHANNEL_TYPES:
         raise UserError("Нужен текстовый канал. Выбери его и попробуй ещё раз.")
     permissions = channel.permissions_for(interaction.user)
     if not permissions.view_channel or not permissions.send_messages:
@@ -1244,11 +1384,11 @@ async def post_notice(interaction, channel_id, user_ids, notice):
     )
     try:
         await channel.send(content, embed=embed, allowed_mentions=allowed_mentions)
-    except discord.Forbidden:
-        raise UserError("Discord не дал мне написать туда. Проверь мои права в канале.") from None
+    except discord.Forbidden as exc:
+        raise UserError("Discord не дал мне написать туда. Проверь мои права в канале.") from exc
     except discord.HTTPException as exc:
         log.warning("Could not post notice to channel %s: %s", channel_id, exc)
-        raise UserError("Discord не принял сообщение.") from None
+        raise UserError("Discord не принял сообщение.") from exc
     return channel
 
 
@@ -1350,6 +1490,9 @@ class TaskSettings(SafeView):
         counts = {r["action"]: r["total"] for r in activity}
         self.problems.label = f"Проблемы · {counts.get('task.block', 0)}"
         self.notes.label = f"Заметки · {counts.get('note', 0)}"
+        self.reminders.label = (
+            "Выключить напоминания" if task["reminders_enabled"] else "Включить напоминания"
+        )
         deadline = (
             stamp(task["deadline"], self.bot.config.timezone)
             if task["deadline"] is not None
@@ -1362,7 +1505,8 @@ class TaskSettings(SafeView):
                 f"**Событие** · #{task['event_id']} {escaped(task['event_title'])}\n"
                 f"**Статус** · {status}\n"
                 f"**Ответственные** · {display_people(task)}\n"
-                f"**Дедлайн** · {deadline}\n\n"
+                f"**Дедлайн** · {deadline}\n"
+                f"**Напоминания** · {'включены' if task['reminders_enabled'] else 'выключены'}\n\n"
                 f"**Описание**\n{escaped(task['description']) or 'Пока пусто.'}"
             ),
             color=0xA878FF,
@@ -1416,18 +1560,12 @@ class TaskSettings(SafeView):
     async def reset(self, interaction, button):
         await self.set_state(interaction, "todo")
 
-    @discord.ui.button(label="В архив", row=1)
-    async def archive(self, interaction, button):
-        task = await self.load_task()
-        target = self.event_view or TaskView(self.bot, self.user_id, task["event_id"])
-        prompt = ArchivePrompt(
-            self,
-            target,
-            self.task_id,
-            "Убрать задачу и её подзадачи в архив?",
-            self.bot.planner.remove_task,
-        )
-        await replace_view(interaction, prompt)
+    @discord.ui.button(label="Напоминания", row=2)
+    async def reminders(self, interaction, button):
+        enabled = button.label == "Включить напоминания"
+        await interaction.response.defer()
+        await self.bot.planner.set_task_reminders(self.task_id, self.user_id, enabled)
+        await interaction.edit_original_response(embed=await self.render(), view=self)
 
     @discord.ui.button(label="Проблема", row=2, style=discord.ButtonStyle.danger)
     async def block(self, interaction, button):
@@ -1473,7 +1611,7 @@ class TaskSettings(SafeView):
         cls=discord.ui.ChannelSelect,
         placeholder="Куда пингануть ответственных?",
         row=3,
-        channel_types=list(TASK_CHANNEL_TYPES),
+        channel_types=list(TEXT_CHANNEL_TYPES),
     )
     async def channel(self, interaction, select):
         self.channel_id = selected_channel(select)
@@ -1517,6 +1655,13 @@ class EventsView(ResultsView):
         if self.group is None:
             rows = await matching_events(self.bot, self.query)
         else:
+            current = await self.bot.planner.group_by_id(self.group["id"])
+            if current is None:
+                self.clear_items()
+                if self.return_to is not None:
+                    add_back_button(self, self.return_to, label="К группам", row=1)
+                return discord.Embed(title="Группа удалена", color=0xA878FF)
+            self.group = current
             rows = await self.bot.planner.all_events(group_id=self.group["id"])
         embed, self.page, total = calendar_embed(
             rows, self.bot.config.timezone, private=True, page=self.page
@@ -1535,7 +1680,67 @@ class EventsView(ResultsView):
         self.page_controls(total)
         if self.return_to is not None:
             add_back_button(self, self.return_to, label="К группам", row=1)
+        if self.group is not None:
+            create = discord.ui.Button(
+                label="Создать событие", style=discord.ButtonStyle.primary, row=1
+            )
+
+            async def open_form(interaction):
+                await interaction.response.send_modal(EventCreateModal(self))
+
+            create.callback = open_form
+            self.add_item(create)
         return embed
+
+
+class EventCreateModal(discord.ui.Modal, title="Создать событие"):
+    def __init__(self, view):
+        super().__init__(timeout=600)
+        self.view = view
+        self.fields = {}
+        for key, label, limit, required, placeholder in (
+            ("title", "Название", EVENT_TITLE_LIMIT, True, None),
+            ("description", "Описание", EVENT_DESCRIPTION_LIMIT, False, None),
+            ("starts", "Начало", 40, False, "Например, 20.4 19:00"),
+            ("ends", "Окончание", 40, False, "Например, 20.4 21:00"),
+            ("deadline", "Дедлайн", 40, False, "Дата или дата и время"),
+        ):
+            field = discord.ui.TextInput(
+                required=required,
+                max_length=limit,
+                placeholder=placeholder,
+                style=discord.TextStyle.paragraph
+                if key == "description"
+                else discord.TextStyle.short,
+            )
+            self.fields[key] = field
+            self.add_item(discord.ui.Label(text=label, component=field))
+
+    async def on_submit(self, interaction):
+        view = self.view
+        require_organizer(view.bot, interaction, user_id=view.user_id)
+        values = {key: str(field) for key, field in self.fields.items()}
+        tz = view.bot.config.timezone
+        start = parse_event_datetime(values["starts"], tz)
+        day = datetime.fromtimestamp(start, tz).date() if start is not None else None
+        end = parse_event_datetime(values["ends"], tz, end=True, default_day=day)
+        await interaction.response.defer()
+        event_id = await view.bot.planner.create_event(
+            values["title"],
+            start,
+            end,
+            None,
+            view.user_id,
+            view.user_id,
+            deadline=parse_deadline(values["deadline"], tz),
+            description=values["description"],
+            group_id=view.group["id"],
+        )
+        card = TaskView(view.bot, view.user_id, event_id, return_to=view)
+        await interaction.edit_original_response(embed=await card.render(), view=card)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class GroupsView(ResultsView):
@@ -1686,11 +1891,14 @@ AUDIT_ACTIONS = {
     "event.reopen": "Возобновлена подготовка",
     "event.announce": "Опубликован анонс в Discord",
     "event.groups": "Изменены группы события",
+    "event.cancel": "Событие отменено",
     "task.create": "Добавлена задача",
     "task.edit": "Изменена задача",
     "task.block": "Проблема с задачей",
     "task.archive": "Удалены задачи",
+    "task.reminders": "Изменены напоминания задачи",
     "note": "Заметка",
+    "note.delete": "Заметка удалена",
     "discord.import": "Добавлено событие Discord",
     "discord.update": "Обновлено событие Discord",
     "discord.unavailable": "Событие завершено или удалено в Discord",
@@ -1719,6 +1927,8 @@ AUDIT_FIELDS = {
     "id": "ID Discord",
     "previous_discord_id": "ID отменённого события Discord",
     "open_end": "Окончание не задано",
+    "reminder": "Напоминания",
+    "note_id": "Номер заметки",
 }
 
 
@@ -1801,8 +2011,17 @@ class AuditView(ResultsView):
         )
         if row:
             author = f"<@{row['actor_id']}>" if row["actor_id"] else "Discord / бот"
-            text = audit_body(json.loads(row["detail"]))
+            detail = json.loads(row["detail"])
+            text = audit_body(detail)
             action = AUDIT_ACTIONS.get(row["action"], row["action"])
+            if row["action"] == "note":
+                action += f" #{row['id']}"
+                publication = {
+                    "local": "Только в журнале",
+                    "posted": "Отправлена в канал",
+                    "pending": "Доставка в канал не подтверждена",
+                }.get(detail.get("publication"), "Старая запись без отметки об отправке")
+                text = f"**{publication}**\n\n{text}"
             embed.title += f" · {action}"
             embed.description = f"{author} · <t:{row['created']}:f>\n\n{text}"[:4096]
             embed.set_footer(text=f"{self.page + 1}/{max(1, total)}")

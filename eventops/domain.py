@@ -59,7 +59,8 @@ def group_key(name):
 async def register_group(conn, name):
     key = group_key(name)
     await conn.execute(
-        "INSERT INTO groups(name,name_key) VALUES(?,?) ON CONFLICT(name_key) DO NOTHING",
+        "INSERT INTO groups(name,name_key) VALUES(?,?) ON CONFLICT(name_key) DO UPDATE "
+        "SET name=excluded.name,archived=0 WHERE groups.archived=1",
         (name, key),
     )
     return await fetch_one(conn, "SELECT id,name FROM groups WHERE name_key=?", (key,))
@@ -136,10 +137,11 @@ def changed_event_details(event, changes):
 
 
 async def audit(conn, event_id, actor, action, detail, *, task_id=None):
-    await conn.execute(
+    cursor = await conn.execute(
         "INSERT INTO audit(event_id,actor_id,action,detail,task_id) VALUES(?,?,?,?,?)",
         (event_id, actor, action, json.dumps(detail, ensure_ascii=False), task_id),
     )
+    return cursor.lastrowid
 
 
 async def fetch_one(conn, sql, args):
@@ -252,6 +254,7 @@ class Planner:
         open_end=False,
         description="",
         deadline=None,
+        group_id=None,
     ):
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
         group = clean(group, 60, "Группа") if group is not None else None
@@ -281,8 +284,15 @@ class Planner:
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
             groups = []
-            if group is not None:
-                entry = await register_group(conn, group)
+            if group_id is not None or group is not None:
+                if group_id is not None:
+                    entry = await fetch_one(
+                        conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+                    )
+                    if not entry:
+                        raise UserError("Группа удалена. Открой список групп заново.")
+                else:
+                    entry = await register_group(conn, group)
                 await conn.execute(
                     "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
                     (cur.lastrowid, entry["id"]),
@@ -384,14 +394,51 @@ class Planner:
             "SELECT g.id,g.name,count(e.id) AS event_count FROM groups g "
             "LEFT JOIN event_groups m ON m.group_id=g.id "
             "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 "
-            "GROUP BY g.id ORDER BY g.name_key"
+            "WHERE g.archived=0 GROUP BY g.id ORDER BY g.name_key"
         )
 
     async def group(self, name):
-        row = await self.db.one("SELECT id,name FROM groups WHERE name_key=?", (group_key(name),))
+        row = await self.db.one(
+            "SELECT id,name FROM groups WHERE name_key=? AND archived=0", (group_key(name),)
+        )
         if row is None:
             raise UserError("Группа не найдена. Список доступен через /группа показать.")
         return row
+
+    async def group_by_id(self, group_id):
+        return await self.db.one(
+            "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+        )
+
+    async def rename_group(self, group_id, name):
+        name = clean(name, 60, "Группа")
+        key = group_key(name)
+        async with self.db.transaction() as conn:
+            current = await fetch_one(
+                conn, "SELECT id FROM groups WHERE id=? AND archived=0", (group_id,)
+            )
+            if not current:
+                raise UserError("Группа удалена.")
+            taken = await fetch_one(
+                conn, "SELECT id,archived FROM groups WHERE name_key=? AND id!=?", (key, group_id)
+            )
+            if taken:
+                if not taken["archived"]:
+                    raise UserError("Группа с таким названием уже есть.")
+                await conn.execute("DELETE FROM groups WHERE id=?", (taken["id"],))
+            await conn.execute(
+                "UPDATE groups SET name=?,name_key=? WHERE id=?", (name, key, group_id)
+            )
+        return name
+
+    async def delete_group(self, group_id):
+        async with self.db.transaction() as conn:
+            row = await conn.execute(
+                "UPDATE groups SET archived=1 WHERE id=? AND archived=0", (group_id,)
+            )
+            if not row.rowcount:
+                raise UserError("Группа удалена.")
+            await conn.execute("DELETE FROM event_groups WHERE group_id=?", (group_id,))
 
     async def event_group_ids(self, event_id):
         rows = await self.db.rows("SELECT group_id FROM event_groups WHERE event_id=?", (event_id,))
@@ -402,7 +449,9 @@ class Planner:
             await require_event(conn, event_id)
             catalogue = {
                 row["id"]: row["name"]
-                for row in await conn.execute_fetchall("SELECT id,name FROM groups")
+                for row in await conn.execute_fetchall(
+                    "SELECT id,name FROM groups WHERE archived=0"
+                )
             }
             current = {
                 row["group_id"]
@@ -439,11 +488,28 @@ class Planner:
                 },
             )
 
-    async def archive_event(self, event_id, actor):
+    async def archive_event(self, event_id, actor, *, unpublished_only=False):
         async with self.db.transaction() as conn:
             old = await require_event(conn, event_id)
+            if unpublished_only and old["discord_id"]:
+                raise UserError("Для публикации в Discord используй /событие отменить.")
             await conn.execute("UPDATE events SET archived=1 WHERE id=?", (event_id,))
             await audit(conn, event_id, actor, "event.archive", {"title": old["title"]})
+
+    async def cancel_event(self, event_id, actor):
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            if event["state"] == "canceled":
+                return
+            if event["state"] == "done":
+                raise UserError("Событие уже завершено.")
+            await conn.execute("UPDATE events SET state='canceled' WHERE id=?", (event_id,))
+            if event["discord_id"]:
+                await conn.execute(
+                    "UPDATE role_events SET status='canceled' WHERE id=?", (event["discord_id"],)
+                )
+                await conn.execute("DELETE FROM interests WHERE event_id=?", (event["discord_id"],))
+            await audit(conn, event_id, actor, "event.cancel", {"title": event["title"]})
 
     async def list_events(self, starts, ends, *, private, group=None):
         sql = (
@@ -492,8 +558,8 @@ class Planner:
                 await require_related_task(conn, event_id, dependency, "Зависимость")
             cur = await conn.execute(
                 "INSERT INTO tasks("
-                "event_id,parent_id,title,owner_id,depends_on,deadline,description) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "event_id,parent_id,title,owner_id,depends_on,deadline,description,creator_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (
                     event_id,
                     parent,
@@ -502,6 +568,7 @@ class Planner:
                     dependency,
                     deadline,
                     description,
+                    actor,
                 ),
             )
             await write_assignees(conn, "task", cur.lastrowid, people)
@@ -683,9 +750,26 @@ class Planner:
                 task_id=task_id,
             )
 
-    async def note(self, event_id, actor, text, *, tags=(), task_id=None):
+    async def set_task_reminders(self, task_id, actor, enabled):
+        async with self.db.transaction() as conn:
+            task = await require_task(conn, task_id)
+            if bool(task["reminders_enabled"]) == enabled:
+                return
+            await conn.execute(
+                "UPDATE tasks SET reminders_enabled=? WHERE id=?", (enabled, task_id)
+            )
+            await audit(
+                conn,
+                task["event_id"],
+                actor,
+                "task.reminders",
+                {"task": task_id, "reminder": "Включено" if enabled else "Выключено"},
+                task_id=task_id,
+            )
+
+    async def note(self, event_id, actor, text, *, tags=(), task_id=None, posting=False):
         text = clean_entry(text, 1500, "Заметка")
-        detail = {"text": text}
+        detail = {"text": text, "publication": "pending" if posting else "local"}
         if tags:
             detail["tags"] = normalize_people(tags)
         async with self.db.transaction() as conn:
@@ -693,8 +777,35 @@ class Planner:
             if task_id is not None:
                 task = await require_related_task(conn, event_id, task_id, "Задача")
                 detail.update(task=task_id, task_title=task["title"])
-            await audit(conn, event_id, actor, "note", detail, task_id=task_id)
-        return text
+            note_id = await audit(conn, event_id, actor, "note", detail, task_id=task_id)
+        return note_id, text
+
+    async def note_delivery(self, note_id, published):
+        await self.db.write(
+            "UPDATE audit SET detail=json_set(detail,'$.publication',?) "
+            "WHERE id=? AND action='note' AND json_extract(detail,'$.publication')='pending'",
+            ("posted" if published else "local", note_id),
+        )
+
+    async def delete_note(self, note_id, actor):
+        async with self.db.transaction() as conn:
+            note = await fetch_one(
+                conn, "SELECT * FROM audit WHERE id=? AND action='note'", (note_id,)
+            )
+            if not note:
+                raise UserError("Заметка не найдена. Её номер указан в журнале.")
+            state = json.loads(note["detail"]).get("publication")
+            if state != "local":
+                raise UserError("Удалить можно только заметку с пометкой «Только в журнале».")
+            await audit(
+                conn,
+                note["event_id"],
+                actor,
+                "note.delete",
+                {"note_id": note_id},
+                task_id=note["task_id"],
+            )
+            await conn.execute("DELETE FROM audit WHERE id=?", (note_id,))
 
     async def tasks(self, event_id):
         return await self.db.rows(
@@ -778,10 +889,13 @@ class Planner:
                 "VALUES(?,?,?,?,?,?,?)",
                 (*values.values(), native["id"]),
             )
-            group = await register_group(conn, "Ивент")
-            await conn.execute(
-                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
-                (cur.lastrowid, group["id"]),
+            group = await fetch_one(
+                conn, "SELECT id FROM groups WHERE name_key=? AND archived=0", (group_key("Ивент"),)
             )
+            if group:
+                await conn.execute(
+                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                    (cur.lastrowid, group["id"]),
+                )
             await audit(conn, cur.lastrowid, None, "discord.import", native)
             return cur.lastrowid
