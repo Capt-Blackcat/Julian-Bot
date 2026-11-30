@@ -1,0 +1,348 @@
+import time
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import discord
+import pytest
+
+from eventops.domain import Planner
+from eventops.roles import RoleSync
+
+
+class Role:
+    def __init__(self, role_id, position):
+        self.id, self.position = role_id, position
+        self.managed = False
+        self.permissions = SimpleNamespace(administrator=False, manage_roles=False)
+
+    def is_default(self):
+        return False
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+
+class Member:
+    def __init__(self, user_id, guild, has_role=False):
+        self.id, self.guild = user_id, guild
+        self.role_ids = {2} if has_role else set()
+        self.calls = []
+        self.bot = False
+        self.fail = False
+
+    @property
+    def roles(self):
+        return [self.guild.get_role(i) for i in self.role_ids]
+
+    async def add_roles(self, role, *, reason):
+        if self.fail:
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
+            )
+        self.role_ids.add(role.id)
+        self.calls.append("add")
+
+    async def remove_roles(self, role, *, reason):
+        if self.fail:
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
+            )
+        self.role_ids.discard(role.id)
+        self.calls.append("remove")
+
+
+class NativeEvent:
+    def __init__(self, event_id, users=(), *, status="scheduled", end=None):
+        self.id, self.name, self.guild_id = event_id, f"Native {event_id}", 1
+        self.status = SimpleNamespace(name=status)
+        self.start_time = datetime.fromtimestamp(int(time.time()) + 500, UTC)
+        self.end_time = datetime.fromtimestamp(end, UTC) if end else None
+        self.user_ids = list(users)
+        self.fail = False
+        self.on_users = None
+
+    async def users(self, *, limit):
+        assert limit is None  # Every page must be fetched.
+        if self.on_users:
+            self.on_users()
+        if self.fail:
+            raise discord.HTTPException(
+                SimpleNamespace(status=503, reason="Unavailable"), "Try again"
+            )
+        for user_id in self.user_ids:
+            yield SimpleNamespace(id=user_id, bot=False)
+
+
+class Guild:
+    def __init__(self, events):
+        self.id = 1
+        self.unavailable = False
+        self.events = events
+        self.members = {}
+        self.roles = {2: Role(2, 1), 3: Role(3, 3)}
+        self.me = SimpleNamespace(
+            guild_permissions=SimpleNamespace(manage_roles=True), top_role=Role(5, 10)
+        )
+        self.fail_members = False
+
+    def get_role(self, role_id):
+        return self.roles.get(role_id)
+
+    async def fetch_scheduled_events(self):
+        return self.events
+
+    async def fetch_member(self, user_id):
+        if user_id not in self.members:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not found"), "Unknown member"
+            )
+        return self.members[user_id]
+
+    async def fetch_members(self, *, limit):
+        assert limit is None
+        if self.fail_members:
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "Members unavailable"
+            )
+        for member in list(self.members.values()):
+            yield member
+
+    def member(self, user_id=42, has_role=False):
+        member = Member(user_id, self, has_role)
+        self.members[user_id] = member
+        return member
+
+
+def sync_for(db, guild):
+    bot = SimpleNamespace(
+        db=db,
+        planner=Planner(db),
+        dirty=False,
+        config=SimpleNamespace(guild_id=1, event_role_id=2, organizer_role_id=3),
+        get_guild=lambda _: guild,
+    )
+    return RoleSync(bot)
+
+
+async def test_duplicate_gateway_events_are_idempotent(db):
+    event = NativeEvent(100)
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    await sync.delta(event, member.id, True)
+    await sync.delta(event, member.id, True)
+    assert member.calls == ["add"]
+    await sync.delta(event, member.id, False)
+    await sync.delta(event, member.id, False)
+    assert member.calls == ["add", "remove"]
+
+
+async def test_two_subscriptions_keep_shared_role(db):
+    first, second = NativeEvent(100, [42]), NativeEvent(101, [42])
+    guild = Guild([first, second])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    await sync.delta(first, 42, False)
+    assert member.role_ids == {2}
+    await sync.delta(second, 42, False)
+    assert not member.role_ids
+
+
+@pytest.mark.parametrize("status", ["completed", "canceled"])
+async def test_end_or_cancel_removes_only_final_subscription(db, status):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    event.status.name = status
+    await sync.event_changed(event)
+    assert not member.role_ids
+    assert not await db.rows("SELECT * FROM interests")
+
+
+async def test_event_deletion(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    await sync.event_changed(event, deleted=True)
+    assert not member.role_ids
+
+
+async def test_restart_removes_stale_untracked_roles(db):
+    guild = Guild([])
+    member = guild.member(has_role=True)
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    assert member.calls == ["remove"]
+
+
+async def test_offline_unsubscribe_is_repaired(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    event.user_ids.clear()
+    restarted = sync_for(db, guild)
+    assert await restarted.reconcile()
+    assert not member.role_ids
+
+
+async def test_partial_subscriber_read_never_replaces_snapshot(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    event.fail = True
+    assert not await sync.reconcile()
+    assert member.role_ids == {2}
+    assert await db.rows("SELECT * FROM interests") == [{"event_id": 100, "user_id": 42}]
+
+
+async def test_failed_member_enumeration_preserves_snapshot(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    event.user_ids.clear()
+    guild.fail_members = True
+    assert not await sync.reconcile()
+    assert member.role_ids == {2}
+    assert await db.rows("SELECT * FROM interests")
+
+
+async def test_api_write_failure_is_retried(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    member.fail = True
+    sync = sync_for(db, guild)
+    assert not await sync.reconcile()
+    assert sync.requested and sync.last_error
+    member.fail = False
+    assert await sync.reconcile()
+    assert member.role_ids == {2}
+    assert sync.last_error is None
+
+
+async def test_snapshot_changed_during_reads_is_discarded(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    event.on_users = sync.changed
+    assert not await sync.reconcile()
+    assert not member.calls
+    assert not sync.initialized
+    assert not await db.rows("SELECT * FROM interests")
+
+
+async def test_all_subscribers_not_just_first_page(db):
+    event = NativeEvent(100, range(1, 131))
+    guild = Guild([event])
+    for user_id in range(1, 131):
+        guild.member(user_id)
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    assert len(await db.rows("SELECT * FROM interests")) == 130
+    assert all(member.role_ids == {2} for member in guild.members.values())
+
+
+async def test_explicit_end_expires_and_open_end_waits_for_status(db):
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    await sync.expire()
+    assert member.role_ids == {2}
+    await db.write("UPDATE role_events SET ends=? WHERE id=100", (int(time.time()) - 1,))
+    await sync.expire()
+    assert not member.role_ids
+
+
+async def test_expired_native_event_does_not_regrant(db):
+    event = NativeEvent(100, [42], status="active", end=int(time.time()) - 1)
+    event.start_time = datetime.fromtimestamp(int(time.time()) - 1000, UTC)
+    guild = Guild([event])
+    member = guild.member(has_role=True)
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    await sync.delta(event, 42, True)
+    assert not member.role_ids
+
+
+async def test_hierarchy_failure_does_not_touch_data(db):
+    guild = Guild([NativeEvent(100, [42])])
+    member = guild.member()
+    guild.me.top_role.position = 0
+    sync = sync_for(db, guild)
+    assert not await sync.reconcile()
+    assert not member.calls
+    assert "выше" in sync.last_error
+
+
+async def test_stable_reconcile_does_not_fetch_every_subscriber_again(db):
+    from unittest.mock import AsyncMock
+
+    event = NativeEvent(100, [42])
+    guild = Guild([event])
+    member = guild.member(has_role=True)
+    guild.fetch_member = AsyncMock(side_effect=AssertionError("No unnecessary member fetch"))
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    assert member.role_ids == {2}
+    guild.fetch_member.assert_not_awaited()
+
+
+async def test_announce_preserves_tasks_and_prevents_duplicates(db):
+    from unittest.mock import AsyncMock
+
+    guild = Guild([])
+    native = NativeEvent(500)
+    guild.create_scheduled_event = AsyncMock(return_value=native)
+    sync = sync_for(db, guild)
+    future = int(time.time()) + 1000
+    eid = await sync.bot.planner.create_event("Party", future, future + 1000, "Group", 42, 42)
+    tid = await sync.bot.planner.add_task(eid, "Prep", 42, None, None, 42)
+    assert await sync.announce(eid, "Discord voice", 42) == 500
+    await sync.event_changed(native)
+    assert len(await db.rows("SELECT * FROM events")) == 1
+    assert (await sync.bot.planner.tasks(eid))[0]["id"] == tid
+    from eventops.domain import UserError
+
+    with pytest.raises(UserError, match="уже связано"):
+        await sync.announce(eid, "Discord voice", 42)
+    guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_finish_one_event_keeps_other_subscription_role(db):
+    first, second = NativeEvent(100, [42]), NativeEvent(101, [42])
+    guild = Guild([first, second])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    first.status.name = "completed"
+    await sync.event_changed(first)
+    assert member.role_ids == {2}
+
+
+async def test_missing_native_event_offline_preserves_archive_and_history(db):
+    guild = Guild([NativeEvent(100, [42])])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    guild.events.clear()
+    restarted = sync_for(db, guild)
+    assert await restarted.reconcile()
+    row = await db.one("SELECT * FROM events WHERE discord_id=100")
+    assert row["state"] == "done"
+    assert not member.role_ids
+    assert await db.rows("SELECT * FROM audit WHERE action='discord.unavailable'")

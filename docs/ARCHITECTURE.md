@@ -1,0 +1,66 @@
+# Architecture and operational rules
+
+## Scope
+
+One Python process, one configured Discord guild, one SQLite database. No web server, queue broker, paid calendar integration or message-content access. Discord supplies buttons, forms, identity, dates and role permissions.
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | Environment validation and timezone |
+| `db.py` | Versioned schema, serialized async transactions, WAL |
+| `domain.py` | Event/task invariants, dependency validation, append-only audit |
+| `roles.py` | Native subscription union, REST recovery, native announcement |
+| `ui.py` | Masked/shared versus private rendering, pagination, forms, authorization |
+| `commands.py` | Slash command adapters and organizer checks |
+| `bot.py` | Gateway listeners, command registration, periodic work, panel refresh |
+
+## Interest role
+
+An event is eligible if its Discord status is scheduled/active and its explicit end is absent or still in the future. Event start is not required: Interested grants the role immediately.
+
+A human should hold the role iff they subscribe to at least one eligible native event. Internal planner records do not grant roles. Bot accounts are excluded. This role must be dedicated to this feature.
+
+`interests(event_id,user_id)` has a compound primary key. Duplicate gateway deliveries cannot double-count. `role_events` stores eligibility independently from planner archives: hiding a calendar item cannot silently cancel a live Discord subscription.
+
+Role changes use Discord's dedicated add/remove-role endpoints; they never replace the member's complete role list. The delta handler serializes work, commits the subscription change, reads the current member, and changes only the configured role. A failed write is repaired by reconciliation.
+
+Reconciliation first fetches all native events, every page of subscribers, and all current members/role holders. Only a complete successful read replaces the snapshot. Gateway deltas increment a revision before taking the same lock; a revision change during reads invalidates the snapshot and requests another pass. Any deltas queued after snapshot validation run after the reconciliation lock is released. During initial recovery, incomplete gateway deltas request recovery instead of modifying an uninitialized snapshot.
+
+The resulting desired/actual role-set symmetric difference determines who needs a fresh member lookup and possible role mutation. Stable members cause no per-member REST writes or extra per-member fetch. HTTP failures retain retry intent and are visible through `/сервис статус` and process logs. discord.py handles Discord rate-limit responses; no unbounded parallel role writes are started.
+
+Startup/reconnect and the periodic worker recover offline changes. Explicit end times are swept every 30 seconds. Native events without end times require a terminal Discord status. A native event absent from a complete REST list after offline time is recorded as “completed or deleted while offline”; the exact terminal reason cannot be reconstructed.
+
+Recurring occurrence-specific controls are outside this implementation. Subscription identity is the scheduled event ID supplied by discord.py.
+
+## Event planning
+
+The bot can hold internal events before publication. An announcement creates a native external scheduled event using the internal record's dates, title and supplied location. The role synchronization lock prevents its concurrent gateway import from creating a second record. The native ID is persisted on the existing planner row; the task tree and journal stay attached. A failed local link attempts to delete the new native event as compensation; if that deletion also fails, the process log includes its ID for manual removal. An uncertain network failure during creation may still require checking Discord before retrying.
+
+Native dates/titles/start/finish belong to Discord. Internal preparation stages remain in the bot while the native status is scheduled, then native live/terminal state takes precedence. New native events made outside the bot import automatically into group “Общее”. Planner archiving never deletes a native event or changes its interests.
+
+Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exactly one event. Parent and prerequisite references must belong to the same event. Four task levels and one direct prerequisite are supported. Parent-to-child completion edges plus prerequisite edges are checked with Kahn's algorithm to reject indirect deadlocks. A parent completes only after descendants. A prerequisite cannot be reopened while a dependent is working/completed, or while an ancestor is completed. Adding work/reopening work invalidates `ready`.
+
+Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
+
+## Information boundaries
+
+Public rendering receives records but interpolates only dates and the constant “Событие”. Titles, group names, responsible IDs, internal IDs and native links are absent from public embeds. Draft/terminal/archived events are excluded from the public list. A complete list is available through paginated private responses.
+
+Organizer access uses configured role IDs or administrator permission, scoped to the configured guild. It is checked for every slash mutation, private component click and modal submission. A removed organizer role cannot keep using a previously opened view. All sends default to disabled mentions; responsible IDs display as mentions without sending notifications.
+
+The bot cannot hide native event names in Discord's own UI, retroactively revoke screenshots, or render two different versions of one shared Discord message. Shared cards always use public rendering; a persistent button opens a caller-specific private response. Private responses are not posted into organizer channels by accident.
+
+Shared panels store only channel/message IDs and their fixed range or dynamic-range marker. They survive process restarts, and their buttons have stable custom IDs. Updates run every 30 seconds after changes and at least once a minute for moving ranges; unchanged content is not edited. Deleted messages/channels are removed from the panel registry, while permission failures are logged and retried. Personal views have a ten-minute lifetime and refresh on demand.
+
+## Validation boundary
+
+The automated suite uses temporary SQLite files and simulated Discord APIs. It checks domain invariants, failure recovery and rendering; it does not claim a live gateway test. Before production use, follow the short manual acceptance sequence below using an ordinary test member and an organizer.
+
+1. Start bot; check `/сервис статус` and `/сервис сверить`.
+2. Publish a calendar card. Click as ordinary member and organizer; verify the ordinary view contains no titles/groups/owners.
+3. Create two native events; subscribe to both; verify role granted.
+4. Unsubscribe from one; verify role retained. Finish the remaining one; verify role removed.
+5. Subscribe; stop bot; unsubscribe; restart; verify stale role removed.
+6. Add parent/child and prerequisite tasks; confirm invalid completion is rejected and a blocked reason/author appears in the journal.
+7. Remove organizer role with an open checklist; confirm subsequent clicks/forms are denied.
+8. Restart again and confirm the existing shared calendar button still works.
