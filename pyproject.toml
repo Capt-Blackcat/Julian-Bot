@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "discord-event-ops"
+version = "1.0.0"
+description = "Discord scheduled-event roles and private organizer workflow"
+requires-python = ">=3.12"
+dependencies = ["discord.py==2.7.1", "aiosqlite==0.22.1", "python-dotenv==1.2.2", "tzdata>=2025.1"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.12,<1"]
+
+[project.scripts]
+eventops = "eventops.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["eventops*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
