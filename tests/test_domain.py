@@ -105,11 +105,17 @@ async def test_cross_event_parent_and_dependency_rejected(planner, eid):
 
 
 async def test_depth_limit(planner, eid):
+    branch = await planner.add_task(eid, "Branch", None, None, None, 42)
+    ancestor = await planner.add_task(eid, "Ancestor", None, None, None, 42)
     parent = None
     for n in range(4):
         parent = await planner.add_task(eid, f"Level {n}", None, parent, None, 42)
     with pytest.raises(UserError):
         await planner.add_task(eid, "Too deep", None, parent, None, 42)
+    await planner.change_task(ancestor, 42, parent=branch)
+    with pytest.raises(UserError, match="уровня"):
+        await planner.change_task(branch, 42, parent=parent)
+    assert (await planner.task(branch))["parent_id"] is None
 
 
 async def test_blocked_requires_reason_and_audits_actor(planner, eid, db):

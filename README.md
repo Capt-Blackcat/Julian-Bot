@@ -10,7 +10,8 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 - Reconciles all subscriptions and actual role holders on startup, reconnect and every 10 minutes. Processes normal gateway changes immediately; explicit end times are checked every 30 seconds. Failed REST reads never overwrite the previous subscription snapshot.
 - Imports existing native events automatically. Internal calendar events can be announced as native external events without losing their checklist or history.
 - Opens an organizer-only monthly grid, event search, and task lists by assignee. Shared cards contain only an entry button.
-- Supports multiple assignees per event or task, up to four levels of subtasks, deadlines, and prerequisites. The event card opens its journal with separate filters for notes and blockers. Both can be sent to a chosen Discord channel with specific mentions.
+- Supports multiple assignees per event or task, up to four levels of subtasks, descriptions, deadlines, and prerequisites. Task settings put editable fields, links, status and the task journal on one card. Notes and blockers can be sent to a chosen Discord channel with specific mentions.
+- Provides a complete guide in Discord through `/помощь` and `/help`.
 - Stores shared calendar cards and data across restarts. Refreshes changed cards within 30 seconds and avoids unchanged message edits.
 
 ## Run locally
@@ -72,7 +73,7 @@ Set `GUILD_ID`, `EVENT_ROLE_ID`, `ORGANIZER_ROLE_ID` by ID, not by name. Adminis
 | `EVENT_ROLE_ID` | Existing “Ивентовый” role |
 | `ORGANIZER_ROLE_ID` | Existing organizer role |
 | `TIMEZONE` | Default `Europe/Moscow`; stored timestamps use UTC |
-| `DATABASE_PATH` | Default `data/eventops.sqlite3` |
+| `DATABASE_PATH` | Default `data/julian-1.4.sqlite3` |
 | `RECONCILE_SECONDS` | Default `600`, minimum `60` |
 
 Only guild-scoped slash commands are registered. Deploy this as a separate bot application; syncing replaces the configured guild's command set for that application.
@@ -81,7 +82,7 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Open the [Russian guide](START_RU.md) for current commands and the upgrade procedure.
+Version 1.4 starts with a fresh database. To run it with an existing installation, set `DATABASE_PATH=data/julian-1.4.sqlite3` in `.env`. Julian will import the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
 

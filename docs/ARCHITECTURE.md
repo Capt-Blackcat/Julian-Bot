@@ -11,6 +11,7 @@ One Python process, one configured Discord guild, one SQLite database. No web se
 | `domain.py` | Event/task invariants, dependency validation, append-only audit |
 | `roles.py` | Native subscription union, REST recovery, native announcement |
 | `ui.py` | Masked/shared versus private rendering, pagination, forms, authorization |
+| `help.py` | In-Discord command reference and workflow |
 | `commands.py` | Slash command adapters and organizer checks |
 | `bot.py` | Gateway listeners, command registration, periodic work, panel refresh |
 
@@ -42,7 +43,7 @@ Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exac
 
 Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
 
-Task and event assignees are stored in separate association tables. Schema version 3 backfills the previous single owner on first start. Reopening a task clears its current blocker and retains the journal entry. Earlier blocker changes remain visible in the Problems filter.
+Task and event assignees are stored in separate association tables. Schema version 4 starts with a fresh database, stores task descriptions, and links audit entries to their task when applicable. A task journal filters by that link. Reopening a task clears its current blocker and retains the journal entry. Earlier blocker changes remain visible in the Problems filter.
 
 ## Information boundaries
 

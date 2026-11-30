@@ -7,9 +7,9 @@ import pytest
 
 from eventops.bot import EventBot
 from eventops.config import Config
+from eventops.help import HELP_SECTIONS, HelpView
 from eventops.ui import (
     CalendarView,
-    InputModal,
     PublicPanel,
     SafeView,
     TaskView,
@@ -108,23 +108,6 @@ async def test_role_revocation_blocks_existing_view():
     view.stop()
 
 
-async def test_modal_rechecks_role_before_mutation():
-    from unittest.mock import AsyncMock
-
-    bot = SimpleNamespace(config=SimpleNamespace(guild_id=1, organizer_role_id=3))
-    handler = AsyncMock()
-    modal = InputModal(bot, 42, "Note", "Text", handler)
-    user = member([])
-    user.id = 42
-    interaction = SimpleNamespace(
-        guild_id=1,
-        user=user,
-        response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
-    )
-    await modal.on_submit(interaction)
-    handler.assert_not_awaited()
-
-
 async def test_command_tree_constructs_and_serializes():
     bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
     commands = bot.tree.get_commands()
@@ -136,11 +119,28 @@ async def test_command_tree_constructs_and_serializes():
         "сервис",
         "чеклист",
         "помощь",
+        "help",
     }
     for command in commands:
         payload = command.to_dict(bot.tree)
         assert len(payload["description"]) <= 100
         assert len(payload.get("options", [])) <= 25
+
+    registered = {
+        command.qualified_name
+        for command in bot.tree.walk_commands()
+        if not isinstance(command, discord.app_commands.Group)
+    }
+    view = HelpView(bot, 42)
+    documented = []
+    for page, (_, _, entries) in enumerate(HELP_SECTIONS):
+        embed = view.render(page)
+        assert len(embed) <= 6000
+        documented.extend(field.name.removeprefix("/") for field in embed.fields)
+        assert len(embed.fields) == len(entries)
+    assert set(documented) == registered and len(documented) == len(registered)
+    assert bot.tree.get_command("помощь").callback is bot.tree.get_command("help").callback
+    await bot.close()
 
 
 async def test_long_note_is_visible_in_full_in_journal(db, planner, eid):

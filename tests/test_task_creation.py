@@ -55,10 +55,14 @@ def task_ui(db, planner, eid):
     return TaskView(bot, organizer.id, eid), interaction, assignee, channel
 
 
-async def open_form(view, interaction, button):
+async def click_button(view, interaction, label):
     await view.render()
-    choice = next(item for item in view.children if getattr(item, "label", None) == button)
+    choice = next(item for item in view.children if getattr(item, "label", None) == label)
     await choice.callback(interaction)
+
+
+async def open_form(view, interaction, button):
+    await click_button(view, interaction, button)
     return interaction.response.send_modal.await_args.args[0]
 
 
@@ -84,6 +88,7 @@ async def submit_fields(form, interaction, selected, *, people=(), channel=None)
 async def submit(form, interaction, *, owners=(), deadline="", channel=None):
     selected = (
         {"value": "Проверить моды @everyone"},
+        {"value": "Подготовить сервер\nПроверить вход"},
         {"values": [str(user.id) for user in owners]},
         {"value": deadline},
         {"values": [str(channel.id)] if channel else []},
@@ -97,9 +102,10 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
         await planner.add_task(eid, f"Existing {index}", 42, None, None, 42)
     form = await open_form(view, interaction, "Добавить задачу")
     fields = form.to_dict()["components"]
-    assert [field["component"]["type"] for field in fields] == [4, 5, 4, 8]
+    assert [field["component"]["type"] for field in fields] == [4, 4, 5, 4, 8]
     assert [field["component"].get("required", True) for field in fields] == [
         True,
+        False,
         False,
         False,
         False,
@@ -108,6 +114,7 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
     await submit(form, interaction, owners=owners, deadline="20.4 19:00", channel=channel)
 
     task = (await planner.tasks(eid))[-1]
+    assert task["description"] == "Подготовить сервер\nПроверить вход"
     assert assignee_ids(task) == [interaction.user.id, assignee.id]
     due = datetime.fromtimestamp(task["deadline"], view.bot.config.timezone)
     assert (due.day, due.month, due.hour, due.minute) == (20, 4, 19, 0)
@@ -258,20 +265,126 @@ async def test_entry_remains_in_journal_when_discord_rejects_the_message(task_ui
     assert "Сообщение не долетело" in interaction.followup.send.await_args.args[0]
 
 
-async def test_update_task_assignees_with_picker(task_ui, planner, eid):
-    view, interaction, assignee, _ = task_ui
-    task_id = await planner.add_task(eid, "Проверить мир", 42, None, None, 42)
-    settings = TaskSettings(view.bot, interaction.user.id, task_id)
-    await settings.render()
-    assert [item.id for item in settings.owner.default_values] == [42]
-    settings.owner._handle_submit(
-        interaction,
-        {"values": ["42", "43"]},
-        {ResolveKey(id="42", type=6): interaction.user, ResolveKey(id="43", type=6): assignee},
+async def test_edit_task_from_checklist_in_prefilled_form(task_ui, planner, eid):
+    view, interaction, assignee, channel = task_ui
+    year = datetime.now(ZoneInfo("UTC")).year
+    task_id = await planner.add_task(
+        eid,
+        "Проверить мир",
+        42,
+        None,
+        None,
+        42,
+        description="Черновик",
+        deadline=int(datetime(year, 1, 15, 8, tzinfo=ZoneInfo("UTC")).timestamp()),
     )
-    await settings.owner.callback(interaction)
-    assert [item.id for item in settings.owner.default_values] == [42, 43]
-    assert assignee_ids(await planner.task(task_id)) == [42, 43]
+    await click_button(view, interaction, "Настроить задачу")
+    settings = interaction.followup.send.await_args.kwargs["view"]
+    assert isinstance(settings, TaskSettings)
+    assert settings.task_id == task_id
+    form = await open_form(settings, interaction, "Поля задачи")
+    fields = [item["component"] for item in form.to_dict()["components"]]
+    assert fields[0]["value"] == "Проверить мир"
+    assert fields[1]["value"] == "Черновик"
+    assert fields[2]["default_values"] == [{"id": 42, "type": "user"}]
+    assert fields[3]["value"] == "15.1 08:00"
+    await submit_fields(
+        form,
+        interaction,
+        [
+            {"value": "Готовим VTT"},
+            {"value": "Обновить мир\nВыгрузить копию"},
+            {"values": ["42", "43"]},
+            {"value": "20.4 19:00"},
+        ],
+        people=[interaction.user, assignee],
+    )
+    task = await planner.task(task_id)
+    assert task["title"] == "Готовим VTT"
+    assert task["description"] == "Обновить мир\nВыгрузить копию"
+    assert assignee_ids(task) == [42, 43]
+    local_due = datetime.fromtimestamp(task["deadline"], ZoneInfo("UTC"))
+    assert (local_due.day, local_due.month, local_due.hour) == (20, 4, 19)
+    refreshed = interaction.edit_original_response.await_args.kwargs
+    assert refreshed["view"] is settings
+    assert "**Дедлайн** · 20.4 19:00" in refreshed["embed"].description
+    channel.send.assert_not_awaited()
+
+    form = await open_form(settings, interaction, "Поля задачи")
+    await planner.change_task(task_id, 43, description="Важная правка коллеги")
+    await submit_fields(
+        form,
+        interaction,
+        [
+            {"value": "Переносим VTT"},
+            {"value": task["description"]},
+            {"values": []},
+            {"value": ""},
+        ],
+    )
+    task = await planner.task(task_id)
+    assert task["title"] == "Переносим VTT"
+    assert task["description"] == "Важная правка коллеги"
+    assert task["deadline"] is None and not assignee_ids(task)
+
+
+async def test_edit_task_links_from_settings_rejects_cycles(task_ui, planner, eid):
+    view, interaction, _, _ = task_ui
+    parent = await planner.add_task(eid, "Большая задача", 42, None, None, 42)
+    prerequisite = await planner.add_task(eid, "Первый шаг", 42, None, None, 42)
+    task_id = await planner.add_task(eid, "Маленькая задача", 42, None, None, 42)
+    settings = TaskSettings(view.bot, interaction.user.id, task_id)
+    form = await open_form(settings, interaction, "Связи")
+    await submit_fields(form, interaction, [{"value": f"#{parent}"}, {"value": str(prerequisite)}])
+    task = await planner.task(task_id)
+    assert (task["parent_id"], task["depends_on"]) == (parent, prerequisite)
+    links = (await settings.render()).fields[0].value
+    assert "Большая задача" in links and "Первый шаг" in links
+
+    form = await open_form(settings, interaction, "Связи")
+    await submit_fields(form, interaction, [{"value": str(parent)}, {"value": str(parent)}])
+    assert "цикл" in interaction.response.send_message.await_args.args[0]
+    assert (await planner.task(task_id))["depends_on"] == prerequisite
+
+
+async def test_task_card_keeps_its_own_notes_and_blocker_history(task_ui, planner, eid):
+    view, interaction, assignee, channel = task_ui
+    task_id = await planner.add_task(eid, "Проверить мир", 42, None, None, 42)
+    other_task = await planner.add_task(eid, "Другие дела", 43, None, None, 43)
+    await planner.note(eid, 43, "На всё событие")
+    await planner.note(eid, 43, "Чужая заметка", task_id=other_task)
+    await planner.change_task(other_task, 43, state="blocked", problem="Чужая проблема")
+    settings = TaskSettings(view.bot, interaction.user.id, task_id)
+
+    form = await open_form(settings, interaction, "Добавить заметку")
+    await submit_fields(
+        form,
+        interaction,
+        [{"value": "Наша заметка\nДве строки"}, {"values": ["43"]}, {"values": ["123"]}],
+        people=[assignee],
+        channel=channel,
+    )
+    assert channel.send.await_args.args == ("<@43>",)
+    assert f"Задача #{task_id}" in channel.send.await_args.kwargs["embed"].description
+    form = await open_form(settings, interaction, "Проблема")
+    await submit_fields(
+        form, interaction, [{"value": "Наша проблема"}, {"values": []}, {"values": []}]
+    )
+    assert (await planner.task(task_id))["state"] == "blocked"
+    assert "Наша проблема" in (await settings.render()).fields[-1].value
+    active_problem_form = await open_form(settings, interaction, "Проблема")
+    assert active_problem_form.text.default == "Наша проблема"
+    await click_button(settings, interaction, "Вернуть в очередь")
+    assert (await planner.task(task_id))["problem"] == ""
+    for label, entry in (
+        ("Проблемы · 1", "Наша проблема"),
+        ("Заметки · 1", "Наша заметка\nДве строки"),
+    ):
+        await click_button(settings, interaction, label)
+        embed = interaction.followup.send.await_args.kwargs["embed"]
+        assert entry in embed.description
+        assert "<@42>" in embed.description
+        assert embed.footer.text == "1/1"
 
 
 async def test_event_can_have_more_than_one_organizer(task_ui, planner, eid):

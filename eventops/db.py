@@ -8,6 +8,7 @@ SCHEMA = """
 PRAGMA foreign_keys=ON;
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY,
  title TEXT NOT NULL,
@@ -27,6 +28,8 @@ CREATE TABLE IF NOT EXISTS tasks (
  event_id INTEGER NOT NULL REFERENCES events(id),
  parent_id INTEGER REFERENCES tasks(id),
  title TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
+ deadline INTEGER,
  owner_id INTEGER,
  state TEXT NOT NULL DEFAULT 'todo' CHECK(state IN ('todo','doing','blocked','done')),
  problem TEXT NOT NULL DEFAULT '',
@@ -48,12 +51,14 @@ CREATE INDEX IF NOT EXISTS task_assignees_by_user ON task_assignees(user_id, tas
 CREATE TABLE IF NOT EXISTS audit (
  id INTEGER PRIMARY KEY,
  event_id INTEGER NOT NULL,
+ task_id INTEGER REFERENCES tasks(id),
  actor_id INTEGER,
  action TEXT NOT NULL,
  detail TEXT NOT NULL,
  created INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS audit_event ON audit(event_id, id);
+CREATE INDEX IF NOT EXISTS audit_task ON audit(task_id, action, id);
 CREATE TABLE IF NOT EXISTS interests (
  event_id INTEGER NOT NULL,
  user_id INTEGER NOT NULL,
@@ -70,7 +75,8 @@ CREATE TABLE IF NOT EXISTS panels (
  starts INTEGER,
  ends INTEGER
 );
-
+PRAGMA user_version=4;
+COMMIT;
 """
 
 
@@ -84,28 +90,29 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
-        version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-        if version not in (0, 1, 2, 3):
-            raise RuntimeError(f"Неизвестная версия базы: {version}")
-        await self.conn.executescript(SCHEMA)
-        async with self.transaction() as conn:
-            columns = await conn.execute_fetchall("PRAGMA table_info(tasks)")
-            if not any(column[1] == "deadline" for column in columns):
-                await conn.execute("ALTER TABLE tasks ADD COLUMN deadline INTEGER")
-            if version < 3:
-                await conn.execute(
-                    "INSERT OR IGNORE INTO task_assignees(task_id,user_id) "
-                    "SELECT id,owner_id FROM tasks WHERE owner_id IS NOT NULL"
+        try:
+            version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
+            if version == 0:
+                tables = await self.conn.execute_fetchall(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%' LIMIT 1"
                 )
-                await conn.execute(
-                    "INSERT OR IGNORE INTO event_assignees(event_id,user_id) "
-                    "SELECT id,owner_id FROM events WHERE owner_id IS NOT NULL"
+            else:
+                tables = []
+            if version not in (0, 4) or tables:
+                raise RuntimeError(
+                    f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
+                    f"Существующая база: {self.path} (версия {version})."
                 )
-                await conn.execute("PRAGMA user_version=3")
+            await self.conn.executescript(SCHEMA)
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self):
         if self.conn:
             await self.conn.close()
+            self.conn = None
 
     @asynccontextmanager
     async def transaction(self):

@@ -1,7 +1,8 @@
 import discord
 from discord import app_commands
 
-from .domain import EVENT_STATES, TASK_STATES, UserError, audit, parse_time
+from .domain import EVENT_STATES, TASK_STATE_LABELS, TASK_STATES, UserError, audit, parse_time
+from .help import HelpView
 from .ui import (
     AuditView,
     PublicPanel,
@@ -13,6 +14,7 @@ from .ui import (
     local_date,
     matching_events,
     organizer,
+    parse_deadline,
     require_organizer,
     send_event_list,
     send_month,
@@ -247,6 +249,8 @@ def install_commands(bot):
     @app_commands.describe(
         родитель="ID задачи для создания подзадачи",
         зависит_от="ID задачи, которую нужно завершить первой",
+        описание="Подробности или готовый результат",
+        дедлайн="Дата и время, например 20.4 19:00",
     )
     async def add_task(
         interaction: discord.Interaction,
@@ -255,6 +259,8 @@ def install_commands(bot):
         ответственный: discord.Member | None = None,
         родитель: int | None = None,
         зависит_от: int | None = None,
+        описание: str | None = None,
+        дедлайн: str | None = None,
     ):
         await privileged(bot, interaction)
         tid = await bot.planner.add_task(
@@ -264,20 +270,14 @@ def install_commands(bot):
             родитель,
             зависит_от,
             interaction.user.id,
+            description=описание or "",
+            deadline=parse_deadline(дедлайн or "", bot.config.timezone),
         )
         await saved(bot, interaction, f"Закинул задачу #{tid} в список.")
 
     @task.command(name="статус", description="В очереди / в работе / проблема / готово")
     @app_commands.choices(
-        статус=[
-            app_commands.Choice(name=v, value=k)
-            for k, v in {
-                "todo": "В очереди",
-                "doing": "В работе",
-                "blocked": "Проблема",
-                "done": "Готово",
-            }.items()
-        ]
+        статус=[app_commands.Choice(name=v, value=k) for k, v in TASK_STATE_LABELS.items()]
     )
     async def task_state(
         interaction: discord.Interaction, задача: int, статус: str, причина: str | None = None
@@ -314,17 +314,25 @@ def install_commands(bot):
     @journal.command(
         name="заметка", description="Записать заметку: автор и время сохраняются автоматически"
     )
-    async def add_note(interaction: discord.Interaction, событие: int, текст: str):
+    @app_commands.describe(задача="Номер задачи. Пустое поле — заметка ко всему событию.")
+    async def add_note(
+        interaction: discord.Interaction, событие: int, текст: str, задача: int | None = None
+    ):
         await privileged(bot, interaction)
-        await bot.planner.note(событие, interaction.user.id, текст)
+        await bot.planner.note(событие, interaction.user.id, текст, task_id=задача)
         await saved(bot, interaction)
 
     @journal.command(
         name="показать", description="Показать историю изменений и заметки, включая архив"
     )
-    async def show_log(interaction: discord.Interaction, событие: int):
+    @app_commands.describe(задача="Номер задачи, если нужна только её история.")
+    async def show_log(interaction: discord.Interaction, событие: int, задача: int | None = None):
         await privileged(bot, interaction)
-        view = AuditView(bot, interaction.user.id, событие)
+        if задача is not None and not await bot.db.one(
+            "SELECT id FROM tasks WHERE id=? AND event_id=?", (задача, событие)
+        ):
+            raise UserError("Не нашёл эту задачу в указанном событии.")
+        view = AuditView(bot, interaction.user.id, событие, task_id=задача)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @service.command(name="статус", description="Проверить права, роль и последнюю сверку подписок")
@@ -358,18 +366,16 @@ def install_commands(bot):
             ephemeral=True,
         )
 
-    @bot.tree.command(
-        name="помощь", description="Как пользоваться календарём и подготовкой событий"
-    )
     async def help_command(interaction: discord.Interaction):
+        view = HelpView(bot, interaction.user.id)
         await interaction.response.send_message(
-            "**«Ивентовый»** выдаю за «Интересно» в событии Discord.\n"
-            "**Организаторы:** /календарь показать, /событие список, /событие найти.\n"
-            "**Новое событие:** /событие добавить. Дата 20.4, время 19:00.\n"
-            "**Задачи:** /чеклист по названию или номеру. Без параметров покажу все события.\n"
-            "**История:** «Журнал» в чек-листе. Из «Заметки» и «Проблемы» можно пингануть людей.",
+            embed=view.render(),
+            view=view,
             ephemeral=True,
         )
+
+    for name in ("помощь", "help"):
+        bot.tree.command(name=name, description="Все команды и порядок работы")(help_command)
 
     for group in (calendar, event, task, journal, service):
         bot.tree.add_command(group)

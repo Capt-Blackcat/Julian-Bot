@@ -11,7 +11,15 @@ EVENT_STATES = {
     "canceled": "Отменено",
 }
 TASK_STATES = {"todo": "⬜", "doing": "🔧", "blocked": "⛔", "done": "✅"}
+TASK_STATE_LABELS = {
+    "todo": "В очереди",
+    "doing": "В работе",
+    "blocked": "Заблокирована",
+    "done": "Готово",
+}
 MAX_SELECTED_MEMBERS = 25
+MAX_TASK_DEPTH = 4
+TASK_DESCRIPTION_LIMIT = 1500
 
 EVENT_FIELDS = """
 e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees
@@ -29,6 +37,14 @@ def clean(value: str, limit: int, label: str) -> str:
     value = " ".join(value.split())
     if not value or len(value) > limit:
         raise UserError(f"{label}: от 1 до {limit} символов.")
+    return value
+
+
+def clean_entry(value, limit, label, *, optional=False):
+    value = value.strip()
+    if (not value and not optional) or len(value) > limit:
+        hint = "Поле можно оставить пустым." if optional else "Нужен текст."
+        raise UserError(f"{label}: до {limit} символов. {hint}")
     return value
 
 
@@ -69,10 +85,10 @@ def date_range(start: str | None, end: str | None, tz: ZoneInfo):
     return a, b
 
 
-async def audit(conn, event_id, actor, action, detail):
+async def audit(conn, event_id, actor, action, detail, *, task_id=None):
     await conn.execute(
-        "INSERT INTO audit(event_id,actor_id,action,detail) VALUES(?,?,?,?)",
-        (event_id, actor, action, json.dumps(detail, ensure_ascii=False)),
+        "INSERT INTO audit(event_id,actor_id,action,detail,task_id) VALUES(?,?,?,?,?)",
+        (event_id, actor, action, json.dumps(detail, ensure_ascii=False), task_id),
     )
 
 
@@ -94,6 +110,13 @@ async def require_task(conn, task_id):
     if not row:
         raise UserError("Задача не найдена или удалена.")
     await require_event(conn, row["event_id"])
+    return row
+
+
+async def require_related_task(conn, event_id, task_id, label):
+    row = await require_task(conn, task_id)
+    if row["event_id"] != event_id:
+        raise UserError(f"{label} должна быть из этого события.")
     return row
 
 
@@ -152,6 +175,15 @@ async def validate_dependencies(conn, event_id):
                 queue.append(target)
     if visited != len(graph):
         raise UserError("Зависимость создаёт цикл: эти задачи никогда не смогут завершиться.")
+    parents = {row["id"]: row["parent_id"] for row in rows}
+    for row in rows:
+        parent = row["parent_id"]
+        for _ in range(MAX_TASK_DEPTH - 1):
+            if parent is None:
+                break
+            parent = parents[parent]
+        if parent is not None:
+            raise UserError(f"Максимум {MAX_TASK_DEPTH} уровня задач, дальше будет лабиринт.")
 
 
 class Planner:
@@ -284,41 +316,35 @@ class Planner:
             f"SELECT {EVENT_FIELDS} FROM events AS e WHERE id=? AND archived=0", (event_id,)
         )
 
-    async def add_task(self, event_id, title, owner, parent, dependency, actor, *, deadline=None):
+    async def add_task(
+        self, event_id, title, owner, parent, dependency, actor, *, deadline=None, description=""
+    ):
         title = clean(title, 160, "Задача")
+        description = clean_entry(description, TASK_DESCRIPTION_LIMIT, "Описание", optional=True)
         people = normalize_people(owner)
         async with self.db.transaction() as conn:
             event = await require_event(conn, event_id)
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
                 raise UserError("Событие закрыто. Сначала верни его в подготовку.")
-            depth = 0
-            current = parent
-            while current:
-                task = await require_task(conn, current)
-                if task["event_id"] != event_id:
-                    raise UserError("Родительская задача должна быть из этого события.")
+            if parent is not None:
+                task = await require_related_task(conn, event_id, parent, "Родительская задача")
                 if task["state"] == "done":
                     raise UserError("Сначала открой завершённую родительскую задачу.")
-                current = task["parent_id"]
-                depth += 1
-                if depth >= 4:
-                    raise UserError(
-                        "Максимум 4 уровня задач: дальше чек-лист превращается в лабиринт."
-                    )
-            if dependency:
-                task = await require_task(conn, dependency)
-                if task["event_id"] != event_id:
-                    raise UserError("Зависимость должна быть из этого события.")
-                # Depending on an ancestor deadlocks parent completion.
-                current = parent
-                while current:
-                    if current == dependency:
-                        raise UserError("Подзадача не может зависеть от своего родителя.")
-                    current = (await require_task(conn, current))["parent_id"]
+            if dependency is not None:
+                await require_related_task(conn, event_id, dependency, "Зависимость")
             cur = await conn.execute(
-                "INSERT INTO tasks(event_id,parent_id,title,owner_id,depends_on,deadline) "
-                "VALUES(?,?,?,?,?,?)",
-                (event_id, parent, title, next(iter(people), None), dependency, deadline),
+                "INSERT INTO tasks("
+                "event_id,parent_id,title,owner_id,depends_on,deadline,description) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    event_id,
+                    parent,
+                    title,
+                    next(iter(people), None),
+                    dependency,
+                    deadline,
+                    description,
+                ),
             )
             await write_assignees(conn, "task", cur.lastrowid, people)
             await validate_dependencies(conn, event_id)
@@ -334,7 +360,9 @@ class Planner:
                     "parent": parent,
                     "depends_on": dependency,
                     "deadline": deadline,
+                    "description": description,
                 },
+                task_id=cur.lastrowid,
             )
             # New work invalidates the previous readiness decision.
             if event["state"] == "ready":
@@ -351,7 +379,10 @@ class Planner:
         problem=None,
         owner=...,
         title=None,
+        description=None,
         deadline=...,
+        parent=...,
+        dependency=...,
         tags=(),
     ):
         async with self.db.transaction() as conn:
@@ -364,16 +395,36 @@ class Planner:
                 if state not in TASK_STATES:
                     raise UserError("Неизвестный статус задачи.")
                 new["state"] = state
-                new["problem"] = clean(problem or "", 800, "Причина") if state == "blocked" else ""
+                new["problem"] = (
+                    clean_entry(problem or "", 800, "Причина") if state == "blocked" else ""
+                )
             if title is not None:
                 new["title"] = clean(title, 160, "Задача")
+            if description is not None:
+                new["description"] = clean_entry(
+                    description, TASK_DESCRIPTION_LIMIT, "Описание", optional=True
+                )
+            if deadline is not ...:
+                new["deadline"] = deadline
             if owner is not ...:
                 people = normalize_people(owner)
                 new["owner_id"] = next(iter(people), None)
-            if new["state"] in ("doing", "done") and old["depends_on"]:
-                dependency = await require_task(conn, old["depends_on"])
-                if dependency["state"] != "done":
-                    raise UserError(f"Сначала выполни зависимость #{dependency['id']}.")
+            if parent is not ...:
+                if parent is not None:
+                    target = await require_related_task(
+                        conn, event["id"], parent, "Родительская задача"
+                    )
+                    if target["state"] == "done" and new["state"] != "done":
+                        raise UserError(f"Сначала открой родительскую задачу #{parent}.")
+                new["parent_id"] = parent
+            if dependency is not ...:
+                if dependency is not None:
+                    await require_related_task(conn, event["id"], dependency, "Зависимость")
+                new["depends_on"] = dependency
+            if new["state"] in ("doing", "done") and new["depends_on"] is not None:
+                target = await require_task(conn, new["depends_on"])
+                if target["state"] != "done":
+                    raise UserError(f"Сначала выполни зависимость #{target['id']}.")
             if new["state"] == "done":
                 children = await fetch_one(
                     conn,
@@ -397,19 +448,29 @@ class Planner:
                     raise UserError(
                         f"Сначала верни зависимую задачу #{dependent['id']} в открытые."
                     )
-                current = old["parent_id"]
+                current = new["parent_id"]
                 while current:
                     parent = await require_task(conn, current)
                     if parent["state"] == "done":
                         raise UserError(f"Сначала открой родительскую задачу #{current}.")
                     current = parent["parent_id"]
-            if deadline is not ...:
-                new["deadline"] = deadline
-            fields = ("state", "problem", "owner_id", "title", "deadline")
+            fields = (
+                "state",
+                "problem",
+                "owner_id",
+                "title",
+                "deadline",
+                "description",
+                "parent_id",
+                "depends_on",
+            )
             await conn.execute(
-                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=? WHERE id=?",
+                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=?,description=?,"
+                "parent_id=?,depends_on=? WHERE id=?",
                 tuple(new[k] for k in fields) + (task_id,),
             )
+            if (old["parent_id"], old["depends_on"]) != (new["parent_id"], new["depends_on"]):
+                await validate_dependencies(conn, event["id"])
             detail = {
                 "task": task_id,
                 **{
@@ -420,8 +481,8 @@ class Planner:
             }
             if owner is not ...:
                 previous = await read_assignees(conn, "task", task_id)
-                await write_assignees(conn, "task", task_id, people)
                 if previous != people:
+                    await write_assignees(conn, "task", task_id, people)
                     detail["assignees"] = {"was": previous, "now": people}
             action = "task.edit"
             if state == "blocked":
@@ -429,7 +490,8 @@ class Planner:
                 detail.update(task_title=new["title"], text=new["problem"])
                 if tags:
                     detail["tags"] = normalize_people(tags)
-            await audit(conn, old["event_id"], actor, action, detail)
+            if len(detail) > 1:
+                await audit(conn, old["event_id"], actor, action, detail, task_id=task_id)
             if new["state"] != "done" and event["state"] == "ready":
                 await conn.execute("UPDATE events SET state='planning' WHERE id=?", (event["id"],))
                 await audit(conn, event["id"], actor, "event.reopen", {"reason": "Открыта задача"})
@@ -454,16 +516,26 @@ class Planner:
                         "От этой задачи/подзадачи зависят другие задачи. Сначала убери их."
                     )
             await conn.executemany("UPDATE tasks SET archived=1 WHERE id=?", [(i,) for i in ids])
-            await audit(conn, task["event_id"], actor, "task.archive", {"tasks": sorted(ids)})
+            await audit(
+                conn,
+                task["event_id"],
+                actor,
+                "task.archive",
+                {"tasks": sorted(ids)},
+                task_id=task_id,
+            )
 
-    async def note(self, event_id, actor, text, *, tags=()):
-        text = clean(text, 1500, "Заметка")
+    async def note(self, event_id, actor, text, *, tags=(), task_id=None):
+        text = clean_entry(text, 1500, "Заметка")
         detail = {"text": text}
         if tags:
             detail["tags"] = normalize_people(tags)
         async with self.db.transaction() as conn:
             await require_event(conn, event_id)
-            await audit(conn, event_id, actor, "note", detail)
+            if task_id is not None:
+                task = await require_related_task(conn, event_id, task_id, "Задача")
+                detail.update(task=task_id, task_title=task["title"])
+            await audit(conn, event_id, actor, "note", detail, task_id=task_id)
         return text
 
     async def tasks(self, event_id):
@@ -474,8 +546,11 @@ class Planner:
 
     async def task(self, task_id):
         return await self.db.one(
-            f"SELECT {TASK_FIELDS},e.title AS event_title FROM tasks AS t "
-            "JOIN events AS e ON e.id=t.event_id WHERE t.id=? AND t.archived=0 AND e.archived=0",
+            f"SELECT {TASK_FIELDS},e.title AS event_title,p.title AS parent_title,"
+            "d.title AS dependency_title FROM tasks AS t "
+            "JOIN events AS e ON e.id=t.event_id LEFT JOIN tasks AS p ON p.id=t.parent_id "
+            "LEFT JOIN tasks AS d ON d.id=t.depends_on "
+            "WHERE t.id=? AND t.archived=0 AND e.archived=0",
             (task_id,),
         )
 
