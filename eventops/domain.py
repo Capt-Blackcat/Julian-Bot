@@ -37,7 +37,9 @@ EVENT_ORDER = (
     "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
 )
 TASK_FIELDS = """
-t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
+t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
+(SELECT json_group_object(user_id,assigned_by) FROM task_assignees WHERE task_id=t.id)
+ AS assignments
 """
 
 
@@ -192,6 +194,21 @@ async def write_assignees(conn, kind, item_id, people):
         f"INSERT INTO {kind}_assignees({kind}_id,user_id) VALUES(?,?)",
         [(item_id, user_id) for user_id in people],
     )
+
+
+async def update_task_assignees(conn, task_id, previous, people, actor):
+    removed = sorted(set(previous).difference(people))
+    added = sorted(set(people).difference(previous))
+    if removed:
+        await conn.executemany(
+            "DELETE FROM task_assignees WHERE task_id=? AND user_id=?",
+            [(task_id, user_id) for user_id in removed],
+        )
+    if added:
+        await conn.executemany(
+            "INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(?,?,?)",
+            [(task_id, user_id, actor) for user_id in added],
+        )
 
 
 async def read_assignees(conn, kind, item_id):
@@ -571,7 +588,7 @@ class Planner:
                     actor,
                 ),
             )
-            await write_assignees(conn, "task", cur.lastrowid, people)
+            await update_task_assignees(conn, cur.lastrowid, (), people, actor)
             await validate_dependencies(conn, event_id)
             await audit(
                 conn,
@@ -707,7 +724,7 @@ class Planner:
             if owner is not ...:
                 previous = await read_assignees(conn, "task", task_id)
                 if previous != people:
-                    await write_assignees(conn, "task", task_id, people)
+                    await update_task_assignees(conn, task_id, previous, people, actor)
                     detail["assignees"] = {"was": previous, "now": people}
             action = "task.edit"
             if state == "blocked":
@@ -825,7 +842,7 @@ class Planner:
 
     async def assigned_tasks(self, user_id):
         return await self.db.rows(
-            "SELECT t.*,e.title AS event_title FROM task_assignees AS a "
+            "SELECT t.*,e.title AS event_title,a.assigned_by FROM task_assignees AS a "
             "JOIN tasks AS t ON t.id=a.task_id JOIN events AS e ON e.id=t.event_id "
             "WHERE a.user_id=? AND t.archived=0 AND e.archived=0 "
             "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",

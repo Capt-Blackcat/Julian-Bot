@@ -21,7 +21,7 @@ GROUP_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
 GROUP_SEEDS = ", ".join(f"('{name}','{group_key(name)}')" for name in DEFAULT_GROUPS)
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 EVENT_COLUMNS = """
  id INTEGER PRIMARY KEY,
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS event_assignees (
 CREATE TABLE IF NOT EXISTS task_assignees (
  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
  user_id INTEGER NOT NULL,
+ assigned_by INTEGER,
  PRIMARY KEY(task_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS task_assignees_by_user ON task_assignees(user_id, task_id);
@@ -157,7 +158,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5, 6, 7, SCHEMA_VERSION):
+            if version not in (0, 4, 5, 6, 7, 8, SCHEMA_VERSION):
                 raise RuntimeError(
                     f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
                     f"Существующая база: {self.path} (версия {version})."
@@ -173,6 +174,8 @@ class Database:
                 await self.migrate_events()
             if version in (4, 5, 6, 7):
                 await self.migrate_notifications()
+            if 4 <= version < SCHEMA_VERSION:
+                await self.migrate_task_assigners()
             seeds = ""
             if version == 0:
                 seeds = (
@@ -245,6 +248,30 @@ class Database:
                     "UPDATE tasks SET creator_id=(SELECT actor_id FROM audit "
                     "WHERE task_id=tasks.id AND action='task.create' ORDER BY id LIMIT 1)"
                 )
+
+    async def migrate_task_assigners(self):
+        async with self.transaction() as conn:
+            columns = await conn.execute_fetchall("PRAGMA table_info(task_assignees)")
+            if not columns or "assigned_by" in {row["name"] for row in columns}:
+                return
+            await conn.execute("ALTER TABLE task_assignees ADD assigned_by INTEGER")
+            await conn.execute(
+                """UPDATE task_assignees AS assignment SET assigned_by=(
+                    SELECT entry.actor_id FROM audit AS entry
+                    WHERE entry.task_id=assignment.task_id
+                    AND entry.action IN ('task.create','task.edit','task.block')
+                    AND EXISTS (
+                        SELECT 1 FROM json_each(entry.detail, CASE entry.action
+                            WHEN 'task.create' THEN '$.assignees' ELSE '$.assignees.now' END)
+                        WHERE value=assignment.user_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM json_each(entry.detail, '$.assignees.was')
+                        WHERE value=assignment.user_id
+                    )
+                    ORDER BY entry.id DESC LIMIT 1
+                )"""
+            )
 
     async def close(self):
         if self.conn:

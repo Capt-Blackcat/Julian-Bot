@@ -372,7 +372,9 @@ def install_commands(bot):
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", bot.config.timezone),
         )
-        await saved(interaction, f"Закинул задачу #{tid} в список.")
+        await saved(
+            interaction, f"Закинул задачу #{tid} в список.\nКто назначил · <@{interaction.user.id}>"
+        )
 
     @task.command(name="удалить", description="Архивировать задачу вместе с подзадачами")
     async def delete_task(interaction: discord.Interaction, задача: int, подтвердить: bool):
@@ -522,9 +524,15 @@ class AssignedView(ResultsView):
         )
         for task in shown:
             deadline = stamp(task["deadline"], tz) if task["deadline"] is not None else "не задан"
+            assigner = (
+                f"<@{task['assigned_by']}>" if task["assigned_by"] is not None else "Нет записи"
+            )
             embed.add_field(
                 name=f"{TASK_STATES[task['state']]} {task['title']}",
-                value=f"{escaped(task['event_title'])} · дедлайн {deadline}",
+                value=(
+                    f"{escaped(task['event_title'])} · дедлайн {deadline}\n"
+                    f"Кто назначил · {assigner}"
+                ),
                 inline=False,
             )
         if not shown:

@@ -48,6 +48,26 @@ def display_people(row, limit=None):
     return shown or "Пока никто"
 
 
+def assignment_line(task, *, detailed=False):
+    by_assigner = {}
+    for user_id, assigner in json.loads(task["assignments"]).items():
+        by_assigner.setdefault(assigner, []).append(user_id)
+    if not by_assigner:
+        return ""
+    if detailed and len(by_assigner) > 1:
+        lines = [
+            f"{user_tags([assigner]) if assigner is not None else 'Нет записи'}"
+            f" → {user_tags(people)}"
+            for assigner, people in by_assigner.items()
+        ]
+        return "\n**Кто назначил → кому**\n" + "\n".join(lines)
+    assigners = sorted(person for person in by_assigner if person is not None)
+    shown = user_tags(assigners[:3]) or "Нет записи"
+    if len(assigners) > 3:
+        shown += f" +{len(assigners) - 3}"
+    return f"\n**Кто назначил** · {shown}"
+
+
 def selected_people(interaction, values):
     people = set()
     for value in values:
@@ -635,9 +655,10 @@ class TaskView(SafeView):
             indent = " " * depth
             embed.add_field(
                 name=f"{indent}{branch}{TASK_STATES[row['state']]} #{row['id']} · {row['title']}",
-                value=f"{indent}**{status}** · {parent}{owner}{deadline}{dependency}{problem}"[
-                    :680
-                ],
+                value=(
+                    f"{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
+                    f"{assignment_line(row)}{problem}"
+                )[:680],
                 inline=False,
             )
         embed.set_footer(text=f"{self.page + 1}/{total} · кнопки для выбранной задачи")
@@ -1403,14 +1424,15 @@ async def ping_assignees(bot, interaction, task_id, channel_id):
         stamp(task["deadline"], bot.config.timezone) if task["deadline"] is not None else "пока нет"
     )
     address = "тебе" if len(people) == 1 else "вам"
-    return await post_notice(
-        interaction,
-        channel_id,
-        people,
+    notice = (
         f"{address} задачка!\n"
         f"**{escaped(task['event_title'])}** · {escaped(task['title'])}\n"
-        f"Дедлайн · {deadline}",
+        f"Дедлайн · {deadline}{assignment_line(task, detailed=True)}"
     )
+    content = f"{user_tags(people)}, {notice}"
+    if len(content.encode("utf-16-le")) > 4000:
+        notice = discord.Embed(description=notice)
+    return await post_notice(interaction, channel_id, people, notice)
 
 
 class TaskLinksModal(discord.ui.Modal):
@@ -1504,10 +1526,11 @@ class TaskSettings(SafeView):
             description=(
                 f"**Событие** · #{task['event_id']} {escaped(task['event_title'])}\n"
                 f"**Статус** · {status}\n"
-                f"**Ответственные** · {display_people(task)}\n"
+                f"**Ответственные** · {display_people(task)}"
+                f"{assignment_line(task, detailed=True)}\n"
                 f"**Дедлайн** · {deadline}\n"
                 f"**Напоминания** · {'включены' if task['reminders_enabled'] else 'выключены'}\n\n"
-                f"**Описание**\n{escaped(task['description']) or 'Пока пусто.'}"
+                "**Описание**\n"
             ),
             color=0xA878FF,
         )
@@ -1524,6 +1547,11 @@ class TaskSettings(SafeView):
             embed.add_field(name="Текущая проблема", value=problem, inline=False)
         if self.channel_id:
             embed.add_field(name="Канал для пинга", value=f"<#{self.channel_id}>", inline=False)
+        description = escaped(task["description"]) or "Пока пусто."
+        room = min(4096 - len(embed.description), 6000 - len(embed))
+        embed.description += (
+            description if len(description) <= room else description[: room - 1] + "…"
+        )
         return embed
 
     @discord.ui.button(label="Поля задачи", row=0, style=discord.ButtonStyle.primary)

@@ -9,7 +9,7 @@ import discord
 import pytest
 from discord.app_commands.namespace import ResolveKey
 
-from eventops.commands import install_commands
+from eventops.commands import AssignedView, install_commands
 from eventops.domain import UserError, assignee_ids
 from eventops.notifications import Notifier
 from eventops.roles import RoleSync
@@ -154,6 +154,7 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
     channel.send.assert_awaited_once()
     args, kwargs = channel.send.await_args
     assert f"{interaction.user.mention} {assignee.mention}, вам задачка!" in args[0]
+    assert f"**Кто назначил** · {interaction.user.mention}" in args[0]
     assert "20.4 19:00" in args[0]
     assert kwargs["allowed_mentions"].to_dict() == {
         "users": [interaction.user.id, assignee.id],
@@ -162,6 +163,29 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
     assert view.selected == task["id"] and view.page == 1
     interaction.edit_original_response.assert_awaited_once()
     assert "Пинг долетел" in interaction.followup.send.await_args.args[0]
+
+
+async def test_assignment_shows_each_organizer_in_task_and_assignee_list(task_ui, planner, eid):
+    view, interaction, assignee, channel = task_ui
+    task_id = await planner.add_task(eid, "Проверить мир", assignee.id, None, None, 44)
+    await planner.change_task(task_id, 45, owner=[assignee.id, interaction.user.id])
+    await planner.change_task(task_id, 46, title="Проверить вход", owner=[42, 43])
+
+    task_card = TaskSettings(view.bot, interaction.user.id, task_id)
+    description = (await task_card.render()).description
+    assert "<@44> → <@43>" in description
+    assert "<@45> → <@42>" in description
+    assert "<@46>" not in description
+    listing = await AssignedView(view.bot, interaction.user.id, assignee.id).render()
+    assert "Кто назначил · <@44>" in listing.fields[0].value
+
+    await planner.change_task(task_id, 47, owner=[assignee.id])
+    task_card.channel_id = channel.id
+    await click_button(task_card, interaction, "Отправить с тегом")
+    content = channel.send.await_args.args[0]
+    assert "**Кто назначил** · <@44>" in content
+    assert "<@45>" not in content
+    assert channel.send.await_args.kwargs["allowed_mentions"].to_dict()["users"] == [43]
 
 
 async def test_new_subtask_defaults_to_author_without_ping(task_ui, planner, eid):

@@ -85,7 +85,7 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Version 1.8 upgrades existing schema versions 4 through 7 in place and keeps event and task identifiers. With a fresh database, Julian imports the events currently on Discord after startup.
+Version 1.8.1 upgrades existing schema versions 4 through 8 in place and restores assignment authors from the audit log where available. With a fresh database, Julian imports the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
 
