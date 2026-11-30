@@ -159,6 +159,11 @@ def interval(row, tz):
     return start + " → " + stamp(row["ends"], tz)
 
 
+def display_groups(row, limit=100):
+    groups = ", ".join(escaped(name) for name in json.loads(row["group_names"]))
+    return (groups[: limit - 1] + "…" if len(groups) > limit else groups) or "Без группы"
+
+
 def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
     total = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(page, 0), total - 1)
@@ -172,7 +177,7 @@ def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
                 dates += f" · срок до {stamp(row['deadline'], tz)}"
             lines.append(
                 f"**#{row['id']} · {escaped(row['title'])[:185]}**\n"
-                f"{dates}\n{escaped(row['group_name'])[:85]} · {EVENT_STATES[row['state']]}"
+                f"{dates}\n{display_groups(row, 85)} · {EVENT_STATES[row['state']]}"
                 f" · {owner}"
             )
         else:
@@ -236,7 +241,7 @@ class CalendarView(SafeView):
         selected = self.rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
         if self.private and selected:
             select = discord.ui.Select(
-                placeholder="Событие → чек-лист",
+                placeholder="Открыть событие",
                 row=0,
                 options=[
                     discord.SelectOption(label=f"#{r['id']} {r['title']}"[:100], value=str(r["id"]))
@@ -276,7 +281,7 @@ async def send_calendar(bot, interaction, starts=None, ends=None, group=None):
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
 
-def ordered_tasks(rows):
+def ordered_tasks(rows, expanded):
     children = {}
     for row in rows:
         children.setdefault(row["parent_id"], []).append(row)
@@ -285,10 +290,26 @@ def ordered_tasks(rows):
     def visit(parent, depth):
         for row in children.get(parent, []):
             result.append((row, depth))
-            visit(row["id"], depth + 1)
+            if row["id"] in expanded:
+                visit(row["id"], depth + 1)
 
     visit(None, 0)
     return result
+
+
+async def replace_view(interaction, view):
+    await interaction.response.defer()
+    await interaction.edit_original_response(embed=await view.render(), view=view)
+
+
+def add_back_button(view, target, *, label, row):
+    button = discord.ui.Button(label=label, row=row)
+
+    async def go_back(interaction):
+        await replace_view(interaction, target)
+
+    button.callback = go_back
+    view.add_item(button)
 
 
 async def refresh_card(card, interaction, reply, *, focus_task_id=None):
@@ -303,7 +324,7 @@ async def refresh_card(card, interaction, reply, *, focus_task_id=None):
         await interaction.edit_original_response(embed=embed, view=card)
     except (discord.HTTPException, UserError):
         log.warning("Could not refresh card %s", type(card).__name__, exc_info=True)
-        reply += "\nКарточка не обновилась. Открой /чеклист заново."
+        reply += "\nКарточка не обновилась. Открой событие заново."
     await interaction.followup.send(reply, ephemeral=True)
 
 
@@ -532,19 +553,27 @@ class JournalEntryModal(discord.ui.Modal):
 
 
 class TaskView(SafeView):
-    def __init__(self, bot, user_id, event_id):
+    def __init__(self, bot, user_id, event_id, *, return_to=None):
         super().__init__(bot, user_id)
         self.event_id = event_id
+        self.return_to = return_to
         self.page = 0
         self.selected = None
         self.rows = []
+        self.expanded = set()
 
     async def render(self, *, focus_task_id=None):
         event = await self.bot.planner.event(self.event_id)
         if not event:
             raise UserError("Событие архивировано.")
         self.rows = await self.bot.planner.tasks(self.event_id)
-        ordered = ordered_tasks(self.rows)
+        if focus_task_id is not None:
+            parents = {row["id"]: row["parent_id"] for row in self.rows}
+            parent = parents.get(focus_task_id)
+            while parent is not None:
+                self.expanded.add(parent)
+                parent = parents[parent]
+        ordered = ordered_tasks(self.rows, self.expanded)
         if focus_task_id is not None:
             for index, (row, _) in enumerate(ordered):
                 if row["id"] == focus_task_id:
@@ -556,7 +585,9 @@ class TaskView(SafeView):
         page_rows = ordered[self.page * TASK_PAGE_SIZE : (self.page + 1) * TASK_PAGE_SIZE]
         if self.selected not in {r["id"] for r, _ in page_rows}:
             self.selected = page_rows[0][0]["id"] if page_rows else None
-        embed = discord.Embed(title=f"#{event['id']} · {event['title']}"[:256], color=0xA878FF)
+        embed = discord.Embed(
+            title=f"Событие #{event['id']} · {event['title']}"[:256], color=0xA878FF
+        )
         done = sum(r["state"] == "done" for r in self.rows)
         blocked = sum(r["state"] == "blocked" for r in self.rows)
         tz = self.bot.config.timezone
@@ -564,11 +595,12 @@ class TaskView(SafeView):
         if event["deadline"] is not None:
             schedule += f"\nДедлайн · {stamp(event['deadline'], tz)}"
         embed.description = (
-            f"{escaped(event['group_name'])} · {EVENT_STATES[event['state']]}\n"
+            f"**{EVENT_STATES[event['state']]}** · {display_groups(event)}\n"
             f"{schedule}\n"
             f"Ведут событие · {display_people(event, limit=4)}\n"
             f"✅ {done}/{len(self.rows)} · ⛔ {blocked}"
         )
+        parent_ids = {row["parent_id"] for row in self.rows if row["parent_id"] is not None}
         if not page_rows:
             embed.add_field(name="Задач пока ноль", value="Закинь первую кнопкой ниже.")
         for row, depth in page_rows:
@@ -581,9 +613,16 @@ class TaskView(SafeView):
                 else ""
             )
             problem = "\n⛔ " + escaped(row["problem"]) if row["problem"] else ""
+            branch = ""
+            if row["id"] in parent_ids:
+                branch = "▾ " if row["id"] in self.expanded else "▸ "
+            status = TASK_STATE_LABELS[row["state"]]
+            indent = " " * depth
             embed.add_field(
-                name=f"{TASK_STATES[row['state']]} #{row['id']} · {row['title']}"[:256],
-                value=f"{parent}{owner}{deadline}{dependency}{problem}"[:750],
+                name=f"{indent}{branch}{TASK_STATES[row['state']]} #{row['id']} · {row['title']}",
+                value=f"{indent}**{status}** · {parent}{owner}{deadline}{dependency}{problem}"[
+                    :680
+                ],
                 inline=False,
             )
         embed.set_footer(text=f"{self.page + 1}/{total} · кнопки для выбранной задачи")
@@ -602,11 +641,12 @@ class TaskView(SafeView):
                 row=0,
                 options=[
                     discord.SelectOption(
-                        label=f"#{r['id']} {r['title']}"[:100],
+                        label=f"{'↳ ' * depth}#{r['id']} {r['title']}"[:100],
                         value=str(r["id"]),
+                        description=TASK_STATE_LABELS[r["state"]],
                         default=r["id"] == self.selected,
                     )
-                    for r, _ in page_rows
+                    for r, depth in page_rows
                 ],
             )
 
@@ -648,37 +688,59 @@ class TaskView(SafeView):
 
             button.callback = status
             self.add_item(button)
-        for label, action in [
-            ("Добавить задачу", "root"),
-            ("Подзадача", "child"),
-            ("Заметка", "note"),
-        ]:
+        for label, make_child in [("Добавить задачу", False), ("Добавить подзадачу", True)]:
             button = discord.ui.Button(
-                label=label, row=2, disabled=action == "child" and self.selected is None
+                label=label, row=2, disabled=make_child and self.selected is None
             )
 
-            async def add(interaction, kind=action):
-                if kind != "note":
-                    parent = self.selected if kind == "child" else None
-                    if kind == "child" and parent is None:
-                        raise UserError("Выбери, к какой задаче добавить подзадачу.")
-                    await interaction.response.send_modal(TaskFieldsModal(self, parent=parent))
-                    return
-
-                await interaction.response.send_modal(JournalEntryModal(self, self.event_id))
+            async def add(interaction, child=make_child):
+                parent = self.selected if child else None
+                if child and parent is None:
+                    raise UserError("Выбери родительскую задачу.")
+                await interaction.response.send_modal(TaskFieldsModal(self, parent=parent))
 
             button.callback = add
             self.add_item(button)
 
-        journal = discord.ui.Button(label="Журнал", row=2)
+        configure_task = discord.ui.Button(
+            label="Открыть задачу", row=2, disabled=self.selected is None
+        )
 
-        async def open_journal(interaction):
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            view = AuditView(self.bot, interaction.user.id, self.event_id)
-            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+        async def open_task(interaction):
+            if self.selected is None:
+                raise UserError("Сначала выбери задачу.")
+            view = TaskSettings(self.bot, self.user_id, self.selected, event_view=self)
+            await replace_view(interaction, view)
 
-        journal.callback = open_journal
-        self.add_item(journal)
+        configure_task.callback = open_task
+        self.add_item(configure_task)
+
+        expand = discord.ui.Button(
+            label="Свернуть подзадачи" if self.selected in self.expanded else "Раскрыть подзадачи",
+            row=2,
+            disabled=self.selected not in parent_ids,
+        )
+
+        async def toggle_children(interaction):
+            selected = self.selected
+            if selected not in parent_ids:
+                raise UserError("У выбранной задачи нет подзадач.")
+            await interaction.response.defer()
+            focus = selected
+            if selected in self.expanded:
+                self.expanded.remove(selected)
+            else:
+                self.expanded.add(selected)
+                if len(page_rows) == TASK_PAGE_SIZE and page_rows[-1][0]["id"] == selected:
+                    focus = next(
+                        (task["id"] for task in self.rows if task["parent_id"] == selected),
+                        selected,
+                    )
+            refreshed = await self.render(focus_task_id=focus)
+            await interaction.edit_original_response(embed=refreshed, view=self)
+
+        expand.callback = toggle_children
+        self.add_item(expand)
         for label, delta in [("←", -1), ("Обновить", 0), ("→", 1)]:
             button = discord.ui.Button(
                 label=label,
@@ -694,27 +756,16 @@ class TaskView(SafeView):
 
             button.callback = turn
             self.add_item(button)
-        add_all_events_button(self, row=3)
-        settings = discord.ui.Button(
-            label="Настроить задачу", row=4, disabled=self.selected is None
-        )
+        if self.return_to is None:
+            add_all_events_button(self, row=3)
+        else:
+            add_back_button(
+                self,
+                self.return_to,
+                label="К группе" if self.return_to.group else "К списку",
+                row=3,
+            )
 
-        async def configure(interaction):
-            if self.selected is None:
-                raise UserError("Сначала выбери задачу.")
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            view = TaskSettings(self.bot, interaction.user.id, self.selected)
-            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
-
-        settings.callback = configure
-        self.add_item(settings)
-        event_people = discord.ui.Button(label="Кто ведёт событие?", row=4)
-
-        async def configure_event(interaction):
-            await interaction.response.send_modal(EventPeopleModal(self, assignee_ids(event)))
-
-        event_people.callback = configure_event
-        self.add_item(event_people)
         edit_event = discord.ui.Button(label="Редактировать событие", row=4)
 
         async def edit(interaction):
@@ -735,6 +786,22 @@ class TaskView(SafeView):
 
         deadline.callback = edit_deadline
         self.add_item(deadline)
+
+        groups = discord.ui.Button(label="Группы", row=4)
+
+        async def edit_groups(interaction):
+            await replace_view(interaction, EventGroupsView(self))
+
+        groups.callback = edit_groups
+        self.add_item(groups)
+
+        actions = discord.ui.Button(label="Действия события", row=4)
+
+        async def open_actions(interaction):
+            await replace_view(interaction, EventActions(self))
+
+        actions.callback = open_actions
+        self.add_item(actions)
         if event["discord_id"] and event["state"] != "canceled":
             self.add_item(
                 discord.ui.Button(
@@ -743,15 +810,6 @@ class TaskView(SafeView):
                     row=4,
                 )
             )
-        elif event["starts"] is not None:
-            label = "Повторить анонс" if event["discord_id"] else "Опубликовать в Discord"
-            publish = discord.ui.Button(label=label, row=4)
-
-            async def open_publish(interaction):
-                await interaction.response.send_modal(EventPublishModal(self))
-
-            publish.callback = open_publish
-            self.add_item(publish)
         return embed
 
 
@@ -759,6 +817,114 @@ async def send_tasks(bot, interaction, event_id):
     require_organizer(bot, interaction)
     view = TaskView(bot, interaction.user.id, event_id)
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+
+class EventActions(SafeView):
+    def __init__(self, card):
+        super().__init__(card.bot, card.user_id)
+        self.card = card
+        self.event_id = card.event_id
+
+    async def render(self):
+        event = await self.bot.planner.event(self.event_id)
+        if not event:
+            raise UserError("Событие уже в архиве.")
+        embed = discord.Embed(
+            title=f"Событие #{self.event_id} · {event['title']}"[:256],
+            description=f"**{EVENT_STATES[event['state']]}**\n"
+            f"Ведут событие · {display_people(event, limit=8)}",
+            color=0xA878FF,
+        )
+        self.clear_items()
+        planning = ("draft", "planning", "ready")
+        stages = (
+            tuple(EVENT_STATES)
+            if not event["discord_id"]
+            else planning
+            if event["state"] in planning
+            else ()
+        )
+        if stages:
+            stage = discord.ui.Select(
+                placeholder="Этап события",
+                row=0,
+                options=[
+                    discord.SelectOption(
+                        label=EVENT_STATES[key], value=key, default=event["state"] == key
+                    )
+                    for key in stages
+                ],
+            )
+
+            async def set_stage(interaction):
+                await interaction.response.defer()
+                await self.bot.planner.edit_event(
+                    self.event_id, self.user_id, state=stage.values[0]
+                )
+                await interaction.edit_original_response(embed=await self.render(), view=self)
+
+            stage.callback = set_stage
+            self.add_item(stage)
+
+        async def people(interaction):
+            current = await self.bot.planner.event(self.event_id)
+            if not current:
+                raise UserError("Событие уже в архиве.")
+            await interaction.response.send_modal(EventPeopleModal(self, assignee_ids(current)))
+
+        async def note(interaction):
+            await interaction.response.send_modal(JournalEntryModal(self, self.event_id))
+
+        async def journal(interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            view = AuditView(self.bot, self.user_id, self.event_id)
+            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+        async def archive(interaction):
+            target = self.card.return_to or EventsView(self.bot, self.user_id, "")
+            prompt = ArchivePrompt(
+                self,
+                target,
+                self.event_id,
+                "Убрать событие в архив?",
+                self.bot.planner.archive_event,
+            )
+            await replace_view(interaction, prompt)
+
+        for label, callback in (
+            ("Кто ведёт событие?", people),
+            ("Заметка", note),
+            ("Журнал", journal),
+            ("В архив", archive),
+        ):
+            button = discord.ui.Button(label=label, row=1)
+            button.callback = callback
+            self.add_item(button)
+        add_back_button(self, self.card, label="К событию", row=2)
+        return embed
+
+
+class ArchivePrompt(SafeView):
+    def __init__(self, source, target, item_id, title, archive):
+        super().__init__(source.bot, source.user_id)
+        self.source = source
+        self.target = target
+        self.item_id = item_id
+        self.title = title
+        self.archive = archive
+
+    async def render(self):
+        return discord.Embed(title=self.title, color=0xA878FF)
+
+    @discord.ui.button(label="В архив", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        await interaction.response.defer()
+        await self.archive(self.item_id, self.user_id)
+        await interaction.edit_original_response(embed=await self.target.render(), view=self.target)
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, interaction, button):
+        await replace_view(interaction, self.source)
 
 
 class EventFieldsModal(discord.ui.Modal):
@@ -771,7 +937,6 @@ class EventFieldsModal(discord.ui.Modal):
             "description": event["description"],
             "starts": datetime_input(event["starts"], tz) if event["starts"] is not None else "",
             "ends": "" if event["open_end"] else datetime_input(event["ends"], tz),
-            "group_name": event["group_name"],
         }
         self.fields = {}
         for key, label, limit, required, hint in (
@@ -779,7 +944,6 @@ class EventFieldsModal(discord.ui.Modal):
             ("description", "Описание", EVENT_DESCRIPTION_LIMIT, False, None),
             ("starts", "Начало", 40, False, "Например, 20.4 19:00. Пусто — без расписания."),
             ("ends", "Окончание", 40, False, "Пусто — без окончания. Пример: 21.4 01:00"),
-            ("group_name", "Группа в календаре", 60, True, None),
         ):
             field = discord.ui.TextInput(
                 default=self.initial[key] or None,
@@ -861,49 +1025,6 @@ async def publish_event(bot, interaction, event_id, *, channel_id, location, cov
         event_id, location, interaction.user.id, channel_id=channel_id, image=image
     )
     return f"Анонс в эфире! {native_event_url(bot, native_id)}\nТеперь можно жать «Интересно»."
-
-
-class EventPublishModal(discord.ui.Modal):
-    def __init__(self, card):
-        super().__init__(title=f"Опубликовать событие #{card.event_id}", timeout=600)
-        self.card = card
-        self.channel = discord.ui.ChannelSelect(
-            channel_types=[discord.ChannelType.voice], min_values=0, required=False
-        )
-        self.location = discord.ui.TextInput(max_length=100, required=False)
-        self.cover = discord.ui.FileUpload(min_values=0, max_values=1, required=False)
-        self.add_item(
-            discord.ui.Label(
-                text="Голосовой канал",
-                component=self.channel,
-                description="Пустые канал и место — возьму настройки по умолчанию.",
-            )
-        )
-        self.add_item(discord.ui.Label(text="Внешнее место или ссылка", component=self.location))
-        self.add_item(
-            discord.ui.Label(
-                text="Обложка (до 8 МиБ)",
-                component=self.cover,
-                description="Название, описание и даты Julian возьмёт из календаря.",
-            )
-        )
-
-    async def on_submit(self, interaction):
-        card = self.card
-        require_organizer(card.bot, interaction, user_id=card.user_id)
-        await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
-        reply = await publish_event(
-            card.bot,
-            interaction,
-            card.event_id,
-            channel_id=selected_channel(self.channel),
-            location=str(self.location).strip() or None,
-            cover=self.cover.values[0] if self.cover.values else None,
-        )
-        await refresh_card(card, interaction, reply)
-
-    async def on_error(self, interaction, error):
-        await error_reply(interaction, error)
 
 
 class EventPeopleModal(discord.ui.Modal):
@@ -1034,10 +1155,17 @@ class MonthView(SafeView):
             button.callback = turn
             self.add_item(button)
         add_all_events_button(self, row=2)
+        groups = discord.ui.Button(label="Группы", row=2)
+
+        async def open_groups(interaction):
+            await replace_view(interaction, GroupsView(self.bot, self.user_id, return_to=self))
+
+        groups.callback = open_groups
+        self.add_item(groups)
         return embed
 
 
-def add_event_picker(view, rows):
+def add_event_picker(view, rows, *, in_place=False):
     if not rows:
         return
     select = discord.ui.Select(
@@ -1058,8 +1186,13 @@ def add_event_picker(view, rows):
     )
 
     async def choose(interaction):
+        event_id = int(select.values[0])
+        if in_place:
+            card = TaskView(view.bot, view.user_id, event_id, return_to=view)
+            await replace_view(interaction, card)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await send_tasks(view.bot, interaction, int(select.values[0]))
+        await send_tasks(view.bot, interaction, event_id)
 
     select.callback = choose
     view.add_item(select)
@@ -1122,7 +1255,7 @@ async def post_notice(interaction, channel_id, user_ids, notice):
 async def ping_assignees(bot, interaction, task_id, channel_id):
     task = await bot.planner.task(task_id)
     if not task:
-        raise UserError("Задача куда-то делась. Обнови чек-лист.")
+        raise UserError("Задача не найдена. Открой событие заново.")
     people = assignee_ids(task)
     if not people:
         raise UserError("Сначала назначь ответственных.")
@@ -1195,15 +1328,16 @@ class TaskLinksModal(discord.ui.Modal):
 
 
 class TaskSettings(SafeView):
-    def __init__(self, bot, user_id, task_id):
+    def __init__(self, bot, user_id, task_id, *, event_view=None):
         super().__init__(bot, user_id)
         self.task_id = task_id
+        self.event_view = event_view
         self.channel_id = None
 
     async def load_task(self):
         task = await self.bot.planner.task(self.task_id)
         if not task:
-            raise UserError("Задача куда-то делась. Обнови чек-лист.")
+            raise UserError("Задача не найдена. Открой событие заново.")
         return task
 
     async def render(self):
@@ -1223,7 +1357,7 @@ class TaskSettings(SafeView):
         )
         status = f"{TASK_STATES[task['state']]} {TASK_STATE_LABELS[task['state']]}"
         embed = discord.Embed(
-            title=f"#{task['id']} · {task['title']}",
+            title=f"Задача #{task['id']} · {task['title']}",
             description=(
                 f"**Событие** · #{task['event_id']} {escaped(task['event_title'])}\n"
                 f"**Статус** · {status}\n"
@@ -1256,11 +1390,11 @@ class TaskSettings(SafeView):
     async def links(self, interaction, button):
         await interaction.response.send_modal(TaskLinksModal(self, await self.load_task()))
 
-    @discord.ui.button(label="К чек-листу", row=0)
+    @discord.ui.button(label="К событию", row=0)
     async def back(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
         task = await self.load_task()
-        card = TaskView(self.bot, self.user_id, task["event_id"])
+        card = self.event_view or TaskView(self.bot, self.user_id, task["event_id"])
         await interaction.edit_original_response(
             embed=await card.render(focus_task_id=self.task_id), view=card
         )
@@ -1281,6 +1415,19 @@ class TaskSettings(SafeView):
     @discord.ui.button(label="Вернуть в очередь", row=1)
     async def reset(self, interaction, button):
         await self.set_state(interaction, "todo")
+
+    @discord.ui.button(label="В архив", row=1)
+    async def archive(self, interaction, button):
+        task = await self.load_task()
+        target = self.event_view or TaskView(self.bot, self.user_id, task["event_id"])
+        prompt = ArchivePrompt(
+            self,
+            target,
+            self.task_id,
+            "Убрать задачу и её подзадачи в архив?",
+            self.bot.planner.remove_task,
+        )
+        await replace_view(interaction, prompt)
 
     @discord.ui.button(label="Проблема", row=2, style=discord.ButtonStyle.danger)
     async def block(self, interaction, button):
@@ -1360,21 +1507,154 @@ class ResultsView(SafeView):
 
 
 class EventsView(ResultsView):
-    def __init__(self, bot, user_id, query):
+    def __init__(self, bot, user_id, query, *, group=None, return_to=None):
         super().__init__(bot, user_id)
         self.query = query
+        self.group = group
+        self.return_to = return_to
 
     async def render(self):
-        rows = await matching_events(self.bot, self.query)
+        if self.group is None:
+            rows = await matching_events(self.bot, self.query)
+        else:
+            rows = await self.bot.planner.all_events(group_id=self.group["id"])
         embed, self.page, total = calendar_embed(
             rows, self.bot.config.timezone, private=True, page=self.page
         )
         embed.title = "Поиск событий" if self.query else "Все события"
-        if not rows:
+        if self.group is not None:
+            embed.title = f"Группа · {self.group['name']}"
+            if not rows:
+                embed.description = "В этой группе пока нет событий."
+        elif not rows:
             embed.description = "Ничего не нашёл. Может, название было чуть другим?"
         self.clear_items()
-        add_event_picker(self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE])
+        add_event_picker(
+            self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE], in_place=True
+        )
         self.page_controls(total)
+        if self.return_to is not None:
+            add_back_button(self, self.return_to, label="К группам", row=1)
+        return embed
+
+
+class GroupsView(ResultsView):
+    def __init__(self, bot, user_id, *, return_to=None):
+        super().__init__(bot, user_id)
+        self.return_to = return_to
+
+    async def render(self):
+        groups = await self.bot.planner.groups()
+        total = max(1, (len(groups) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.page = min(max(self.page, 0), total - 1)
+        shown = groups[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
+        embed = discord.Embed(
+            title="Группы",
+            description="\n".join(
+                f"**{escaped(row['name'])}** · событий {row['event_count']}" for row in shown
+            ),
+            color=0xA878FF,
+        )
+        self.clear_items()
+        if shown:
+            menu = discord.ui.Select(
+                placeholder="Открыть группу",
+                row=0,
+                options=[
+                    discord.SelectOption(label=row["name"][:100], value=str(row["id"]))
+                    for row in shown
+                ],
+            )
+            choices = {str(row["id"]): row for row in shown}
+
+            async def choose(interaction):
+                view = EventsView(
+                    self.bot, self.user_id, "", group=choices[menu.values[0]], return_to=self
+                )
+                await replace_view(interaction, view)
+
+            menu.callback = choose
+            self.add_item(menu)
+        if total > 1:
+            self.page_controls(total)
+            embed.set_footer(text=f"{self.page + 1}/{total}")
+        if self.return_to is not None:
+            add_back_button(self, self.return_to, label="К календарю", row=1)
+        return embed
+
+
+class EventGroupsView(ResultsView):
+    def __init__(self, card):
+        super().__init__(card.bot, card.user_id)
+        self.card = card
+        self.changes = {}
+
+    async def render(self):
+        catalogue = await self.bot.planner.groups()
+        current = await self.bot.planner.event_group_ids(self.card.event_id)
+        selected = {
+            row["id"] for row in catalogue if self.changes.get(row["id"], row["id"] in current)
+        }
+        names = ", ".join(escaped(row["name"]) for row in catalogue if row["id"] in selected)
+        embed = discord.Embed(
+            title=f"Группы события #{self.card.event_id}",
+            description=(names[:1500] or "Без группы"),
+            color=0xA878FF,
+        )
+        total = max(1, (len(catalogue) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.page = min(max(0, self.page), total - 1)
+        shown = catalogue[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
+        self.clear_items()
+        if shown:
+            menu = discord.ui.Select(
+                placeholder="Отметь нужные группы на этой странице",
+                row=0,
+                min_values=0,
+                max_values=len(shown),
+                options=[
+                    discord.SelectOption(
+                        label=row["name"][:100],
+                        value=str(row["id"]),
+                        default=row["id"] in selected,
+                    )
+                    for row in shown
+                ],
+            )
+
+            async def choose(interaction):
+                chosen = set(map(int, menu.values))
+                visible = {row["id"] for row in shown}
+                for group_id in (selected & visible) ^ chosen:
+                    included = group_id in chosen
+                    if included == (group_id in current):
+                        self.changes.pop(group_id, None)
+                    else:
+                        self.changes[group_id] = included
+                await replace_view(interaction, self)
+
+            menu.callback = choose
+            self.add_item(menu)
+        if total > 1:
+            self.page_controls(total)
+            embed.set_footer(text=f"{self.page + 1}/{total}")
+        save = discord.ui.Button(
+            label="Сохранить", row=1, disabled=not self.changes, style=discord.ButtonStyle.primary
+        )
+
+        async def apply(interaction):
+            await interaction.response.defer()
+            await self.bot.planner.change_event_groups(
+                self.card.event_id,
+                self.user_id,
+                add=[group_id for group_id, included in self.changes.items() if included],
+                remove=[group_id for group_id, included in self.changes.items() if not included],
+            )
+            self.changes.clear()
+            await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
+
+        save.callback = apply
+        self.add_item(save)
+        add_back_button(self, self.card, label="К событию", row=1)
         return embed
 
 
@@ -1405,6 +1685,7 @@ AUDIT_ACTIONS = {
     "event.restore": "Событие восстановлено",
     "event.reopen": "Возобновлена подготовка",
     "event.announce": "Опубликован анонс в Discord",
+    "event.groups": "Изменены группы события",
     "task.create": "Добавлена задача",
     "task.edit": "Изменена задача",
     "task.block": "Проблема с задачей",
@@ -1418,6 +1699,7 @@ AUDIT_FIELDS = {
     "title": "Название",
     "description": "Описание",
     "group_name": "Группа",
+    "groups": "Группы",
     "starts": "Начало",
     "ends": "Конец",
     "state": "Статус",
@@ -1443,6 +1725,8 @@ AUDIT_FIELDS = {
 def audit_value(key, value):
     if value is None:
         return "не задано"
+    if key == "groups":
+        return ", ".join(escaped(name) for name in value) or "Без группы"
     if key in ("starts", "ends", "deadline"):
         return f"<t:{value}:f>"
     if key in ("owner", "owner_id"):

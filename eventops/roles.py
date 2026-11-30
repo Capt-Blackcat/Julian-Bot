@@ -255,7 +255,6 @@ class RoleSync:
                 await self.bot.planner.edit_event(event_id, actor, **changes)
                 return
 
-            group = clean(changes["group_name"], 60, "Группа") if "group_name" in changes else None
             guild = self.announcement_guild()
             try:
                 native = await guild.fetch_scheduled_event(event["discord_id"], with_counts=False)
@@ -299,12 +298,7 @@ class RoleSync:
                 if exc.status >= 500:
                     self.requested = True
                 raise event_request_error(exc) from exc
-            await self.bot.planner.sync_native(
-                native_data(native),
-                actor=actor,
-                group_name=group,
-                deadline=changes.get("deadline", ...),
-            )
+            await self.bot.planner.sync_native(native_data(native), actor=actor)
             if patch:
                 self.requested = True
 
@@ -327,25 +321,12 @@ class RoleSync:
             if event["starts"] <= time.time():
                 raise UserError("Для анонса начало должно быть в будущем.")
             title = clean(event["title"], DISCORD_EVENT_TITLE_LIMIT, "Название события Discord")
-            defaults = await self.bot.planner.announcement_defaults()
             if channel_id is None and location is None:
-                channel_id, location = defaults["voice_channel_id"], defaults["location"]
-            if channel_id is None and location is None:
-                raise UserError("Выбери канал, укажи место или задай /событие настройки.")
+                raise UserError("В /событие анонсировать выбери голосовой канал или укажи место.")
             end = None if event["open_end"] else event["ends"]
-            if end is None and defaults["duration_minutes"]:
-                end = event["starts"] + defaults["duration_minutes"] * 60
             if location is not None and end is None:
-                raise UserError(
-                    "Для внешнего события нужен конец. Укажи его в карточке "
-                    "или задай длительность через /событие настройки."
-                )
-            try:
-                end_time = datetime.fromtimestamp(end, UTC) if end is not None else None
-            except (OverflowError, OSError, ValueError):
-                raise UserError(
-                    "С такой длительностью дата окончания выходит за диапазон."
-                ) from None
+                raise UserError("У внешнего события должно быть окончание. Укажи его в событии.")
+            end_time = datetime.fromtimestamp(end, UTC) if end is not None else None
             guild = self.announcement_guild()
             if channel_id is not None:
                 channel = guild.get_channel(channel_id)

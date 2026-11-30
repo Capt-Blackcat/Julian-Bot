@@ -4,21 +4,27 @@ from pathlib import Path
 
 import aiosqlite
 
-PUBLISH_DEFAULTS_TABLE = """
-CREATE TABLE IF NOT EXISTS event_publish_defaults (
- id INTEGER PRIMARY KEY CHECK(id=1),
- voice_channel_id INTEGER,
- location TEXT,
- duration_minutes INTEGER CHECK(duration_minutes > 0),
- CHECK(voice_channel_id IS NULL OR location IS NULL)
+from .domain import DEFAULT_GROUPS, group_key, register_group
+
+GROUP_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS groups (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        name_key TEXT NOT NULL UNIQUE
+    )""",
+    """CREATE TABLE IF NOT EXISTS event_groups (
+        event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        group_id INTEGER NOT NULL REFERENCES groups(id),
+        PRIMARY KEY(event_id, group_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
-"""
+GROUP_SEEDS = ", ".join(f"('{name}','{group_key(name)}')" for name in DEFAULT_GROUPS)
 
 EVENT_COLUMNS = """
  id INTEGER PRIMARY KEY,
  title TEXT NOT NULL,
  description TEXT NOT NULL DEFAULT '',
- group_name TEXT NOT NULL DEFAULT 'Общее',
  starts INTEGER,
  ends INTEGER,
  deadline INTEGER,
@@ -96,8 +102,9 @@ CREATE TABLE IF NOT EXISTS panels (
  starts INTEGER,
  ends INTEGER
 );
-{PUBLISH_DEFAULTS_TABLE};
-PRAGMA user_version=6;
+{";".join(GROUP_SCHEMA)};
+INSERT INTO groups(name,name_key) VALUES {GROUP_SEEDS} ON CONFLICT(name_key) DO NOTHING;
+PRAGMA user_version=7;
 COMMIT;
 """
 
@@ -114,7 +121,7 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5, 6):
+            if version not in (0, 4, 5, 6, 7):
                 raise RuntimeError(
                     f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
                     f"Существующая база: {self.path} (версия {version})."
@@ -126,7 +133,7 @@ class Database:
                 )
                 if tables:
                     raise RuntimeError(f"Укажи новый DATABASE_PATH в .env: {self.path}.")
-            if version in (4, 5):
+            if version in (4, 5, 6):
                 await self.migrate_events()
             await self.conn.executescript(SCHEMA)
         except BaseException:
@@ -139,24 +146,43 @@ class Database:
         try:
             async with self.transaction() as conn:
                 version = (await conn.execute_fetchall("PRAGMA user_version"))[0][0]
-                if version == 6:
+                if version == 7:
                     return
-                description = "description" if version == 5 else "''"
-                fields = (
-                    "id,title,group_name,starts,ends,state,owner_id,discord_id,open_end,archived"
-                )
-                await conn.execute(f"CREATE TABLE events_v6 ({EVENT_COLUMNS})")
+                description = "description" if version >= 5 else "''"
+                deadline = "deadline" if version >= 6 else "NULL"
+                fields = "id,title,starts,ends,state,owner_id,discord_id,open_end,archived"
+                old_groups = await conn.execute_fetchall("SELECT id,group_name FROM events")
+                await conn.execute(f"CREATE TABLE events_v7 ({EVENT_COLUMNS})")
                 await conn.execute(
-                    f"INSERT INTO events_v6({fields},description) "
-                    f"SELECT {fields},{description} FROM events"
+                    f"INSERT INTO events_v7({fields},description,deadline) "
+                    f"SELECT {fields},{description},{deadline} FROM events"
                 )
                 await conn.execute("DROP TABLE events")
-                await conn.execute("ALTER TABLE events_v6 RENAME TO events")
+                await conn.execute("ALTER TABLE events_v7 RENAME TO events")
                 await conn.execute("CREATE INDEX events_dates ON events(archived, starts, ends)")
+                for statement in GROUP_SCHEMA:
+                    await conn.execute(statement)
+                group_ids = {
+                    group_key(name): (await register_group(conn, name))["id"]
+                    for name in DEFAULT_GROUPS
+                }
+                memberships = []
+                for event_id, name in old_groups:
+                    name = " ".join(name.split())
+                    if not name:
+                        continue
+                    key = group_key(name)
+                    if key not in group_ids:
+                        group_ids[key] = (await register_group(conn, name))["id"]
+                    memberships.append((event_id, group_ids[key]))
+                await conn.executemany(
+                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)", memberships
+                )
+                await conn.execute("DROP TABLE IF EXISTS event_publish_defaults")
                 violations = await conn.execute_fetchall("PRAGMA foreign_key_check")
                 if violations:
                     raise RuntimeError("Нарушены связи в базе. Обновление отменено.")
-                await conn.execute("PRAGMA user_version=6")
+                await conn.execute("PRAGMA user_version=7")
         finally:
             await self.conn.execute("PRAGMA foreign_keys=ON")
 

@@ -35,15 +35,15 @@ Recurring occurrence-specific controls are outside this implementation. Subscrip
 
 ## Event planning
 
-The bot can hold internal events before publication. An announcement creates a native voice or external scheduled event with the calendar title, description, dates and optional attached cover. It uses the chosen venue or the stored default. A configured duration supplies a missing end time. The role synchronization lock serializes publication and gateway import so both paths use the same planner row. The native ID is persisted on that row with its task tree and journal. A failed local link attempts to delete the new native event as compensation. If that deletion also fails, the process log includes its ID for manual removal. After an unconfirmed create, check Discord before retrying.
+The bot can hold internal events before publication. An announcement creates a native voice or external scheduled event with the calendar title, description, dates and optional attached cover. The organizer supplies a voice channel or external venue in the publication command. External events require an end time. The role synchronization lock serializes publication and gateway import so both paths use the same planner row. The native ID is persisted on that row with its task tree and journal. A failed local link attempts to delete the new native event as compensation. If that deletion also fails, the process log includes its ID for manual removal. After an unconfirmed create, check Discord before retrying.
 
-Native title, description and dates are authoritative once an event is linked. The editor fetches the latest native data, sends the requested changes, and saves the accepted Discord response in the calendar. Groups and preparation stages are planner data. The native live or terminal status takes precedence over planning. New native events made outside the bot import into group “Общее”. Planner archiving leaves the native event and its subscriptions intact.
+Native title, description and dates are authoritative once an event is linked. The editor fetches the latest native data, sends the requested changes, and saves the accepted Discord response in the calendar. Groups and preparation stages are planner data. The native live or terminal status takes precedence over planning. New native events made outside the bot import into group “Ивент”. Planner archiving leaves the native event and its subscriptions intact.
 
 Task status is `todo`, `doing`, `blocked`, or `done`. Every task belongs to exactly one event. Parent and prerequisite references must belong to the same event. Four task levels and one direct prerequisite are supported. Parent-to-child completion edges plus prerequisite edges are checked with Kahn's algorithm to reject indirect deadlocks. A parent completes only after descendants. A prerequisite cannot be reopened while a dependent is working/completed, or while an ancestor is completed. Adding work/reopening work invalidates `ready`.
 
 Internal ready/done transitions require no open tasks. Native completion is authoritative even with unfinished prep; post-event tasks and notes stay editable. Deletions are soft archives; each mutation and its audit record commit atomically. Audit stores actor IDs, timestamp, before/after data, and automatic Discord-source entries. No external audit channel is required.
 
-Task and event assignees are stored in separate association tables. Schema version 6 supports an optional event schedule and a separate deadline, with an atomic upgrade from versions 4 and 5. Unscheduled projects appear in the event list and search. Native announcements require a scheduled start. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry.
+Task and event assignees are stored in separate association tables. Schema version 7 adds a group catalogue and an event-to-group association table. Group names use normalized case-insensitive keys. The upgrade from schemas 4 through 6 preserves event IDs, tasks and existing group names. The association changes and audit entry share a transaction. Unscheduled projects appear in the event list and search. Native announcements require a scheduled start. Task journals filter by the task identifier on audit entries. Reopening a task clears its current blocker and retains the journal entry.
 
 ## Information boundaries
 
@@ -63,5 +63,5 @@ The automated suite uses temporary SQLite files and simulated Discord APIs. It c
 4. Unsubscribe from one; verify role retained. Finish the remaining one; verify role removed.
 5. Subscribe; stop bot; unsubscribe; restart; verify stale role removed.
 6. Add parent/child and prerequisite tasks; confirm invalid completion is rejected and a blocked reason/author appears in the journal.
-7. Remove organizer role with an open checklist; confirm subsequent clicks/forms are denied.
+7. Remove organizer role with an open event card; confirm subsequent clicks/forms are denied.
 8. Send an explicit notification to a selected channel and verify that the channel receives it.

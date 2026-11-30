@@ -323,7 +323,7 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     guild.create_scheduled_event.assert_awaited_once()
 
 
-async def test_publish_defaults_copy_description_and_send_cover_once(db):
+async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(db):
     guild = Guild([])
     channel = Mock(spec=discord.VoiceChannel, id=77)
     guild.get_channel = {77: channel}.get
@@ -337,20 +337,19 @@ async def test_publish_defaults_copy_description_and_send_cover_once(db):
     event = await planner.create_event(
         native.name,
         start,
-        start + 1,
+        start + 5_400,
         "Тест",
         42,
         42,
-        open_end=True,
         description=native.description,
     )
-    await planner.set_announcement_defaults(channel_id=77)
-    await planner.set_announcement_defaults(duration=90)
     image = b"\x89PNG\r\n\x1a\n"
+    with pytest.raises(UserError, match="выбери голосовой канал или укажи место"):
+        await sync.announce(event, None, 42)
     # A concurrent retry waits for the first announcement's local link.
     results = await asyncio.gather(
-        sync.announce(event, None, 42, image=image),
-        sync.announce(event, None, 43, image=image),
+        sync.announce(event, None, 42, channel_id=77, image=image),
+        sync.announce(event, None, 43, channel_id=77, image=image),
         return_exceptions=True,
     )
     assert results[0] == 500 and isinstance(results[1], UserError)
@@ -369,7 +368,6 @@ async def test_publish_defaults_copy_description_and_send_cover_once(db):
     assert options["entity_type"] == discord.EntityType.external and "channel" not in options
     assert options["location"] == "Внешняя площадка" and "image" not in options
     assert options["end_time"] == datetime.fromtimestamp(start + 10, UTC)
-    assert (await planner.announcement_defaults())["voice_channel_id"] == 77
 
 
 async def test_voice_can_publish_without_end_but_external_needs_one(db):
@@ -382,7 +380,7 @@ async def test_voice_can_publish_without_end_but_external_needs_one(db):
     event = await sync.bot.planner.create_event(
         "Party", start, start + 1, "Group", 42, 42, open_end=True
     )
-    with pytest.raises(UserError, match="нужен конец"):
+    with pytest.raises(UserError, match="должно быть окончание"):
         await sync.announce(event, "Внешнее место", 42)
     guild.create_scheduled_event.assert_not_awaited()
     await sync.announce(event, None, 42, channel_id=77)
@@ -448,9 +446,7 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
         return native
 
     native.edit = AsyncMock(side_effect=edit)
-    await sync.edit_calendar_event(
-        event_id, 42, description="Свежее", starts=start + 60, group_name="Турниры"
-    )
+    await sync.edit_calendar_event(event_id, 42, description="Свежее", starts=start + 60)
     guild.fetch_scheduled_event.assert_awaited_once_with(500, with_counts=False)
     sent = native.edit.await_args.kwargs
     assert sent["description"] == "Свежее"
@@ -458,7 +454,7 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
     assert "end_time" not in sent and "name" not in sent
     event = await sync.bot.planner.event(event_id)
     assert event["discord_id"] == 500 and event["title"] == native.name
-    assert event["description"] == "Свежее" and event["group_name"] == "Турниры"
+    assert event["description"] == "Свежее" and json.loads(event["group_names"]) == ["Ивент"]
     assert len(await sync.bot.planner.tasks(event_id)) == 1
     audit = await db.one("SELECT * FROM audit ORDER BY id DESC LIMIT 1")
     assert audit["actor_id"] == 42
@@ -468,9 +464,9 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
         SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
     )
     with pytest.raises(UserError, match="права"):
-        await sync.edit_calendar_event(event_id, 42, description="", group_name="Не сохранилась")
+        await sync.edit_calendar_event(event_id, 42, description="")
     assert native.edit.await_args.kwargs["description"] is None
-    assert (await sync.bot.planner.event(event_id))["group_name"] == "Турниры"
+    assert (await sync.bot.planner.event(event_id))["description"] == "Свежее"
     with pytest.raises(UserError, match="нужен конец"):
         await sync.edit_calendar_event(event_id, 42, ends=None)
 

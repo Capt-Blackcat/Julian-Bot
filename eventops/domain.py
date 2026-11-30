@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, time, timedelta
+from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
 EVENT_STATES = {
@@ -23,10 +24,18 @@ TASK_DESCRIPTION_LIMIT = 1500
 EVENT_TITLE_LIMIT = 120
 EVENT_DESCRIPTION_LIMIT = 1000
 NATIVE_EVENT_FIELDS = ("title", "description", "starts", "ends")
+DEFAULT_GROUPS = ("Дискорд", "Ивент")
 
 EVENT_FIELDS = """
-e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees
+e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
+(SELECT json_group_array(name) FROM (
+ SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
+ WHERE m.event_id=e.id ORDER BY g.name_key
+)) AS group_names
 """
+EVENT_ORDER = (
+    "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
+)
 TASK_FIELDS = """
 t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
 """
@@ -41,6 +50,19 @@ def clean(value: str, limit: int, label: str) -> str:
     if not value or len(value) > limit:
         raise UserError(f"{label}: от 1 до {limit} символов.")
     return value
+
+
+def group_key(name):
+    return normalize("NFC", " ".join(name.split()).casefold())
+
+
+async def register_group(conn, name):
+    key = group_key(name)
+    await conn.execute(
+        "INSERT INTO groups(name,name_key) VALUES(?,?) ON CONFLICT(name_key) DO NOTHING",
+        (name, key),
+    )
+    return await fetch_one(conn, "SELECT id,name FROM groups WHERE name_key=?", (key,))
 
 
 def clean_entry(value, limit, label, *, optional=False):
@@ -232,7 +254,7 @@ class Planner:
         deadline=None,
     ):
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
-        group = clean(group, 60, "Группа")
+        group = clean(group, 60, "Группа") if group is not None else None
         description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание", optional=True)
         people = normalize_people(owner)
         if starts is None:
@@ -245,20 +267,27 @@ class Planner:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO events(title,description,starts,ends,group_name,owner_id,open_end,"
-                "deadline) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO events(title,description,starts,ends,owner_id,open_end,"
+                "deadline) VALUES(?,?,?,?,?,?,?)",
                 (
                     title,
                     description,
                     starts,
                     ends,
-                    group,
                     next(iter(people), None),
                     int(open_end),
                     deadline,
                 ),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
+            groups = []
+            if group is not None:
+                entry = await register_group(conn, group)
+                await conn.execute(
+                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                    (cur.lastrowid, entry["id"]),
+                )
+                groups.append(entry["name"])
             await audit(
                 conn,
                 cur.lastrowid,
@@ -270,7 +299,7 @@ class Planner:
                     "starts": starts,
                     "ends": ends,
                     "deadline": deadline,
-                    "group_name": group,
+                    "groups": groups,
                     "assignees": people,
                 },
             )
@@ -279,7 +308,7 @@ class Planner:
     async def edit_event(self, event_id, actor, *, assignees=..., **changes):
         if assignees is not ...:
             changes["owner_id"] = assignees
-        allowed = {*NATIVE_EVENT_FIELDS, "group_name", "owner_id", "state", "deadline"}
+        allowed = {*NATIVE_EVENT_FIELDS, "owner_id", "state", "deadline"}
         if not changes or set(changes) - allowed:
             raise UserError("Не указаны допустимые изменения.")
         async with self.db.transaction() as conn:
@@ -306,8 +335,6 @@ class Planner:
             new = old | changed_event_details(old, changes)
             new["state"] = state
             new["deadline"] = changes.get("deadline", old["deadline"])
-            if "group_name" in changes:
-                new["group_name"] = clean(changes["group_name"], 60, "Группа")
             people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
             if people is not None:
                 new["owner_id"] = next(iter(people), None)
@@ -324,7 +351,6 @@ class Planner:
                     )
             fields = (
                 *NATIVE_EVENT_FIELDS,
-                "group_name",
                 "owner_id",
                 "state",
                 "open_end",
@@ -342,51 +368,75 @@ class Planner:
                     detail["assignees"] = {"was": previous, "now": people}
             if detail:
                 await conn.execute(
-                    "UPDATE events SET title=?,description=?,starts=?,ends=?,group_name=?,"
+                    "UPDATE events SET title=?,description=?,starts=?,ends=?,"
                     "owner_id=?,state=?,open_end=?,deadline=? WHERE id=?",
                     tuple(new[k] for k in fields) + (event_id,),
                 )
                 await audit(conn, event_id, actor, "event.edit", detail)
 
-    async def announcement_defaults(self):
-        return await self.db.one("SELECT * FROM event_publish_defaults WHERE id=1") or {
-            "voice_channel_id": None,
-            "location": None,
-            "duration_minutes": None,
-        }
-
-    async def set_announcement_defaults(
-        self, *, channel_id=None, location=None, duration=None, reset=False
-    ):
-        if reset and any(value is not None for value in (channel_id, location, duration)):
-            raise UserError("Для сброса оставь остальные поля пустыми.")
-        if reset:
-            await self.db.write("DELETE FROM event_publish_defaults WHERE id=1")
-            return
-        if channel_id is not None and location is not None:
-            raise UserError("Выбери голосовой канал или внешнее место.")
-        venue_changed = channel_id is not None or location is not None
-        if location is not None:
-            location = None if location.strip() == "-" else clean(location, 100, "Место или ссылка")
-        if duration is not None and duration < 0:
-            raise UserError("Длительность укажи в минутах. Для сброса введи 0.")
+    async def add_group(self, name):
+        name = clean(name, 60, "Группа")
         async with self.db.transaction() as conn:
-            await conn.execute(
-                "INSERT INTO event_publish_defaults(id,voice_channel_id,location,duration_minutes) "
-                "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                "voice_channel_id=CASE WHEN ? THEN excluded.voice_channel_id "
-                "ELSE voice_channel_id END, "
-                "location=CASE WHEN ? THEN excluded.location ELSE location END, "
-                "duration_minutes=CASE WHEN ? THEN excluded.duration_minutes "
-                "ELSE duration_minutes END",
-                (
-                    channel_id,
-                    location,
-                    duration or None,
-                    venue_changed,
-                    venue_changed,
-                    duration is not None,
-                ),
+            return await register_group(conn, name)
+
+    async def groups(self):
+        return await self.db.rows(
+            "SELECT g.id,g.name,count(e.id) AS event_count FROM groups g "
+            "LEFT JOIN event_groups m ON m.group_id=g.id "
+            "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 "
+            "GROUP BY g.id ORDER BY g.name_key"
+        )
+
+    async def group(self, name):
+        row = await self.db.one("SELECT id,name FROM groups WHERE name_key=?", (group_key(name),))
+        if row is None:
+            raise UserError("Группа не найдена. Список доступен через /группа показать.")
+        return row
+
+    async def event_group_ids(self, event_id):
+        rows = await self.db.rows("SELECT group_id FROM event_groups WHERE event_id=?", (event_id,))
+        return {row["group_id"] for row in rows}
+
+    async def change_event_groups(self, event_id, actor, *, add=(), remove=(), moving=False):
+        async with self.db.transaction() as conn:
+            await require_event(conn, event_id)
+            catalogue = {
+                row["id"]: row["name"]
+                for row in await conn.execute_fetchall("SELECT id,name FROM groups")
+            }
+            current = {
+                row["group_id"]
+                for row in await conn.execute_fetchall(
+                    "SELECT group_id FROM event_groups WHERE event_id=?", (event_id,)
+                )
+            }
+            additions, removals = set(add), set(remove)
+            if (additions | removals) - catalogue.keys():
+                raise UserError("Группа не найдена. Открой список групп заново.")
+            if moving and not removals <= current:
+                raise UserError("Событие не состоит в исходной группе.")
+            updated = (current - removals) | additions
+            if current == updated:
+                return
+            await conn.executemany(
+                "DELETE FROM event_groups WHERE event_id=? AND group_id=?",
+                [(event_id, group) for group in current - updated],
+            )
+            await conn.executemany(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                [(event_id, group) for group in updated - current],
+            )
+            await audit(
+                conn,
+                event_id,
+                actor,
+                "event.groups",
+                {
+                    "groups": {
+                        "was": sorted(catalogue[g] for g in current),
+                        "now": sorted(catalogue[g] for g in updated),
+                    }
+                },
             )
 
     async def archive_event(self, event_id, actor):
@@ -404,16 +454,20 @@ class Planner:
         if not private:
             sql += " AND state IN ('planning','ready','live')"
         if group and private:
-            sql += " AND group_name=?"
-            args.append(group)
+            sql += (
+                " AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id "
+                "WHERE m.event_id=e.id AND g.name_key=?)"
+            )
+            args.append(group_key(group))
         return await self.db.rows(sql + " ORDER BY starts,id", args)
 
-    async def all_events(self):
-        return await self.db.rows(
-            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 "
-            "ORDER BY starts IS NOT NULL, CASE WHEN starts IS NULL THEN deadline IS NULL END,"
-            "COALESCE(starts,deadline),id"
-        )
+    async def all_events(self, *, group_id=None):
+        sql = f"SELECT {EVENT_FIELDS} FROM events AS e WHERE e.archived=0"
+        args = ()
+        if group_id is not None:
+            sql += " AND EXISTS (SELECT 1 FROM event_groups WHERE event_id=e.id AND group_id=?)"
+            args = (group_id,)
+        return await self.db.rows(sql + f" ORDER BY {EVENT_ORDER}", args)
 
     async def event(self, event_id):
         return await self.db.one(
@@ -667,7 +721,7 @@ class Planner:
             (user_id,),
         )
 
-    async def sync_native(self, native, *, actor=None, group_name=None, deadline=...):
+    async def sync_native(self, native, *, actor=None):
         """Import/update native event metadata; never resurrect archived planner entries."""
         states = {
             "scheduled": "planning",
@@ -700,8 +754,6 @@ class Planner:
                 "open_end": int(native.get("open_end", False)),
             }
             if old:
-                values["group_name"] = old["group_name"] if group_name is None else group_name
-                values["deadline"] = old["deadline"] if deadline is ... else deadline
                 changes = {
                     key: {"was": old[key], "now": value}
                     for key, value in values.items()
@@ -710,7 +762,7 @@ class Planner:
                 if changes:
                     await conn.execute(
                         "UPDATE events SET title=?,description=?,starts=?,ends=?,state=?,"
-                        "open_end=?,group_name=?,deadline=? WHERE id=?",
+                        "open_end=? WHERE id=?",
                         (*values.values(), old["id"]),
                     )
                     await audit(
@@ -725,6 +777,11 @@ class Planner:
                 "INSERT INTO events(title,description,starts,ends,state,open_end,discord_id) "
                 "VALUES(?,?,?,?,?,?,?)",
                 (*values.values(), native["id"]),
+            )
+            group = await register_group(conn, "Ивент")
+            await conn.execute(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                (cur.lastrowid, group["id"]),
             )
             await audit(conn, cur.lastrowid, None, "discord.import", native)
             return cur.lastrowid

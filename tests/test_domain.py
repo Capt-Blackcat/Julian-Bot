@@ -161,11 +161,13 @@ async def test_concurrent_mutations_are_atomic(planner, eid, db):
 async def test_native_import_deduplicates_preserves_group_and_archive(planner, db):
     native = dict(id=900, title="Native", starts=100, ends=200, status="scheduled")
     event = await planner.sync_native(native)
-    await planner.edit_event(event, 42, group_name="Game night")
+    group = await planner.add_group("Game night")
+    await planner.change_event_groups(event, 42, add=(group["id"],))
     await planner.archive_event(event, 42)
     await planner.sync_native(native | {"title": "Renamed", "status": "active"})
     row = await db.one("SELECT * FROM events WHERE id=?", (event,))
-    assert row["archived"] == 1 and row["group_name"] == "Game night"
+    assert row["archived"] == 1
+    assert group["id"] in await planner.event_group_ids(event)
     assert row["title"] == "Renamed" and row["state"] == "live"
     assert len(await db.rows("SELECT * FROM events")) == 1
 

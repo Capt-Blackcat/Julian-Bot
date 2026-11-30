@@ -118,7 +118,7 @@ async def test_command_tree_constructs_and_serializes():
         "задача",
         "журнал",
         "сервис",
-        "чеклист",
+        "группа",
         "помощь",
         "help",
     }

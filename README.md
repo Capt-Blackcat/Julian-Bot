@@ -1,6 +1,6 @@
 # Discord Event Ops
 
-A single-server Discord bot for native **Interested** subscriptions, a private organizer calendar, and private organizer checklists. Python 3.12, discord.py and SQLite; no paid APIs or separate database service.
+A single-server Discord bot for native **Interested** subscriptions, a private organizer calendar, and private event and task panels. Python 3.12, discord.py and SQLite; no paid APIs or separate database service.
 
 For installation and the complete Russian workflow, open **[START_RU.md](START_RU.md)**.
 
@@ -8,8 +8,9 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 
 - Grants the **existing** configured event role when a human subscribes to a native Discord scheduled event. Removes it after unsubscribe, completion, cancellation, deletion, or an explicit scheduled end. Keeps the role while **any other eligible subscription** remains.
 - Reconciles all subscriptions and actual role holders on startup, reconnect and every 10 minutes. Processes normal gateway changes immediately; explicit end times are checked every 30 seconds. Failed REST reads never overwrite the previous subscription snapshot.
-- Imports existing native events automatically. Organizers can edit an event in its checklist and publish it as a native voice or external event with an uploaded cover. Linked edits update the same Discord event. Venue and duration can default to saved settings.
+- Imports existing native events automatically. Organizers can edit events in their cards and publish them as native voice or external events with an uploaded cover. The publication command takes the venue.
 - Opens an organizer-only monthly grid, event search, and task lists by assignee. Calendar launchers and organizer replies are private.
+- Organizes events into multiple groups. Group panels open events with expandable subtask lists and visible statuses.
 - Supports multiple assignees per event or task, up to four levels of subtasks, descriptions, deadlines, and prerequisites. Task settings put editable fields, links, status and the task journal on one card. Notes and blockers can be sent to a chosen Discord channel with specific mentions.
 - Provides a complete organizer guide through `/помощь` and `/help`. Both show an access notice for other members.
 
@@ -83,7 +84,7 @@ Only guild-scoped slash commands are registered. Deploy this as a separate bot a
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for state and consistency rules and [START_RU.md](START_RU.md) for commands and examples.
 
-Version 1.5 can open a fresh database or upgrade an existing version 1.4 SQLite database in place. With a fresh database, Julian imports the events currently on Discord after startup.
+Version 1.7 upgrades existing schema versions 4, 5 and 6 in place. It migrates each existing event group into a membership. With a fresh database, Julian imports the events currently on Discord after startup.
 The organizer role gates calendar details and task operations. Task deadlines are stored in SQLite.
 Native Discord event names follow their own visibility rules.
 
