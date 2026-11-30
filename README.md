@@ -4,16 +4,16 @@ Julian (Jul) is a Python Discord bot for community and event management, built w
 
 ## Development status
 
-Early alpha. Historical snapshots are being imported from the original development archives; the repository is not yet ready for installation.
+Early alpha. Historical development snapshots are being imported into the [alpha branch](../../tree/alpha). The main branch contains the project overview; source code and version-specific documentation are in alpha.
 
 ## Project scope
 
 - Native Discord scheduled-event subscriptions and automatic event-role management.
-- Organizer calendars, event scheduling, and task tracking with subtasks, dependencies and audit history.
+- Organizer calendars, event scheduling, task tracking, subtasks, dependencies and audit history.
 - Local SQLite storage and deployment on Windows, Linux or Docker.
 
-## Development
+## Getting started
 
-Python 3.12 or later. The bot uses a dedicated Discord application and a single configured server. Configuration belongs in a local `.env` file, not in Git.
+Open the [alpha branch](../../tree/alpha) for the current source snapshot, its README and the Russian setup guide. Python 3.12 or later is required. Configure a dedicated Discord application and server; keep the bot token in a local `.env` file, never in Git.
 
-The `alpha` branch is intended for development snapshots. Version labels will distinguish the historical iterations up to Julian 6.
+This repository is under active development. Historical snapshots are not production releases.
