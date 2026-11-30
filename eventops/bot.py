@@ -1,0 +1,115 @@
+import logging
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import tasks
+
+from .commands import install_commands
+from .db import Database
+from .domain import Planner
+from .notifications import Notifier
+from .roles import RoleSync
+from .ui import PublicPanel
+
+log = logging.getLogger(__name__)
+
+
+class EventBot(discord.Client):
+    def __init__(self, config):
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.members = True
+        intents.guild_scheduled_events = True
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        self.config = config
+        self.db = Database(config.database_path)
+        self.planner = Planner(self.db)
+        self.roles = RoleSync(self)
+        self.notifier = Notifier(self)
+        self.tree = app_commands.CommandTree(self)
+        self.last_reconcile = 0
+        install_commands(self)
+
+    async def setup_hook(self):
+        await self.db.open()
+        self.add_view(PublicPanel(self))
+        guild = discord.Object(id=self.config.guild_id)
+        self.tree.copy_global_to(guild=guild)
+        # Register only in the configured guild: instant updates, no global command exposure.
+        await self.tree.sync(guild=guild)
+        self.worker.start()
+        self.notification_worker.start()
+
+    async def close(self):
+        import asyncio
+
+        for worker in (self.worker, self.notification_worker):
+            worker.cancel()
+        for worker in (self.worker, self.notification_worker):
+            if worker.get_task():
+                try:
+                    await worker.get_task()
+                except asyncio.CancelledError:
+                    pass
+        await self.db.close()
+        await super().close()
+
+    async def on_ready(self):
+        log.info("Ready as %s; configured guild=%s", self.user, self.config.guild_id)
+        if not self.get_guild(self.config.guild_id):
+            log.error("Configured guild is missing: check GUILD_ID and invite the bot")
+        self.roles.requested = True
+
+    async def on_resumed(self):
+        self.roles.requested = True
+
+    async def on_member_join(self, member):
+        if member.guild.id == self.config.guild_id:
+            self.roles.requested = True
+
+    async def on_scheduled_event_user_add(self, event, user):
+        if event.guild_id == self.config.guild_id:
+            await self.roles.delta(event, user.id, True)
+
+    async def on_scheduled_event_user_remove(self, event, user):
+        if event.guild_id == self.config.guild_id:
+            await self.roles.delta(event, user.id, False)
+
+    async def on_scheduled_event_create(self, event):
+        if event.guild_id == self.config.guild_id:
+            await self.roles.event_changed(event)
+
+    async def on_scheduled_event_update(self, before, after):
+        if after.guild_id == self.config.guild_id:
+            await self.roles.event_changed(after)
+
+    async def on_scheduled_event_delete(self, event):
+        if event.guild_id == self.config.guild_id:
+            await self.roles.event_changed(event, deleted=True)
+
+    @tasks.loop(seconds=30)
+    async def worker(self):
+        try:
+            now = time.monotonic()
+            if self.roles.requested or now - self.last_reconcile >= self.config.reconcile_seconds:
+                await self.roles.reconcile()
+                self.last_reconcile = time.monotonic()
+            await self.roles.expire()
+        except Exception:
+            log.exception("Background cycle failed; next cycle will retry")
+
+    @worker.before_loop
+    async def before_worker(self):
+        await self.wait_until_ready()
+
+    @tasks.loop(seconds=30)
+    async def notification_worker(self):
+        try:
+            await self.notifier.process(native_ready=self.roles.initialized)
+        except Exception:
+            log.exception("Notification cycle failed")
+
+    @notification_worker.before_loop
+    async def before_notifications(self):
+        await self.wait_until_ready()

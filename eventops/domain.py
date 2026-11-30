@@ -1,0 +1,918 @@
+import json
+from datetime import datetime, time, timedelta
+from unicodedata import normalize
+from zoneinfo import ZoneInfo
+
+EVENT_STATES = {
+    "draft": "Черновик",
+    "planning": "Подготовка",
+    "ready": "Готово",
+    "live": "Идёт",
+    "done": "Завершено",
+    "canceled": "Отменено",
+}
+TASK_STATES = {"todo": "⬜", "doing": "🔧", "blocked": "⛔", "done": "✅"}
+TASK_STATE_LABELS = {
+    "todo": "В очереди",
+    "doing": "В работе",
+    "blocked": "Заблокирована",
+    "done": "Готово",
+}
+MAX_SELECTED_MEMBERS = 25
+MAX_TASK_DEPTH = 4
+TASK_DESCRIPTION_LIMIT = 1500
+EVENT_TITLE_LIMIT = 120
+EVENT_DESCRIPTION_LIMIT = 1000
+NATIVE_EVENT_FIELDS = ("title", "description", "starts", "ends")
+DEFAULT_GROUPS = ("Дискорд", "Ивент")
+
+EVENT_FIELDS = """
+e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
+(SELECT json_group_array(name) FROM (
+ SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
+ WHERE m.event_id=e.id ORDER BY g.name_key
+)) AS group_names
+"""
+EVENT_ORDER = (
+    "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
+)
+TASK_FIELDS = """
+t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
+(SELECT json_group_object(user_id,assigned_by) FROM task_assignees WHERE task_id=t.id)
+ AS assignments
+"""
+
+
+class UserError(Exception):
+    """A safe, actionable message for a Discord user."""
+
+
+def clean(value: str, limit: int, label: str) -> str:
+    value = " ".join(value.split())
+    if not value or len(value) > limit:
+        raise UserError(f"{label}: от 1 до {limit} символов.")
+    return value
+
+
+def group_key(name):
+    return normalize("NFC", " ".join(name.split()).casefold())
+
+
+async def register_group(conn, name):
+    key = group_key(name)
+    await conn.execute(
+        "INSERT INTO groups(name,name_key) VALUES(?,?) ON CONFLICT(name_key) DO UPDATE "
+        "SET name=excluded.name,archived=0 WHERE groups.archived=1",
+        (name, key),
+    )
+    return await fetch_one(conn, "SELECT id,name FROM groups WHERE name_key=?", (key,))
+
+
+def clean_entry(value, limit, label, *, optional=False):
+    value = value.strip()
+    if (not value and not optional) or len(value) > limit:
+        hint = "Поле можно оставить пустым." if optional else "Нужен текст."
+        raise UserError(f"{label}: до {limit} символов. {hint}")
+    return value
+
+
+def parse_time(value: str, tz: ZoneInfo, *, end_of_day=False) -> int:
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise UserError("Дата: 2026-11-28 или 2026-11-28 19:00; можно с UTC offset.") from None
+    if len(value.strip()) == 10:
+        parsed = datetime.combine(parsed.date(), time.min)
+        if end_of_day:
+            parsed += timedelta(days=1)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+        # Reject nonexistent/ambiguous wall times rather than silently shifting an event.
+        back = datetime.fromtimestamp(parsed.timestamp(), tz)
+        if back.replace(tzinfo=None) != parsed.replace(tzinfo=None):
+            raise UserError("Такого местного времени нет из-за перевода часов. Укажи UTC offset.")
+        if parsed.utcoffset() != parsed.replace(fold=1).utcoffset():
+            raise UserError("Время неоднозначно из-за перевода часов. Укажи UTC offset.")
+    return int(parsed.timestamp())
+
+
+def date_range(start: str | None, end: str | None, tz: ZoneInfo):
+    now = datetime.now(tz)
+    a = (
+        parse_time(start, tz)
+        if start
+        else int(datetime.combine(now.date(), time.min, tz).timestamp())
+    )
+    b = (
+        parse_time(end, tz, end_of_day=True)
+        if end
+        else int((datetime.fromtimestamp(a, tz) + timedelta(days=30)).timestamp())
+    )
+    if b <= a:
+        raise UserError("Конец диапазона должен быть позже начала.")
+    return a, b
+
+
+def changed_event_details(event, changes):
+    details = {}
+    if "title" in changes:
+        details["title"] = clean(changes["title"], EVENT_TITLE_LIMIT, "Название")
+    if "description" in changes:
+        details["description"] = clean_entry(
+            changes["description"], EVENT_DESCRIPTION_LIMIT, "Описание", optional=True
+        )
+    if "starts" in changes or "ends" in changes:
+        start = changes.get("starts", event["starts"])
+        end = changes.get("ends", None if event["open_end"] else event["ends"])
+        if start is None:
+            if changes.get("ends") is not None:
+                raise UserError("Чтобы указать окончание, сначала задай начало.")
+            end = None
+        if end is not None and end <= start:
+            raise UserError("Конец события должен быть позже начала.")
+        details.update(
+            starts=start,
+            ends=end if end is not None or start is None else start + 1,
+            open_end=int(end is None),
+        )
+    return {key: value for key, value in details.items() if value != event[key]}
+
+
+async def audit(conn, event_id, actor, action, detail, *, task_id=None):
+    cursor = await conn.execute(
+        "INSERT INTO audit(event_id,actor_id,action,detail,task_id) VALUES(?,?,?,?,?)",
+        (event_id, actor, action, json.dumps(detail, ensure_ascii=False), task_id),
+    )
+    return cursor.lastrowid
+
+
+async def fetch_one(conn, sql, args):
+    cursor = await conn.execute(sql, args)
+    row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def require_event(conn, event_id):
+    row = await fetch_one(conn, "SELECT * FROM events WHERE id=? AND archived=0", (event_id,))
+    if not row:
+        raise UserError("Событие не найдено или архивировано.")
+    return row
+
+
+async def require_task(conn, task_id):
+    row = await fetch_one(conn, "SELECT * FROM tasks WHERE id=? AND archived=0", (task_id,))
+    if not row:
+        raise UserError("Задача не найдена или удалена.")
+    await require_event(conn, row["event_id"])
+    return row
+
+
+async def require_related_task(conn, event_id, task_id, label):
+    row = await require_task(conn, task_id)
+    if row["event_id"] != event_id:
+        raise UserError(f"{label} должна быть из этого события.")
+    return row
+
+
+def assignee_ids(row):
+    return sorted(map(int, row["assignees"].split(","))) if row["assignees"] else []
+
+
+def normalize_people(value):
+    if isinstance(value, int):
+        value = [value]
+    people = sorted(set(value or ()))
+    if len(people) > MAX_SELECTED_MEMBERS:
+        raise UserError(f"За раз можно выбрать до {MAX_SELECTED_MEMBERS} человек.")
+    return people
+
+
+async def write_assignees(conn, kind, item_id, people):
+    # 'kind' is set by the planner, never from a Discord argument.
+    await conn.execute(f"DELETE FROM {kind}_assignees WHERE {kind}_id=?", (item_id,))
+    await conn.executemany(
+        f"INSERT INTO {kind}_assignees({kind}_id,user_id) VALUES(?,?)",
+        [(item_id, user_id) for user_id in people],
+    )
+
+
+async def update_task_assignees(conn, task_id, previous, people, actor):
+    removed = sorted(set(previous).difference(people))
+    added = sorted(set(people).difference(previous))
+    if removed:
+        await conn.executemany(
+            "DELETE FROM task_assignees WHERE task_id=? AND user_id=?",
+            [(task_id, user_id) for user_id in removed],
+        )
+    if added:
+        await conn.executemany(
+            "INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(?,?,?)",
+            [(task_id, user_id, actor) for user_id in added],
+        )
+
+
+async def read_assignees(conn, kind, item_id):
+    rows = await conn.execute_fetchall(
+        f"SELECT user_id FROM {kind}_assignees WHERE {kind}_id=? ORDER BY user_id",
+        (item_id,),
+    )
+    return [row["user_id"] for row in rows]
+
+
+async def validate_dependencies(conn, event_id):
+    rows = await conn.execute_fetchall(
+        "SELECT id,parent_id,depends_on FROM tasks WHERE event_id=? AND archived=0", (event_id,)
+    )
+    graph = {row["id"]: [] for row in rows}
+    for row in rows:
+        if row["parent_id"]:
+            graph[row["parent_id"]].append(row["id"])
+        if row["depends_on"]:
+            graph[row["id"]].append(row["depends_on"])
+    indegree = dict.fromkeys(graph, 0)
+    for edges in graph.values():
+        for target in edges:
+            indegree[target] += 1
+    queue = [key for key, value in indegree.items() if value == 0]
+    visited = 0
+    while queue:
+        node = queue.pop()
+        visited += 1
+        for target in graph[node]:
+            indegree[target] -= 1
+            if indegree[target] == 0:
+                queue.append(target)
+    if visited != len(graph):
+        raise UserError("Зависимость создаёт цикл: эти задачи никогда не смогут завершиться.")
+    parents = {row["id"]: row["parent_id"] for row in rows}
+    for row in rows:
+        parent = row["parent_id"]
+        for _ in range(MAX_TASK_DEPTH - 1):
+            if parent is None:
+                break
+            parent = parents[parent]
+        if parent is not None:
+            raise UserError(f"Максимум {MAX_TASK_DEPTH} уровня задач, дальше будет лабиринт.")
+
+
+class Planner:
+    def __init__(self, db):
+        self.db = db
+
+    async def create_event(
+        self,
+        title,
+        starts,
+        ends,
+        group,
+        owner,
+        actor,
+        *,
+        open_end=False,
+        description="",
+        deadline=None,
+        group_id=None,
+    ):
+        title = clean(title, EVENT_TITLE_LIMIT, "Название")
+        group = clean(group, 60, "Группа") if group is not None else None
+        description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание", optional=True)
+        people = normalize_people(owner)
+        if starts is None:
+            if ends is not None:
+                raise UserError("Чтобы указать окончание, сначала задай начало.")
+            open_end = True
+        elif ends is None:
+            ends, open_end = starts + 1, True
+        elif ends <= starts:
+            raise UserError("Конец события должен быть позже начала.")
+        async with self.db.transaction() as conn:
+            cur = await conn.execute(
+                "INSERT INTO events(title,description,starts,ends,owner_id,open_end,"
+                "deadline) VALUES(?,?,?,?,?,?,?)",
+                (
+                    title,
+                    description,
+                    starts,
+                    ends,
+                    next(iter(people), None),
+                    int(open_end),
+                    deadline,
+                ),
+            )
+            await write_assignees(conn, "event", cur.lastrowid, people)
+            groups = []
+            if group_id is not None or group is not None:
+                if group_id is not None:
+                    entry = await fetch_one(
+                        conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+                    )
+                    if not entry:
+                        raise UserError("Группа удалена. Открой список групп заново.")
+                else:
+                    entry = await register_group(conn, group)
+                await conn.execute(
+                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                    (cur.lastrowid, entry["id"]),
+                )
+                groups.append(entry["name"])
+            await audit(
+                conn,
+                cur.lastrowid,
+                actor,
+                "event.create",
+                {
+                    "title": title,
+                    "description": description,
+                    "starts": starts,
+                    "ends": ends,
+                    "deadline": deadline,
+                    "groups": groups,
+                    "assignees": people,
+                },
+            )
+            return cur.lastrowid
+
+    async def edit_event(self, event_id, actor, *, assignees=..., **changes):
+        if assignees is not ...:
+            changes["owner_id"] = assignees
+        allowed = {*NATIVE_EVENT_FIELDS, "owner_id", "state", "deadline"}
+        if not changes or set(changes) - allowed:
+            raise UserError("Не указаны допустимые изменения.")
+        async with self.db.transaction() as conn:
+            old = await require_event(conn, event_id)
+            state = changes.get("state", old["state"])
+            if state not in EVENT_STATES:
+                raise UserError("Неизвестный статус события.")
+            native_stage = (
+                old["discord_id"]
+                and "state" in changes
+                and (
+                    old["state"] not in ("draft", "planning", "ready")
+                    or state not in ("draft", "planning", "ready")
+                )
+            )
+            if native_stage:
+                raise UserError("Запускай и заверши опубликованное событие в Discord → События.")
+            if (
+                old["discord_id"]
+                and old["state"] != "canceled"
+                and set(changes).intersection(NATIVE_EVENT_FIELDS)
+            ):
+                raise UserError("Данные связанного события нужно обновить одновременно в Discord.")
+            new = old | changed_event_details(old, changes)
+            new["state"] = state
+            new["deadline"] = changes.get("deadline", old["deadline"])
+            people = normalize_people(changes["owner_id"]) if "owner_id" in changes else None
+            if people is not None:
+                new["owner_id"] = next(iter(people), None)
+            if changes.get("state") in ("ready", "done"):
+                pending = await fetch_one(
+                    conn,
+                    "SELECT id FROM tasks WHERE event_id=? AND archived=0 "
+                    "AND state!='done' LIMIT 1",
+                    (event_id,),
+                )
+                if pending:
+                    raise UserError(
+                        f"Сначала закрой задачу #{pending['id']} и остальные открытые задачи."
+                    )
+            fields = (
+                *NATIVE_EVENT_FIELDS,
+                "owner_id",
+                "state",
+                "open_end",
+                "deadline",
+            )
+            detail = {
+                k: {"was": old[k], "now": new[k]}
+                for k in fields
+                if k != "owner_id" and old[k] != new[k]
+            }
+            if people is not None:
+                previous = await read_assignees(conn, "event", event_id)
+                if previous != people:
+                    await write_assignees(conn, "event", event_id, people)
+                    detail["assignees"] = {"was": previous, "now": people}
+            if detail:
+                await conn.execute(
+                    "UPDATE events SET title=?,description=?,starts=?,ends=?,"
+                    "owner_id=?,state=?,open_end=?,deadline=? WHERE id=?",
+                    tuple(new[k] for k in fields) + (event_id,),
+                )
+                await audit(conn, event_id, actor, "event.edit", detail)
+
+    async def add_group(self, name):
+        name = clean(name, 60, "Группа")
+        async with self.db.transaction() as conn:
+            return await register_group(conn, name)
+
+    async def groups(self):
+        return await self.db.rows(
+            "SELECT g.id,g.name,count(e.id) AS event_count FROM groups g "
+            "LEFT JOIN event_groups m ON m.group_id=g.id "
+            "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 "
+            "WHERE g.archived=0 GROUP BY g.id ORDER BY g.name_key"
+        )
+
+    async def group(self, name):
+        row = await self.db.one(
+            "SELECT id,name FROM groups WHERE name_key=? AND archived=0", (group_key(name),)
+        )
+        if row is None:
+            raise UserError("Группа не найдена. Список доступен через /группа показать.")
+        return row
+
+    async def group_by_id(self, group_id):
+        return await self.db.one(
+            "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+        )
+
+    async def rename_group(self, group_id, name):
+        name = clean(name, 60, "Группа")
+        key = group_key(name)
+        async with self.db.transaction() as conn:
+            current = await fetch_one(
+                conn, "SELECT id FROM groups WHERE id=? AND archived=0", (group_id,)
+            )
+            if not current:
+                raise UserError("Группа удалена.")
+            taken = await fetch_one(
+                conn, "SELECT id,archived FROM groups WHERE name_key=? AND id!=?", (key, group_id)
+            )
+            if taken:
+                if not taken["archived"]:
+                    raise UserError("Группа с таким названием уже есть.")
+                await conn.execute("DELETE FROM groups WHERE id=?", (taken["id"],))
+            await conn.execute(
+                "UPDATE groups SET name=?,name_key=? WHERE id=?", (name, key, group_id)
+            )
+        return name
+
+    async def delete_group(self, group_id):
+        async with self.db.transaction() as conn:
+            row = await conn.execute(
+                "UPDATE groups SET archived=1 WHERE id=? AND archived=0", (group_id,)
+            )
+            if not row.rowcount:
+                raise UserError("Группа удалена.")
+            await conn.execute("DELETE FROM event_groups WHERE group_id=?", (group_id,))
+
+    async def event_group_ids(self, event_id):
+        rows = await self.db.rows("SELECT group_id FROM event_groups WHERE event_id=?", (event_id,))
+        return {row["group_id"] for row in rows}
+
+    async def change_event_groups(self, event_id, actor, *, add=(), remove=(), moving=False):
+        async with self.db.transaction() as conn:
+            await require_event(conn, event_id)
+            catalogue = {
+                row["id"]: row["name"]
+                for row in await conn.execute_fetchall(
+                    "SELECT id,name FROM groups WHERE archived=0"
+                )
+            }
+            current = {
+                row["group_id"]
+                for row in await conn.execute_fetchall(
+                    "SELECT group_id FROM event_groups WHERE event_id=?", (event_id,)
+                )
+            }
+            additions, removals = set(add), set(remove)
+            if (additions | removals) - catalogue.keys():
+                raise UserError("Группа не найдена. Открой список групп заново.")
+            if moving and not removals <= current:
+                raise UserError("Событие не состоит в исходной группе.")
+            updated = (current - removals) | additions
+            if current == updated:
+                return
+            await conn.executemany(
+                "DELETE FROM event_groups WHERE event_id=? AND group_id=?",
+                [(event_id, group) for group in current - updated],
+            )
+            await conn.executemany(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                [(event_id, group) for group in updated - current],
+            )
+            await audit(
+                conn,
+                event_id,
+                actor,
+                "event.groups",
+                {
+                    "groups": {
+                        "was": sorted(catalogue[g] for g in current),
+                        "now": sorted(catalogue[g] for g in updated),
+                    }
+                },
+            )
+
+    async def archive_event(self, event_id, actor, *, unpublished_only=False):
+        async with self.db.transaction() as conn:
+            old = await require_event(conn, event_id)
+            if unpublished_only and old["discord_id"]:
+                raise UserError("Для публикации в Discord используй /событие отменить.")
+            await conn.execute("UPDATE events SET archived=1 WHERE id=?", (event_id,))
+            await audit(conn, event_id, actor, "event.archive", {"title": old["title"]})
+
+    async def cancel_event(self, event_id, actor):
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            if event["state"] == "canceled":
+                return
+            if event["state"] == "done":
+                raise UserError("Событие уже завершено.")
+            await conn.execute("UPDATE events SET state='canceled' WHERE id=?", (event_id,))
+            if event["discord_id"]:
+                await conn.execute(
+                    "UPDATE role_events SET status='canceled' WHERE id=?", (event["discord_id"],)
+                )
+                await conn.execute("DELETE FROM interests WHERE event_id=?", (event["discord_id"],))
+            await audit(conn, event_id, actor, "event.cancel", {"title": event["title"]})
+
+    async def list_events(self, starts, ends, *, private, group=None):
+        sql = (
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 AND starts<? "
+            "AND (ends>? OR (open_end=1 AND state='live'))"
+        )
+        args = [ends, starts]
+        if not private:
+            sql += " AND state IN ('planning','ready','live')"
+        if group and private:
+            sql += (
+                " AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id "
+                "WHERE m.event_id=e.id AND g.name_key=?)"
+            )
+            args.append(group_key(group))
+        return await self.db.rows(sql + " ORDER BY starts,id", args)
+
+    async def all_events(self, *, group_id=None):
+        sql = f"SELECT {EVENT_FIELDS} FROM events AS e WHERE e.archived=0"
+        args = ()
+        if group_id is not None:
+            sql += " AND EXISTS (SELECT 1 FROM event_groups WHERE event_id=e.id AND group_id=?)"
+            args = (group_id,)
+        return await self.db.rows(sql + f" ORDER BY {EVENT_ORDER}", args)
+
+    async def event(self, event_id):
+        return await self.db.one(
+            f"SELECT {EVENT_FIELDS} FROM events AS e WHERE id=? AND archived=0", (event_id,)
+        )
+
+    async def add_task(
+        self, event_id, title, owner, parent, dependency, actor, *, deadline=None, description=""
+    ):
+        title = clean(title, 160, "Задача")
+        description = clean_entry(description, TASK_DESCRIPTION_LIMIT, "Описание", optional=True)
+        people = normalize_people(owner)
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            if event["state"] in ("done", "canceled") and not event["discord_id"]:
+                raise UserError("Событие закрыто. Сначала верни его в подготовку.")
+            if parent is not None:
+                task = await require_related_task(conn, event_id, parent, "Родительская задача")
+                if task["state"] == "done":
+                    raise UserError("Сначала открой завершённую родительскую задачу.")
+            if dependency is not None:
+                await require_related_task(conn, event_id, dependency, "Зависимость")
+            cur = await conn.execute(
+                "INSERT INTO tasks("
+                "event_id,parent_id,title,owner_id,depends_on,deadline,description,creator_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    event_id,
+                    parent,
+                    title,
+                    next(iter(people), None),
+                    dependency,
+                    deadline,
+                    description,
+                    actor,
+                ),
+            )
+            await update_task_assignees(conn, cur.lastrowid, (), people, actor)
+            await validate_dependencies(conn, event_id)
+            await audit(
+                conn,
+                event_id,
+                actor,
+                "task.create",
+                {
+                    "task": cur.lastrowid,
+                    "title": title,
+                    "assignees": people,
+                    "parent": parent,
+                    "depends_on": dependency,
+                    "deadline": deadline,
+                    "description": description,
+                },
+                task_id=cur.lastrowid,
+            )
+            # New work invalidates the previous readiness decision.
+            if event["state"] == "ready":
+                await conn.execute("UPDATE events SET state='planning' WHERE id=?", (event_id,))
+                await audit(conn, event_id, actor, "event.reopen", {"reason": "Новая задача"})
+            return cur.lastrowid
+
+    async def change_task(
+        self,
+        task_id,
+        actor,
+        *,
+        state=None,
+        problem=None,
+        owner=...,
+        title=None,
+        description=None,
+        deadline=...,
+        parent=...,
+        dependency=...,
+        tags=(),
+    ):
+        async with self.db.transaction() as conn:
+            old = await require_task(conn, task_id)
+            event = await require_event(conn, old["event_id"])
+            if event["state"] in ("done", "canceled") and not event["discord_id"]:
+                raise UserError("Событие закрыто. Сначала открой его.")
+            new = dict(old)
+            if state:
+                if state not in TASK_STATES:
+                    raise UserError("Неизвестный статус задачи.")
+                new["state"] = state
+                new["problem"] = (
+                    clean_entry(problem or "", 800, "Причина") if state == "blocked" else ""
+                )
+            if title is not None:
+                new["title"] = clean(title, 160, "Задача")
+            if description is not None:
+                new["description"] = clean_entry(
+                    description, TASK_DESCRIPTION_LIMIT, "Описание", optional=True
+                )
+            if deadline is not ...:
+                new["deadline"] = deadline
+            if owner is not ...:
+                people = normalize_people(owner)
+                new["owner_id"] = next(iter(people), None)
+            if parent is not ...:
+                if parent is not None:
+                    target = await require_related_task(
+                        conn, event["id"], parent, "Родительская задача"
+                    )
+                    if target["state"] == "done" and new["state"] != "done":
+                        raise UserError(f"Сначала открой родительскую задачу #{parent}.")
+                new["parent_id"] = parent
+            if dependency is not ...:
+                if dependency is not None:
+                    await require_related_task(conn, event["id"], dependency, "Зависимость")
+                new["depends_on"] = dependency
+            if new["state"] in ("doing", "done") and new["depends_on"] is not None:
+                target = await require_task(conn, new["depends_on"])
+                if target["state"] != "done":
+                    raise UserError(f"Сначала выполни зависимость #{target['id']}.")
+            if new["state"] == "done":
+                children = await fetch_one(
+                    conn,
+                    """WITH RECURSIVE sub(id,state) AS (
+                      SELECT id,state FROM tasks WHERE parent_id=? AND archived=0
+                      UNION ALL SELECT t.id,t.state FROM tasks t JOIN sub s ON t.parent_id=s.id
+                      WHERE t.archived=0)
+                      SELECT id FROM sub WHERE state!='done' LIMIT 1""",
+                    (task_id,),
+                )
+                if children:
+                    raise UserError(f"Сначала закрой подзадачу #{children['id']}.")
+            if old["state"] == "done" and new["state"] != "done":
+                dependent = await fetch_one(
+                    conn,
+                    "SELECT id FROM tasks WHERE depends_on=? AND archived=0 "
+                    "AND state IN ('done','doing') LIMIT 1",
+                    (task_id,),
+                )
+                if dependent:
+                    raise UserError(
+                        f"Сначала верни зависимую задачу #{dependent['id']} в открытые."
+                    )
+                current = new["parent_id"]
+                while current:
+                    parent = await require_task(conn, current)
+                    if parent["state"] == "done":
+                        raise UserError(f"Сначала открой родительскую задачу #{current}.")
+                    current = parent["parent_id"]
+            fields = (
+                "state",
+                "problem",
+                "owner_id",
+                "title",
+                "deadline",
+                "description",
+                "parent_id",
+                "depends_on",
+            )
+            await conn.execute(
+                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=?,description=?,"
+                "parent_id=?,depends_on=? WHERE id=?",
+                tuple(new[k] for k in fields) + (task_id,),
+            )
+            if (old["parent_id"], old["depends_on"]) != (new["parent_id"], new["depends_on"]):
+                await validate_dependencies(conn, event["id"])
+            detail = {
+                "task": task_id,
+                **{
+                    k: {"was": old[k], "now": new[k]}
+                    for k in fields
+                    if k != "owner_id" and old[k] != new[k]
+                },
+            }
+            if owner is not ...:
+                previous = await read_assignees(conn, "task", task_id)
+                if previous != people:
+                    await update_task_assignees(conn, task_id, previous, people, actor)
+                    detail["assignees"] = {"was": previous, "now": people}
+            action = "task.edit"
+            if state == "blocked":
+                action = "task.block"
+                detail.update(task_title=new["title"], text=new["problem"])
+                if tags:
+                    detail["tags"] = normalize_people(tags)
+            if len(detail) > 1:
+                await audit(conn, old["event_id"], actor, action, detail, task_id=task_id)
+            if new["state"] != "done" and event["state"] == "ready":
+                await conn.execute("UPDATE events SET state='planning' WHERE id=?", (event["id"],))
+                await audit(conn, event["id"], actor, "event.reopen", {"reason": "Открыта задача"})
+            return new
+
+    async def remove_task(self, task_id, actor):
+        async with self.db.transaction() as conn:
+            task = await require_task(conn, task_id)
+            rows = await conn.execute_fetchall(
+                """WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL
+                 SELECT t.id FROM tasks t JOIN sub s ON t.parent_id=s.id WHERE t.archived=0)
+                 SELECT id FROM sub""",
+                (task_id,),
+            )
+            ids = {r[0] for r in rows}
+            for item in ids:
+                deps = await conn.execute_fetchall(
+                    "SELECT id FROM tasks WHERE depends_on=? AND archived=0", (item,)
+                )
+                if any(r[0] not in ids for r in deps):
+                    raise UserError(
+                        "От этой задачи/подзадачи зависят другие задачи. Сначала убери их."
+                    )
+            await conn.executemany("UPDATE tasks SET archived=1 WHERE id=?", [(i,) for i in ids])
+            await audit(
+                conn,
+                task["event_id"],
+                actor,
+                "task.archive",
+                {"tasks": sorted(ids)},
+                task_id=task_id,
+            )
+
+    async def set_task_reminders(self, task_id, actor, enabled):
+        async with self.db.transaction() as conn:
+            task = await require_task(conn, task_id)
+            if bool(task["reminders_enabled"]) == enabled:
+                return
+            await conn.execute(
+                "UPDATE tasks SET reminders_enabled=? WHERE id=?", (enabled, task_id)
+            )
+            await audit(
+                conn,
+                task["event_id"],
+                actor,
+                "task.reminders",
+                {"task": task_id, "reminder": "Включено" if enabled else "Выключено"},
+                task_id=task_id,
+            )
+
+    async def note(self, event_id, actor, text, *, tags=(), task_id=None, posting=False):
+        text = clean_entry(text, 1500, "Заметка")
+        detail = {"text": text, "publication": "pending" if posting else "local"}
+        if tags:
+            detail["tags"] = normalize_people(tags)
+        async with self.db.transaction() as conn:
+            await require_event(conn, event_id)
+            if task_id is not None:
+                task = await require_related_task(conn, event_id, task_id, "Задача")
+                detail.update(task=task_id, task_title=task["title"])
+            note_id = await audit(conn, event_id, actor, "note", detail, task_id=task_id)
+        return note_id, text
+
+    async def note_delivery(self, note_id, published):
+        await self.db.write(
+            "UPDATE audit SET detail=json_set(detail,'$.publication',?) "
+            "WHERE id=? AND action='note' AND json_extract(detail,'$.publication')='pending'",
+            ("posted" if published else "local", note_id),
+        )
+
+    async def delete_note(self, note_id, actor):
+        async with self.db.transaction() as conn:
+            note = await fetch_one(
+                conn, "SELECT * FROM audit WHERE id=? AND action='note'", (note_id,)
+            )
+            if not note:
+                raise UserError("Заметка не найдена. Её номер указан в журнале.")
+            state = json.loads(note["detail"]).get("publication")
+            if state != "local":
+                raise UserError("Удалить можно только заметку с пометкой «Только в журнале».")
+            await audit(
+                conn,
+                note["event_id"],
+                actor,
+                "note.delete",
+                {"note_id": note_id},
+                task_id=note["task_id"],
+            )
+            await conn.execute("DELETE FROM audit WHERE id=?", (note_id,))
+
+    async def tasks(self, event_id):
+        return await self.db.rows(
+            f"SELECT {TASK_FIELDS} FROM tasks AS t WHERE event_id=? AND archived=0 ORDER BY id",
+            (event_id,),
+        )
+
+    async def task(self, task_id):
+        return await self.db.one(
+            f"SELECT {TASK_FIELDS},e.title AS event_title,p.title AS parent_title,"
+            "d.title AS dependency_title FROM tasks AS t "
+            "JOIN events AS e ON e.id=t.event_id LEFT JOIN tasks AS p ON p.id=t.parent_id "
+            "LEFT JOIN tasks AS d ON d.id=t.depends_on "
+            "WHERE t.id=? AND t.archived=0 AND e.archived=0",
+            (task_id,),
+        )
+
+    async def assigned_tasks(self, user_id):
+        return await self.db.rows(
+            "SELECT t.*,e.title AS event_title,a.assigned_by FROM task_assignees AS a "
+            "JOIN tasks AS t ON t.id=a.task_id JOIN events AS e ON e.id=t.event_id "
+            "WHERE a.user_id=? AND t.archived=0 AND e.archived=0 "
+            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",
+            (user_id,),
+        )
+
+    async def sync_native(self, native, *, actor=None):
+        """Import/update native event metadata; never resurrect archived planner entries."""
+        states = {
+            "scheduled": "planning",
+            "active": "live",
+            "completed": "done",
+            "canceled": "canceled",
+        }
+        async with self.db.transaction() as conn:
+            if await fetch_one(
+                conn, "SELECT 1 FROM superseded_events WHERE discord_id=?", (native["id"],)
+            ):
+                return None
+            old = await fetch_one(conn, "SELECT * FROM events WHERE discord_id=?", (native["id"],))
+            if old and old["state"] == "canceled":
+                # Keep local planning edits once the linked Discord event is terminal.
+                return old["id"]
+            stage = states[native["status"]]
+            if (
+                old
+                and native["status"] == "scheduled"
+                and old["state"] in ("draft", "planning", "ready")
+            ):
+                stage = old["state"]
+            values = {
+                "title": native["title"][:EVENT_TITLE_LIMIT],
+                "description": (native.get("description") or "")[:EVENT_DESCRIPTION_LIMIT],
+                "starts": native["starts"],
+                "ends": native["ends"],
+                "state": stage,
+                "open_end": int(native.get("open_end", False)),
+            }
+            if old:
+                changes = {
+                    key: {"was": old[key], "now": value}
+                    for key, value in values.items()
+                    if old[key] != value
+                }
+                if changes:
+                    await conn.execute(
+                        "UPDATE events SET title=?,description=?,starts=?,ends=?,state=?,"
+                        "open_end=? WHERE id=?",
+                        (*values.values(), old["id"]),
+                    )
+                    await audit(
+                        conn,
+                        old["id"],
+                        actor,
+                        "discord.update" if actor is None else "event.edit",
+                        native if actor is None else changes,
+                    )
+                return old["id"]
+            cur = await conn.execute(
+                "INSERT INTO events(title,description,starts,ends,state,open_end,discord_id) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (*values.values(), native["id"]),
+            )
+            group = await fetch_one(
+                conn, "SELECT id FROM groups WHERE name_key=? AND archived=0", (group_key("Ивент"),)
+            )
+            if group:
+                await conn.execute(
+                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                    (cur.lastrowid, group["id"]),
+                )
+            await audit(conn, cur.lastrowid, None, "discord.import", native)
+            return cur.lastrowid
