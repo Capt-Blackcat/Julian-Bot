@@ -9,10 +9,9 @@ For installation and the complete Russian workflow, open **[START_RU.md](START_R
 - Grants the **existing** configured event role when a human subscribes to a native Discord scheduled event. Removes it after unsubscribe, completion, cancellation, deletion, or an explicit scheduled end. Keeps the role while **any other eligible subscription** remains.
 - Reconciles all subscriptions and actual role holders on startup, reconnect and every 10 minutes. Processes normal gateway changes immediately; explicit end times are checked every 30 seconds. Failed REST reads never overwrite the previous subscription snapshot.
 - Imports existing native events automatically. Organizers can edit an event in its checklist and publish it as a native voice or external event with an uploaded cover. Linked edits update the same Discord event. Venue and duration can default to saved settings.
-- Opens an organizer-only monthly grid, event search, and task lists by assignee. Shared cards contain only an entry button.
+- Opens an organizer-only monthly grid, event search, and task lists by assignee. Calendar launchers and organizer replies are private.
 - Supports multiple assignees per event or task, up to four levels of subtasks, descriptions, deadlines, and prerequisites. Task settings put editable fields, links, status and the task journal on one card. Notes and blockers can be sent to a chosen Discord channel with specific mentions.
 - Provides a complete organizer guide through `/помощь` and `/help`. Both show an access notice for other members.
-- Stores shared calendar cards and data across restarts. Refreshes changed cards within 30 seconds and avoids unchanged message edits.
 
 ## Run locally
 
@@ -54,7 +53,7 @@ Invite with `bot` and `applications.commands` scopes, **Server Install**, and th
 | Permission | Use |
 | --- | --- |
 | View Channels | Read server/event context and operate in the calendar channel |
-| Send Messages | Publish calendar cards |
+| Send Messages | Send explicitly requested notifications to channels |
 | Embed Links | Render cards |
 | Read Message History | Operate on existing calendar messages |
 | Manage Roles | Add/remove the configured event role |

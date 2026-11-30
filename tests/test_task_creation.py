@@ -11,7 +11,7 @@ from discord.app_commands.namespace import ResolveKey
 from eventops.commands import install_commands
 from eventops.domain import assignee_ids
 from eventops.roles import RoleSync
-from eventops.ui import AuditView, EventsView, TaskSettings, TaskView
+from eventops.ui import AuditView, EventsView, MonthView, TaskSettings, TaskView
 
 
 @pytest.fixture
@@ -51,7 +51,6 @@ def task_ui(db, planner, eid):
         db=db,
         planner=planner,
         config=SimpleNamespace(guild_id=1, organizer_role_id=3, timezone=ZoneInfo("UTC")),
-        dirty=False,
     )
     bot.roles = RoleSync(bot)
     return TaskView(bot, organizer.id, eid), interaction, assignee, channel
@@ -468,6 +467,35 @@ async def test_canceled_card_offers_repeat_instead_of_old_link(task_ui, eid):
     form = await open_form(view, interaction, "Повторить анонс")
     assert form.card is view
     assert all(getattr(item, "url", None) is None for item in view.children)
+
+
+async def test_calendar_panel_and_month_are_private(task_ui):
+    task_view, interaction, _, channel = task_ui
+    bot = task_view.bot
+    interaction.channel = channel
+    client = discord.Client(intents=discord.Intents.none())
+    bot.tree = discord.app_commands.CommandTree(client)
+    install_commands(bot)
+    calendar = bot.tree.get_command("календарь")
+    await calendar.get_command("плашка").callback(interaction)
+    message = interaction.response.send_message.await_args.kwargs
+    assert message["ephemeral"] is True
+    assert not await bot.db.rows("SELECT * FROM panels")
+    launcher = message["view"]
+
+    button = launcher.children[0]
+    assert await launcher.interaction_check(interaction)
+    await button.callback(interaction)
+    assert isinstance(interaction.edit_original_response.await_args.kwargs["view"], MonthView)
+    await calendar.get_command("показать").callback(interaction)
+    interaction.response.defer.assert_awaited_with(ephemeral=True)
+    assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+    channel.send.assert_not_awaited()
+
+    interaction.user.roles = []
+    assert not await launcher.interaction_check(interaction)
+    assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
+    await client.close()
 
 
 async def test_event_slash_options_open_editor_and_configure_publication(task_ui, planner):

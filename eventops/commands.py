@@ -7,8 +7,8 @@ from .domain import EVENT_STATES, TASK_STATE_LABELS, TASK_STATES, UserError, aud
 from .help import HelpView
 from .ui import (
     AuditView,
+    CalendarLauncher,
     EventFieldsModal,
-    PublicPanel,
     ResultsView,
     TaskSettings,
     TaskView,
@@ -33,8 +33,7 @@ async def privileged(bot, interaction):
     await interaction.response.defer(ephemeral=True)
 
 
-async def saved(bot, interaction, text="Записал. Можно выдыхать."):
-    bot.dirty = True
+async def saved(interaction, text="Записал. Можно выдыхать."):
     await interaction.followup.send(text, ephemeral=True)
 
 
@@ -47,29 +46,17 @@ def install_commands(bot):
 
     @calendar.command(name="показать", description="Открыть сетку месяца для организаторов")
     async def show(interaction: discord.Interaction):
-        if not organizer(bot, interaction):
-            await interaction.response.defer()
-            return
-        await interaction.response.defer(ephemeral=True)
+        await privileged(bot, interaction)
         await send_month(bot, interaction)
 
-    @calendar.command(name="плашка", description="Опубликовать кнопку закрытого календаря")
+    @calendar.command(name="плашка", description="Получить личную кнопку открытия календаря")
     async def panel(interaction: discord.Interaction):
-        await privileged(bot, interaction)
-        if not isinstance(interaction.channel, discord.TextChannel):
-            raise UserError("Публикуй плашку в обычном текстовом канале.")
-        message = await interaction.channel.send(
+        require_organizer(bot, interaction)
+        await interaction.response.send_message(
             embed=discord.Embed(title="Календарь организаторов", color=0xA878FF),
-            view=PublicPanel(bot),
+            view=CalendarLauncher(bot, interaction.user.id),
+            ephemeral=True,
         )
-        try:
-            await bot.db.write(
-                "INSERT INTO panels VALUES(?,?,NULL,NULL)", (message.id, message.channel.id)
-            )
-        except Exception:
-            await message.delete()
-            raise
-        await saved(bot, interaction, f"Кнопка опубликована: {message.jump_url}")
 
     @event.command(name="список", description="Открыть список существующих событий")
     async def event_list(interaction: discord.Interaction):
@@ -89,7 +76,7 @@ def install_commands(bot):
         view = AssignedView(bot, interaction.user.id, (участник or interaction.user).id)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-    @calendar.command(name="убрать", description="Удалить плашку по ID её сообщения")
+    @calendar.command(name="убрать", description="Удалить старую общую плашку по ID сообщения")
     async def remove_panel(interaction: discord.Interaction, сообщение: str):
         await privileged(bot, interaction)
         if not сообщение.isdecimal():
@@ -97,13 +84,15 @@ def install_commands(bot):
         row = await bot.db.one("SELECT * FROM panels WHERE message_id=?", (int(сообщение),))
         if not row:
             raise UserError("Такая плашка не найдена.")
-        channel = bot.get_channel(row["channel_id"]) or await bot.fetch_channel(row["channel_id"])
         try:
+            channel = bot.get_channel(row["channel_id"]) or await bot.fetch_channel(
+                row["channel_id"]
+            )
             await channel.get_partial_message(row["message_id"]).delete()
         except discord.NotFound:
             pass
         await bot.db.write("DELETE FROM panels WHERE message_id=?", (row["message_id"],))
-        await saved(bot, interaction, "Плашку снял.")
+        await saved(interaction, "Плашку снял.")
 
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
@@ -186,7 +175,7 @@ def install_commands(bot):
             return
         await interaction.response.defer(ephemeral=True)
         await bot.roles.edit_calendar_event(событие, interaction.user.id, **changes)
-        await saved(bot, interaction, "Событие обновлено.")
+        await saved(interaction, "Событие обновлено.")
 
     @event.command(name="этап", description="Черновик → подготовка → готово → идёт → завершено")
     @app_commands.choices(
@@ -195,7 +184,7 @@ def install_commands(bot):
     async def event_state(interaction: discord.Interaction, событие: int, этап: str):
         await privileged(bot, interaction)
         await bot.planner.edit_event(событие, interaction.user.id, state=этап)
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @event.command(
         name="анонсировать", description="Создать нативное событие Discord с кнопкой «Интересно»"
@@ -221,7 +210,7 @@ def install_commands(bot):
             location=место,
             cover=обложка,
         )
-        await saved(bot, interaction, message)
+        await saved(interaction, message)
 
     @event.command(name="настройки", description="Показать или изменить настройки публикации")
     @app_commands.describe(
@@ -270,14 +259,13 @@ def install_commands(bot):
         await bot.planner.edit_event(
             событие, interaction.user.id, owner_id=участник.id if участник else None
         )
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @event.command(name="убрать", description="Архивировать событие в боте; история сохраняется")
     async def archive(interaction: discord.Interaction, событие: int):
         await privileged(bot, interaction)
         await bot.planner.archive_event(событие, interaction.user.id)
         await saved(
-            bot,
             interaction,
             "Событие архивировано. Нативное событие Discord и подписки не изменены.",
         )
@@ -293,7 +281,7 @@ def install_commands(bot):
                 raise UserError("Архивированное событие не найдено.")
             await conn.execute("UPDATE events SET archived=0 WHERE id=?", (событие,))
             await audit(conn, событие, interaction.user.id, "event.restore", {})
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @bot.tree.command(name="чеклист", description="Открыть задачи события или список всех событий")
     @app_commands.describe(
@@ -354,7 +342,7 @@ def install_commands(bot):
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", bot.config.timezone),
         )
-        await saved(bot, interaction, f"Закинул задачу #{tid} в список.")
+        await saved(interaction, f"Закинул задачу #{tid} в список.")
 
     @task.command(name="статус", description="В очереди / в работе / проблема / готово")
     @app_commands.choices(
@@ -365,7 +353,7 @@ def install_commands(bot):
     ):
         await privileged(bot, interaction)
         await bot.planner.change_task(задача, interaction.user.id, state=статус, problem=причина)
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @task.command(
         name="назначить",
@@ -378,19 +366,19 @@ def install_commands(bot):
         await bot.planner.change_task(
             задача, interaction.user.id, owner=участник.id if участник else None
         )
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @task.command(name="переименовать", description="Изменить формулировку задачи")
     async def task_title(interaction: discord.Interaction, задача: int, название: str):
         await privileged(bot, interaction)
         await bot.planner.change_task(задача, interaction.user.id, title=название)
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @task.command(name="убрать", description="Убрать задачу вместе с подзадачами, сохранив журнал")
     async def delete_task(interaction: discord.Interaction, задача: int):
         await privileged(bot, interaction)
         await bot.planner.remove_task(задача, interaction.user.id)
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @journal.command(
         name="заметка", description="Записать заметку: автор и время сохраняются автоматически"
@@ -401,7 +389,7 @@ def install_commands(bot):
     ):
         await privileged(bot, interaction)
         await bot.planner.note(событие, interaction.user.id, текст, task_id=задача)
-        await saved(bot, interaction)
+        await saved(interaction)
 
     @journal.command(
         name="показать", description="Показать историю изменений и заметки, включая архив"
@@ -429,7 +417,7 @@ def install_commands(bot):
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
             f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:900]}\n"
-            f"Плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}",
+            f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}",
             ephemeral=True,
         )
 

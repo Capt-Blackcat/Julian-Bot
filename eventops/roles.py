@@ -140,7 +140,6 @@ class RoleSync:
             if deleted:
                 data["status"] = "canceled"
             await self.bot.planner.sync_native(data)
-            self.bot.dirty = True
             end = int(event.end_time.timestamp()) if event.end_time else None
             affected = await self.db.rows(
                 "SELECT user_id FROM interests WHERE event_id=?", (event.id,)
@@ -232,7 +231,6 @@ class RoleSync:
                 if not failed:
                     self.last_success = int(time.time())
                     self.last_error = None
-                self.bot.dirty = True
                 return not failed
             except (discord.HTTPException, RuntimeError) as exc:
                 self.failed(exc)
@@ -255,7 +253,6 @@ class RoleSync:
                 or not set(changes).intersection(NATIVE_EVENT_FIELDS)
             ):
                 await self.bot.planner.edit_event(event_id, actor, **changes)
-                self.bot.dirty = True
                 return
 
             group = clean(changes["group_name"], 60, "Группа") if "group_name" in changes else None
@@ -301,7 +298,6 @@ class RoleSync:
                     self.requested = True
                 raise event_request_error(exc) from exc
             await self.bot.planner.sync_native(native_data(native), actor=actor, group_name=group)
-            self.bot.dirty = True
             if patch:
                 self.requested = True
 
@@ -399,7 +395,6 @@ class RoleSync:
                     log.exception("Unlinked native event %s must be removed manually", native.id)
                 raise
             await self.bot.planner.sync_native(native_data(native))
-            self.bot.dirty = True
             self.requested = True
             return native.id
 

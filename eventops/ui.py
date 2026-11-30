@@ -392,7 +392,6 @@ class TaskFieldsModal(discord.ui.Modal):
                 changes["owner"] = people
             if changes:
                 await bot.planner.change_task(self.task["id"], actor.id, **changes)
-                bot.dirty = True
             await refresh_card(
                 self.card, interaction, "Поля записал." if changes else "Без правок."
             )
@@ -410,7 +409,6 @@ class TaskFieldsModal(discord.ui.Modal):
             deadline=deadline,
             description=str(self.description),
         )
-        bot.dirty = True
         reply = f"Закинул задачу #{task_id} в список."
         if channel_id is not None:
             try:
@@ -505,7 +503,6 @@ class JournalEntryModal(discord.ui.Modal):
             task_line = f"\nЗадача #{task['id']} · {escaped(task['title'])}"
             title = "⛔ Проблема"
             reply = "Пометил задачу как проблемную и записал причину в журнал."
-        bot.dirty = True
         if channel_id is not None:
             notice = discord.Embed(
                 title=title,
@@ -637,7 +634,6 @@ class TaskView(SafeView):
                     await self.bot.planner.change_task(
                         task_id, interaction.user.id, state=new_state
                     )
-                    self.bot.dirty = True
                     await interaction.edit_original_response(embed=await self.render(), view=self)
 
             button.callback = status
@@ -888,14 +884,23 @@ class EventPeopleModal(discord.ui.Modal):
         ids = selected_people(interaction, self.people.values)
         await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
         await card.bot.planner.edit_event(card.event_id, interaction.user.id, assignees=ids)
-        card.bot.dirty = True
         await refresh_card(card, interaction, "Обновил список ответственных.")
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
 
 
+class CalendarLauncher(SafeView):
+    @discord.ui.button(label="Открыть календарь", style=discord.ButtonStyle.primary)
+    async def calendar(self, interaction, button):
+        await interaction.response.defer()
+        view = MonthView(self.bot, interaction.user.id)
+        await interaction.edit_original_response(embed=await view.render(), view=view)
+
+
 class PublicPanel(discord.ui.View):
+    """Keep previously posted calendar buttons usable until an organizer removes them."""
+
     def __init__(self, bot):
         super().__init__(timeout=None)
         self.bot = bot
@@ -909,9 +914,9 @@ class PublicPanel(discord.ui.View):
         if not organizer(self.bot, interaction):
             await interaction.response.defer()
             return
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         row = await self.bot.db.one(
-            "SELECT * FROM panels WHERE message_id=?", (interaction.message.id,)
+            "SELECT 1 FROM panels WHERE message_id=?", (interaction.message.id,)
         )
         if not row:
             raise UserError("Плашка удалена из списка. Вызови /календарь показать.")
@@ -1132,7 +1137,6 @@ class TaskLinksModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True, thinking=interaction.message is None)
         if changes:
             await card.bot.planner.change_task(card.task_id, interaction.user.id, **changes)
-            card.bot.dirty = True
         await refresh_card(card, interaction, "Связи записал." if changes else "Без правок.")
 
     async def on_error(self, interaction, error):
@@ -1213,7 +1217,6 @@ class TaskSettings(SafeView):
     async def set_state(self, interaction, state):
         await interaction.response.defer()
         await self.bot.planner.change_task(self.task_id, interaction.user.id, state=state)
-        self.bot.dirty = True
         await interaction.edit_original_response(embed=await self.render(), view=self)
 
     @discord.ui.button(label="В работу", row=1)

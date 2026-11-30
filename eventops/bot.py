@@ -26,10 +26,7 @@ class EventBot(discord.Client):
         self.planner = Planner(self.db)
         self.roles = RoleSync(self)
         self.tree = app_commands.CommandTree(self)
-        self.dirty = True
         self.last_reconcile = 0
-        self.last_panel_refresh = 0
-        self.panel_hashes = {}
         install_commands(self)
 
     async def setup_hook(self):
@@ -86,27 +83,6 @@ class EventBot(discord.Client):
         if event.guild_id == self.config.guild_id:
             await self.roles.event_changed(event, deleted=True)
 
-    async def refresh_panels(self):
-        for panel in await self.db.rows("SELECT * FROM panels"):
-            try:
-                embed = discord.Embed(title="Календарь организаторов", color=0xA878FF)
-                digest = str(embed.to_dict())
-                if self.panel_hashes.get(panel["message_id"]) == digest:
-                    continue
-                channel = self.get_channel(panel["channel_id"]) or await self.fetch_channel(
-                    panel["channel_id"]
-                )
-                await channel.get_partial_message(panel["message_id"]).edit(
-                    embed=embed, view=PublicPanel(self)
-                )
-                self.panel_hashes[panel["message_id"]] = digest
-            except discord.NotFound:
-                await self.db.write("DELETE FROM panels WHERE message_id=?", (panel["message_id"],))
-                self.panel_hashes.pop(panel["message_id"], None)
-            except discord.HTTPException:
-                log.exception("Cannot update panel %s", panel["message_id"])
-        self.dirty = False
-
     @tasks.loop(seconds=30)
     async def worker(self):
         try:
@@ -115,9 +91,6 @@ class EventBot(discord.Client):
                 await self.roles.reconcile()
                 self.last_reconcile = time.monotonic()
             await self.roles.expire()
-            if self.dirty or now - self.last_panel_refresh >= 60:
-                await self.refresh_panels()
-                self.last_panel_refresh = time.monotonic()
         except Exception:
             log.exception("Background cycle failed; next cycle will retry")
 

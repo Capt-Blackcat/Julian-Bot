@@ -13,7 +13,7 @@ One Python process, one configured Discord guild, one SQLite database. No web se
 | `ui.py` | Masked/shared versus private rendering, pagination, forms, authorization |
 | `help.py` | In-Discord command reference and workflow |
 | `commands.py` | Slash command adapters and organizer checks |
-| `bot.py` | Gateway listeners, command registration, periodic work, panel refresh |
+| `bot.py` | Gateway listeners, command registration, periodic work |
 
 ## Interest role
 
@@ -47,23 +47,21 @@ Task and event assignees are stored in separate association tables. Schema versi
 
 ## Information boundaries
 
-The public calendar message contains only an entry button. The month and all non-archived events are opened privately.
+Calendar launchers, monthly views and organizer replies are ephemeral Discord messages visible to the caller.
 
 Organizer access uses the configured role in the configured guild. It is checked for slash mutations, autocomplete, private component clicks, modal submissions and help pages. Notifications are optional. They are sent only to the organizer's selected channel, with the explicitly selected mentions or, for task notifications, the task's assignees.
 
-The bot cannot hide native event names in Discord's own UI, retroactively revoke screenshots, or render two different versions of one shared Discord message. Shared cards always use public rendering; a persistent button opens a caller-specific private response. Private responses are not posted into organizer channels by accident.
-
-Shared panels store channel/message IDs and survive process restarts. Unchanged panels are not edited. Deleted messages/channels are removed from the registry, while permission failures are logged and retried. Personal views have a ten-minute lifetime and refresh on demand.
+Published events use Discord's native event visibility. Existing shared calendar buttons open privately for organizers and can be removed by message ID. Personal views have a ten-minute lifetime and refresh on demand.
 
 ## Validation boundary
 
 The automated suite uses temporary SQLite files and simulated Discord APIs. It checks domain invariants, failure recovery and rendering; it does not claim a live gateway test. Before production use, follow the short manual acceptance sequence below using an ordinary test member and an organizer.
 
 1. Start bot; check `/сервис статус` and `/сервис сверить`.
-2. Publish a calendar card. Click as ordinary member and organizer; verify the ordinary view contains no titles/groups/owners.
+2. Run `/календарь плашка` as an organizer. Verify only the caller sees the button, then open it and verify the calendar stays private.
 3. Create two native events; subscribe to both; verify role granted.
 4. Unsubscribe from one; verify role retained. Finish the remaining one; verify role removed.
 5. Subscribe; stop bot; unsubscribe; restart; verify stale role removed.
 6. Add parent/child and prerequisite tasks; confirm invalid completion is rejected and a blocked reason/author appears in the journal.
 7. Remove organizer role with an open checklist; confirm subsequent clicks/forms are denied.
-8. Restart again and confirm the existing shared calendar button still works.
+8. Send an explicit notification to a selected channel and verify that the channel receives it.

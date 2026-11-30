@@ -122,7 +122,6 @@ def sync_for(db, guild):
     bot = SimpleNamespace(
         db=db,
         planner=Planner(db),
-        dirty=False,
         config=SimpleNamespace(guild_id=1, event_role_id=2, organizer_role_id=3),
         get_guild=lambda _: guild,
     )
