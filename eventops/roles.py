@@ -228,6 +228,8 @@ class RoleSync:
                 raise UserError("Для анонса переведи событие в подготовку или готово.")
             if event["starts"] <= time.time():
                 raise UserError("Для анонса начало должно быть в будущем.")
+            if event["open_end"]:
+                raise UserError("Для анонса сначала задай окончание через /событие изменить.")
             if len(event["title"]) > 100:
                 raise UserError("Для нативного события сократи название до 100 символов.")
             guild = self.bot.get_guild(self.bot.config.guild_id)

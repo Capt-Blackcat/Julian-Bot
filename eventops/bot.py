@@ -7,9 +7,9 @@ from discord.ext import tasks
 
 from .commands import install_commands
 from .db import Database
-from .domain import Planner, date_range
+from .domain import Planner
 from .roles import RoleSync
-from .ui import PublicPanel, calendar_embed
+from .ui import PublicPanel
 
 log = logging.getLogger(__name__)
 
@@ -89,13 +89,7 @@ class EventBot(discord.Client):
     async def refresh_panels(self):
         for panel in await self.db.rows("SELECT * FROM panels"):
             try:
-                a, b = panel["starts"], panel["ends"]
-                if a is None:
-                    a, b = date_range(None, None, self.config.timezone)
-                rows = await self.planner.list_events(a, b, private=False)
-                embed, _, _ = calendar_embed(
-                    rows, self.config.timezone, private=False, starts=a, ends=b
-                )
+                embed = discord.Embed(title="Календарь организаторов", color=0xA878FF)
                 digest = str(embed.to_dict())
                 if self.panel_hashes.get(panel["message_id"]) == digest:
                     continue

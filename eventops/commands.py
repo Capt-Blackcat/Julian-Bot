@@ -3,16 +3,22 @@ import json
 import discord
 from discord import app_commands
 
-from .domain import EVENT_STATES, UserError, audit, date_range, parse_time
+from .domain import EVENT_STATES, TASK_STATES, UserError, audit, parse_time
 from .ui import (
+    PAGE_SIZE,
     PublicPanel,
     SafeView,
+    TaskSettings,
+    add_event_picker,
     calendar_embed,
     error_reply,
     escaped,
+    local_date,
+    organizer,
     require_organizer,
-    send_calendar,
+    send_month,
     send_tasks,
+    stamp,
 )
 
 
@@ -55,6 +61,7 @@ AUDIT_FIELDS = {
     "task": "Задача",
     "tasks": "Задачи",
     "problem": "Проблема",
+    "deadline": "Дедлайн",
     "reason": "Причина",
     "id": "ID Discord",
     "open_end": "Окончание не задано",
@@ -64,7 +71,7 @@ AUDIT_FIELDS = {
 def audit_value(key, value):
     if value is None:
         return "не задано"
-    if key in ("starts", "ends"):
+    if key in ("starts", "ends", "deadline"):
         return f"<t:{value}:f>"
     if key in ("owner", "owner_id"):
         return f"<@{value}>"
@@ -138,55 +145,51 @@ def install_commands(bot):
     journal = app_commands.Group(name="журнал", description="Заметки и история изменений")
     service = app_commands.Group(name="сервис", description="Проверка и синхронизация бота")
 
-    @calendar.command(
-        name="показать",
-        description="Личный календарь: организатору подробности, участнику только даты",
-    )
-    @app_commands.describe(
-        от="Начало: 2026-11-28; без параметров — ближайшие 30 дней",
-        до="Конец: 2026-11-30 включительно",
-        группа="Фильтр группы для организаторов",
-    )
-    async def show(
-        interaction: discord.Interaction,
-        от: str | None = None,
-        до: str | None = None,
-        группа: str | None = None,
-    ):
+    @calendar.command(name="показать", description="Открыть сетку месяца для организаторов")
+    async def show(interaction: discord.Interaction):
+        if not organizer(bot, interaction):
+            await interaction.response.defer()
+            return
         await interaction.response.defer(ephemeral=True)
-        a, b = date_range(от, до, bot.config.timezone)
-        await send_calendar(bot, interaction, a, b, группа)
+        await send_month(bot, interaction)
 
-    @calendar.command(name="плашка", description="Опубликовать обновляемый календарь в этом канале")
-    @app_commands.describe(
-        от="Начало диапазона", до="Конец включительно; без дат — скользящие 30 дней"
-    )
-    async def panel(interaction: discord.Interaction, от: str | None = None, до: str | None = None):
+    @calendar.command(name="плашка", description="Опубликовать кнопку закрытого календаря")
+    async def panel(interaction: discord.Interaction):
         await privileged(bot, interaction)
-        if bool(от) != bool(до):
-            raise UserError("Для фиксированной плашки укажи обе даты: от и до.")
         if not isinstance(interaction.channel, discord.TextChannel):
             raise UserError("Публикуй плашку в обычном текстовом канале.")
-        existing = await bot.db.rows("SELECT * FROM panels")
-        if len(existing) >= 10:
-            raise UserError("Лимит 10 плашек. Удали ненужную через /календарь убрать.")
-        a, b = date_range(от, до, bot.config.timezone)
-        rows = await bot.planner.list_events(a, b, private=False)
-        embed, _, _ = calendar_embed(rows, bot.config.timezone, private=False, starts=a, ends=b)
-        message = await interaction.channel.send(embed=embed, view=PublicPanel(bot))
+        message = await interaction.channel.send(
+            embed=discord.Embed(title="Календарь организаторов", color=0xA878FF),
+            view=PublicPanel(bot),
+        )
         try:
             await bot.db.write(
-                "INSERT INTO panels VALUES(?,?,?,?)",
-                (message.id, message.channel.id, a if от else None, b if до else None),
+                "INSERT INTO panels VALUES(?,?,NULL,NULL)", (message.id, message.channel.id)
             )
-        except BaseException:
+        except Exception:
             await message.delete()
             raise
-        await saved(
-            bot,
-            interaction,
-            f"Календарь: {message.jump_url}\nПубличная плашка всегда скрывает названия.",
-        )
+        await saved(bot, interaction, f"Кнопка опубликована: {message.jump_url}")
+
+    @event.command(name="список", description="Открыть список существующих событий")
+    async def event_list(interaction: discord.Interaction):
+        await privileged(bot, interaction)
+        view = EventsView(bot, interaction.user.id, "")
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @event.command(name="найти", description="Найти событие по части названия")
+    async def event_search(interaction: discord.Interaction, название: str):
+        await privileged(bot, interaction)
+        view = EventsView(bot, interaction.user.id, название.strip())
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @task.command(name="список", description="Задачи и дедлайны по участнику; без участника — мои")
+    async def personal_tasks(
+        interaction: discord.Interaction, участник: discord.Member | None = None
+    ):
+        await privileged(bot, interaction)
+        view = AssignedView(bot, interaction.user.id, (участник or interaction.user).id)
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @calendar.command(name="убрать", description="Удалить плашку по ID её сообщения")
     async def remove_panel(interaction: discord.Interaction, сообщение: str):
@@ -204,30 +207,35 @@ def install_commands(bot):
         await bot.db.write("DELETE FROM panels WHERE message_id=?", (row["message_id"],))
         await saved(bot, interaction, "Плашка удалена.")
 
-    @event.command(name="добавить", description="Добавить внутреннее событие в календарь")
+    @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
-        начало="2026-11-28 19:00", конец="2026-11-28 22:00 или последний день включительно"
+        дата="День и месяц, например 20.4",
+        время="Начало, например 19:00",
+        конец="Необязательно. Например 22:00. Пусто — без окончания",
     )
     async def add_event(
         interaction: discord.Interaction,
         название: str,
-        начало: str,
-        конец: str,
+        дата: str,
+        время: str,
+        конец: str | None = None,
         группа: str = "Общее",
-        ответственный: discord.Member | None = None,
     ):
         await privileged(bot, interaction)
-        a = parse_time(начало, bot.config.timezone)
-        b = parse_time(конец, bot.config.timezone, end_of_day=True)
+        tz = bot.config.timezone
+        day = local_date(дата, tz)
+        a = parse_time(f"{day} {время}", tz)
+        b = parse_time(f"{day} {конец}", tz) if конец else a + 1
         eid = await bot.planner.create_event(
             название,
             a,
             b,
             группа,
-            ответственный.id if ответственный else interaction.user.id,
             interaction.user.id,
+            interaction.user.id,
+            open_end=конец is None,
         )
-        await saved(bot, interaction, f"Событие #{eid} создано. Задачи: /чеклист событие:{eid}")
+        await send_tasks(bot, interaction, eid)
 
     @event.command(
         name="изменить", description="Изменить название, даты или группу внутреннего события"
@@ -245,9 +253,9 @@ def install_commands(bot):
         if название is not None:
             changes["title"] = название
         if начало:
-            changes["starts"] = parse_time(начало, bot.config.timezone)
+            changes["starts"] = parse_event_edit(начало, bot.config.timezone)
         if конец:
-            changes["ends"] = parse_time(конец, bot.config.timezone, end_of_day=True)
+            changes["ends"] = parse_event_edit(конец, bot.config.timezone, end=True)
         if группа is not None:
             changes["group_name"] = группа
         await bot.planner.edit_event(событие, interaction.user.id, **changes)
@@ -435,16 +443,11 @@ def install_commands(bot):
     )
     async def help_command(interaction: discord.Interaction):
         await interaction.response.send_message(
-            "**Участники:** «Интересно» в нативном событии выдаёт Ивентовый; "
-            "отписка/завершение снимает роль, когда других подписок нет.\n"
-            "**Календарь:** /календарь показать; /календарь плашка "
-            "+ кнопка «Мой календарь».\n"
-            "**Организаторы:** /событие добавить → /задача добавить → /чеклист → /событие этап.\n"
-            "**История:** /журнал заметка и /журнал показать. "
-            "Ответственные: /задача назначить, /событие назначить.\n"
-            "Нативные события импортируются автоматически. "
-            "Их название, даты и статус меняй в интерфейсе Discord.\n"
-            "Формат времени: 2026-11-28 19:00. Дата «до» без времени включается целиком.",
+            "**Роль Ивентовый:** нажми «Интересно» в нативном событии Discord.\n"
+            "**Организаторы:** /календарь показать, /событие список, /событие найти.\n"
+            "**Новое событие:** /событие добавить. Дата 20.4, время 19:00.\n"
+            "**Задачи:** /чеклист или /задача список. В карточке выбери «Настроить задачу».\n"
+            "**История:** /журнал заметка и /журнал показать.",
             ephemeral=True,
         )
 
@@ -457,3 +460,107 @@ def install_commands(bot):
         if isinstance(error, app_commands.CommandOnCooldown):
             error = UserError(f"Подожди {error.retry_after:.0f} секунд перед повторной сверкой.")
         await error_reply(interaction, error)
+
+
+class ResultsView(SafeView):
+    def __init__(self, bot, user_id):
+        super().__init__(bot, user_id)
+        self.page = 0
+
+    def page_controls(self, total):
+        for label, step in [("‹", -1), ("›", 1)]:
+            button = discord.ui.Button(
+                label=label, row=1, disabled=not 0 <= self.page + step < total
+            )
+
+            async def turn(interaction, offset=step):
+                await interaction.response.defer()
+                self.page += offset
+                await interaction.edit_original_response(embed=await self.render(), view=self)
+
+            button.callback = turn
+            self.add_item(button)
+
+
+class EventsView(ResultsView):
+    def __init__(self, bot, user_id, query):
+        super().__init__(bot, user_id)
+        self.query = query.casefold()
+
+    async def render(self):
+        rows = await self.bot.db.rows("SELECT * FROM events WHERE archived=0 ORDER BY starts,id")
+        rows = [r for r in rows if self.query in r["title"].casefold()]
+        embed, self.page, total = calendar_embed(
+            rows, self.bot.config.timezone, private=True, page=self.page
+        )
+        embed.title = "Поиск событий" if self.query else "Все события"
+        if not rows:
+            embed.description = "Событий не найдено."
+        self.clear_items()
+        add_event_picker(self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE])
+        self.page_controls(total)
+        return embed
+
+
+class AssignedView(ResultsView):
+    def __init__(self, bot, user_id, owner_id):
+        super().__init__(bot, user_id)
+        self.owner_id = owner_id
+
+    async def render(self):
+        rows = await self.bot.db.rows(
+            "SELECT t.*, e.title AS event_title FROM tasks t JOIN events e ON e.id=t.event_id "
+            "WHERE t.owner_id=? AND t.archived=0 AND e.archived=0 "
+            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",
+            (self.owner_id,),
+        )
+        total = max(1, (len(rows) + 7) // 8)
+        self.page = max(0, min(self.page, total - 1))
+        shown = rows[self.page * 8 : (self.page + 1) * 8]
+        tz = self.bot.config.timezone
+        embed = discord.Embed(
+            title="Назначенные задачи", description=f"<@{self.owner_id}>", color=0xA878FF
+        )
+        for task in shown:
+            deadline = stamp(task["deadline"], tz) if task["deadline"] is not None else "не задан"
+            embed.add_field(
+                name=f"{TASK_STATES[task['state']]} {task['title']}",
+                value=f"{escaped(task['event_title'])} · дедлайн {deadline}",
+                inline=False,
+            )
+        if not shown:
+            embed.description += "\nНет задач."
+        embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
+        self.clear_items()
+        if shown:
+            picker = discord.ui.Select(
+                placeholder="Открыть задачу",
+                row=0,
+                options=[
+                    discord.SelectOption(
+                        label=t["title"][:100],
+                        value=str(t["id"]),
+                        description=t["event_title"][:100],
+                    )
+                    for t in shown
+                ],
+            )
+
+            async def choose(interaction):
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                view = TaskSettings(self.bot, interaction.user.id, int(picker.values[0]))
+                await interaction.followup.send(
+                    embed=await view.render(), view=view, ephemeral=True
+                )
+
+            picker.callback = choose
+            self.add_item(picker)
+        self.page_controls(total)
+        return embed
+
+
+def parse_event_edit(value, tz, *, end=False):
+    date, _, clock = value.strip().partition(" ")
+    if "." in date and "-" not in date:
+        value = f"{local_date(date, tz)} {clock}" if clock else str(local_date(date, tz))
+    return parse_time(value, tz, end_of_day=end)

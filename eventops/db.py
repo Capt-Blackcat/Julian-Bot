@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS panels (
  starts INTEGER,
  ends INTEGER
 );
-PRAGMA user_version=1;
+
 """
 
 
@@ -74,10 +74,14 @@ class Database:
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
         version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-        if version not in (0, 1):
+        if version not in (0, 1, 2):
             raise RuntimeError(f"Неизвестная версия базы: {version}")
         await self.conn.executescript(SCHEMA)
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            columns = await conn.execute_fetchall("PRAGMA table_info(tasks)")
+            if not any(column[1] == "deadline" for column in columns):
+                await conn.execute("ALTER TABLE tasks ADD COLUMN deadline INTEGER")
+            await conn.execute("PRAGMA user_version=2")
 
     async def close(self):
         if self.conn:

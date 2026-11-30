@@ -120,14 +120,15 @@ class Planner:
     def __init__(self, db):
         self.db = db
 
-    async def create_event(self, title, starts, ends, group, owner, actor):
+    async def create_event(self, title, starts, ends, group, owner, actor, *, open_end=False):
         title, group = clean(title, 120, "Название"), clean(group, 60, "Группа")
         if ends <= starts:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO events(title,starts,ends,group_name,owner_id) VALUES(?,?,?,?,?)",
-                (title, starts, ends, group, owner),
+                "INSERT INTO events(title,starts,ends,group_name,owner_id,open_end) "
+                "VALUES(?,?,?,?,?,?)",
+                (title, starts, ends, group, owner, int(open_end)),
             )
             await audit(
                 conn,
@@ -153,6 +154,10 @@ class Planner:
             new = old | changes
             new["title"] = clean(new["title"], 120, "Название")
             new["group_name"] = clean(new["group_name"], 60, "Группа")
+            if "ends" in changes:
+                new["open_end"] = 0
+            elif new["open_end"] and "starts" in changes:
+                new["ends"] = new["starts"] + 1
             if new["ends"] <= new["starts"]:
                 raise UserError("Конец события должен быть позже начала.")
             if new["state"] not in EVENT_STATES:
@@ -183,9 +188,18 @@ class Planner:
                     )
             await conn.execute(
                 "UPDATE events SET title=?,starts=?,ends=?,group_name=?,owner_id=?,state=? "
-                "WHERE id=?",
+                ",open_end=? WHERE id=?",
                 tuple(
-                    new[k] for k in ("title", "starts", "ends", "group_name", "owner_id", "state")
+                    new[k]
+                    for k in (
+                        "title",
+                        "starts",
+                        "ends",
+                        "group_name",
+                        "owner_id",
+                        "state",
+                        "open_end",
+                    )
                 )
                 + (event_id,),
             )
@@ -270,7 +284,9 @@ class Planner:
                 await audit(conn, event_id, actor, "event.reopen", {"reason": "Новая задача"})
             return cur.lastrowid
 
-    async def change_task(self, task_id, actor, *, state=None, problem=None, owner=..., title=None):
+    async def change_task(
+        self, task_id, actor, *, state=None, problem=None, owner=..., title=None, deadline=...
+    ):
         async with self.db.transaction() as conn:
             old = await require_task(conn, task_id)
             event = await require_event(conn, old["event_id"])
@@ -319,9 +335,11 @@ class Planner:
                     if parent["state"] == "done":
                         raise UserError(f"Сначала открой родительскую задачу #{current}.")
                     current = parent["parent_id"]
-            fields = ("state", "problem", "owner_id", "title")
+            if deadline is not ...:
+                new["deadline"] = deadline
+            fields = ("state", "problem", "owner_id", "title", "deadline")
             await conn.execute(
-                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=? WHERE id=?",
+                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=? WHERE id=?",
                 tuple(new[k] for k in fields) + (task_id,),
             )
             await audit(

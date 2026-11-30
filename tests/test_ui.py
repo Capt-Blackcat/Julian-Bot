@@ -75,7 +75,13 @@ def member(role_ids=(), admin=False):
 
 @pytest.mark.parametrize(
     "roles,admin,expected",
-    [([], False, False), ([3], False, True), ([2], False, False), ([], True, True)],
+    [
+        ([], False, False),
+        ([3], False, True),
+        ([2], False, False),
+        ([], True, False),
+        ([3], True, True),
+    ],
 )
 def test_organizer_access_uses_ids_not_role_names(roles, admin, expected):
     bot = SimpleNamespace(config=SimpleNamespace(guild_id=1, organizer_role_id=3))
