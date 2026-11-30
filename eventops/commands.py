@@ -27,7 +27,7 @@ async def privileged(bot, interaction):
     await interaction.response.defer(ephemeral=True)
 
 
-async def saved(bot, interaction, text="Сохранено."):
+async def saved(bot, interaction, text="Записал. Можно выдыхать."):
     bot.dirty = True
     await interaction.followup.send(text, ephemeral=True)
 
@@ -108,7 +108,7 @@ class AuditView(SafeView):
             "SELECT * FROM audit WHERE event_id=? ORDER BY id DESC", (self.event_id,)
         )
         if not rows:
-            raise UserError("Записей для этого события нет.")
+            raise UserError("Пока нечего листать. Журнал пуст.")
         total = len(rows)
         self.page = min(max(self.page, 0), total - 1)
         row = rows[self.page]
@@ -205,7 +205,7 @@ def install_commands(bot):
         except discord.NotFound:
             pass
         await bot.db.write("DELETE FROM panels WHERE message_id=?", (row["message_id"],))
-        await saved(bot, interaction, "Плашка удалена.")
+        await saved(bot, interaction, "Плашку снял.")
 
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
@@ -282,8 +282,8 @@ def install_commands(bot):
         await saved(
             bot,
             interaction,
-            f"Анонс опубликован: https://discord.com/events/{bot.config.guild_id}/{native_id}\n"
-            "Чек-лист и история сохранены. Теперь доступна нативная кнопка «Интересно».",
+            f"Анонс в эфире! https://discord.com/events/{bot.config.guild_id}/{native_id}\n"
+            "Теперь можно жать «Интересно».",
         )
 
     @event.command(
@@ -348,7 +348,7 @@ def install_commands(bot):
             зависит_от,
             interaction.user.id,
         )
-        await saved(bot, interaction, f"Создана задача #{tid}.")
+        await saved(bot, interaction, f"Закинул задачу #{tid} в список.")
 
     @task.command(name="статус", description="Открыта / в работе / проблема / готово")
     @app_commands.choices(
@@ -443,10 +443,10 @@ def install_commands(bot):
     )
     async def help_command(interaction: discord.Interaction):
         await interaction.response.send_message(
-            "**Роль Ивентовый:** нажми «Интересно» в нативном событии Discord.\n"
+            "**«Ивентовый»** выдаю за «Интересно» в событии Discord.\n"
             "**Организаторы:** /календарь показать, /событие список, /событие найти.\n"
             "**Новое событие:** /событие добавить. Дата 20.4, время 19:00.\n"
-            "**Задачи:** /чеклист или /задача список. В карточке выбери «Настроить задачу».\n"
+            "**Задачи:** /чеклист → «Добавить задачу». Назначь человека, дедлайн и пинг там же.\n"
             "**История:** /журнал заметка и /журнал показать.",
             ephemeral=True,
         )
@@ -495,7 +495,7 @@ class EventsView(ResultsView):
         )
         embed.title = "Поиск событий" if self.query else "Все события"
         if not rows:
-            embed.description = "Событий не найдено."
+            embed.description = "Ничего не нашёл. Может, название было чуть другим?"
         self.clear_items()
         add_event_picker(self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE])
         self.page_controls(total)
@@ -529,7 +529,7 @@ class AssignedView(ResultsView):
                 inline=False,
             )
         if not shown:
-            embed.description += "\nНет задач."
+            embed.description += "\nЗадач пока ноль. Редкий момент."
         embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
         self.clear_items()
         if shown:

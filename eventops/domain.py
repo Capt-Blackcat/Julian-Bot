@@ -230,7 +230,7 @@ class Planner:
             args.append(group)
         return await self.db.rows(sql + " ORDER BY starts,id", args)
 
-    async def add_task(self, event_id, title, owner, parent, dependency, actor):
+    async def add_task(self, event_id, title, owner, parent, dependency, actor, *, deadline=None):
         title = clean(title, 160, "Задача")
         async with self.db.transaction() as conn:
             event = await require_event(conn, event_id)
@@ -261,8 +261,9 @@ class Planner:
                         raise UserError("Подзадача не может зависеть от своего родителя.")
                     current = (await require_task(conn, current))["parent_id"]
             cur = await conn.execute(
-                "INSERT INTO tasks(event_id,parent_id,title,owner_id,depends_on) VALUES(?,?,?,?,?)",
-                (event_id, parent, title, owner, dependency),
+                "INSERT INTO tasks(event_id,parent_id,title,owner_id,depends_on,deadline) "
+                "VALUES(?,?,?,?,?,?)",
+                (event_id, parent, title, owner, dependency, deadline),
             )
             await validate_dependencies(conn, event_id)
             await audit(
@@ -276,6 +277,7 @@ class Planner:
                     "owner": owner,
                     "parent": parent,
                     "depends_on": dependency,
+                    "deadline": deadline,
                 },
             )
             # New work invalidates the previous readiness decision.
