@@ -215,6 +215,34 @@ async def test_anonymous_feedback_only_posts_after_private_log(community_env, ei
     assert (await service.review_info(eid))["posted"] == 1
 
 
+async def test_feedback_edit_preserves_anonymity_and_edits_one_message(community_env, eid):
+    bot, _, owner, member, _, log_channel, _, thread, _ = community_env
+    service = bot.community
+    service.restriction_role = Mock()
+    await bot.db.write(
+        "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log) VALUES(1,6,11,10)"
+    )
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await service.process()
+    thread.send.return_value = SimpleNamespace(id=77)
+    msg = SimpleNamespace(edit=AsyncMock())
+    thread.get_partial_message.return_value = msg
+    await service.feedback(eid, member.id, True, [5] * 5, "До")
+    await service.process()
+    await service.process()
+    await service.feedback(eid, member.id, True, [4] * 5, "После", revision=1)
+    with pytest.raises(UserError, match="Отзыв изменился"):
+        await service.feedback(eid, member.id, True, [3] * 5, "Старый", revision=1)
+    await service.process()
+    assert "До правки" in str(log_channel.send.await_args.kwargs["embed"].to_dict())
+    await service.process()
+    thread.send.assert_awaited_once()
+    thread.get_partial_message.assert_called_once_with(77)
+    edited = msg.edit.await_args.kwargs["embed"].description
+    assert "После" in edited and f"<@{member.id}>" not in edited
+
+
 async def test_feedback_uses_five_controls_and_buttons_survive_restarts(community_env, eid):
     bot = community_env[0]
     form = FeedbackForm(bot, eid, 43)

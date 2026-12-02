@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, group_key, record_change
+from .domain import UserError, allocate_id, clean_entry, fetch_one, group_key, record_change
 
 SECTIONS = {
     "репутация": ("reputation", None),
@@ -100,12 +100,13 @@ async def save_preset(db, user, name, layout, *, replace=False, delete=False):
             )
             if count["n"] >= 10:
                 raise UserError("Можно сохранить до десяти пресетов.")
-            row = await conn.execute(
-                "INSERT INTO profile_presets(user_id,name,name_key,layout) VALUES(?,?,?,?)",
-                (user, name, key, json.dumps(layout, ensure_ascii=False)),
+            preset_id = await allocate_id(conn, "preset")
+            await conn.execute(
+                "INSERT INTO profile_presets(id,user_id,name,name_key,layout) VALUES(?,?,?,?,?)",
+                (preset_id, user, name, key, json.dumps(layout, ensure_ascii=False)),
             )
             await record_change(
-                conn, user, "create", "preset.create", "preset", row.lastrowid, {"name": name}
+                conn, user, "create", "preset.create", "preset", preset_id, {"name": name}
             )
 
 

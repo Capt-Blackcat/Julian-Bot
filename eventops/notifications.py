@@ -103,6 +103,7 @@ class Notifier:
     def __init__(self, bot):
         self.bot = bot
         self.db = bot.db
+        self.cursors = {}
 
     async def settings(self, kind):
         row = await self.db.one("SELECT * FROM reminder_settings WHERE kind=?", (kind,))
@@ -163,7 +164,9 @@ class Notifier:
                 )
                 return "skipped"
             await conn.execute(
-                "UPDATE event_announcements SET status='sending' WHERE native_id=?", (native_id,)
+                "UPDATE event_announcements SET status='sending',attempts=attempts+1 "
+                "WHERE native_id=?",
+                (native_id,),
             )
         status, retry_at = "sent", 0
         try:
@@ -179,7 +182,11 @@ class Notifier:
             )
         except (UserError, discord.Forbidden, discord.NotFound) as exc:
             log.warning("Announcement %s pending: %s", native_id, exc)
-            status, retry_at = "pending", now + 300
+            status, retry_at = (
+                ("pending", now + 300 * 2 ** post["attempts"])
+                if post["attempts"] < 4
+                else ("failed", 0)
+            )
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed announcement %s: %s", native_id, exc)
             status = "uncertain"
@@ -210,7 +217,15 @@ class Notifier:
             offsets = list(REMINDER_OFFSETS) if kind == "task_deadline" else settings["offsets"]
             if not offsets:
                 continue
-            rows = await self.db.rows(query, (now, now + max(offsets) * 60))
+            cursor = self.cursors.get(kind, (0, 0))
+            rows = await self.db.rows(
+                f"SELECT * FROM ({query}) WHERE (due,subject_id)>(?,?) "
+                "ORDER BY due,subject_id LIMIT 250",
+                (now, now + max(offsets) * 60, *cursor),
+            )
+            self.cursors[kind] = (
+                (rows[-1]["due"], rows[-1]["subject_id"]) if len(rows) == 250 else (0, 0)
+            )
             for row in rows:
                 active = settings
                 if kind == "task_deadline":
@@ -223,21 +238,49 @@ class Notifier:
                         channel_id or row["post_channel"] or (fallback or {}).get("channel_id")
                     )
                 due = [o for o in active["offsets"] if row["due"] - o * 60 <= now]
-                if due and (channel_id or kind == "task_deadline" and active["user_id"]):
-                    await self.send_reminder(guild, kind, row, min(due), channel_id, active, now)
+                if not due:
+                    continue
+                minutes = min(due)
+                if channel_id:
+                    await self.send_reminder(guild, kind, row, minutes, channel_id, active, now)
+                if kind == "task_deadline":
+                    users = active.get("users", []) or (
+                        [active["user_id"]] if active.get("user_id") else []
+                    )
+                    for uid in set(users) & set(assignee_ids(row)):
+                        await self.send_reminder(
+                            guild,
+                            kind,
+                            row,
+                            minutes,
+                            None,
+                            active | {"user_id": uid},
+                            now,
+                            ledger=f"{kind}:dm:{uid}",
+                        )
 
-    async def send_reminder(self, guild, kind, row, minutes, channel_id, settings, now):
-        key = (kind, row["subject_id"], row["due"], minutes)
+    async def send_reminder(
+        self, guild, kind, row, minutes, channel_id, settings, now, *, ledger=None
+    ):
+        key = (ledger or kind, row["subject_id"], row["due"], minutes)
         async with self.db.transaction() as conn:
             claim = await conn.execute(
                 "INSERT INTO reminder_deliveries(kind,subject_id,due,minutes,status)"
                 " VALUES(?,?,?,?,'sending') ON CONFLICT(kind,subject_id,due,minutes) "
-                "DO UPDATE SET status='sending' WHERE status='pending' AND retry_at<=?",
+                "DO UPDATE SET status='sending',attempts=attempts+1 "
+                "WHERE status='pending' AND retry_at<=? AND attempts<4",
                 (*key, now),
             )
             if not claim.rowcount:
                 return
 
+            attempts = (
+                await conn.execute_fetchall(
+                    "SELECT attempts FROM reminder_deliveries WHERE kind=? AND subject_id=? "
+                    "AND due=? AND minutes=?",
+                    key,
+                )
+            )[0][0]
         role_id = self.bot.config.event_role_id if kind == "discord" else settings["role_id"]
         user_ids = {settings["user_id"]} if settings["user_id"] else set()
         if kind == "task_deadline" and not role_id and not user_ids:
@@ -253,7 +296,13 @@ class Notifier:
 
                 task = await self.bot.planner.task(row["subject_id"])
                 member = await verified_member(guild, settings["user_id"])
-                if not task or not member or member.id not in assignee_ids(task):
+                if (
+                    not task
+                    or not member
+                    or member.id not in assignee_ids(task)
+                    or task["deadline"] != row["due"]
+                    or task["state"] == "done"
+                ):
                     raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
                 await member.send(
                     f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>",
@@ -288,7 +337,9 @@ class Notifier:
             )
         except (UserError, discord.Forbidden, discord.NotFound) as exc:
             log.warning("Reminder %s pending: %s", key, exc)
-            status, retry_at = "pending", now + 300
+            status, retry_at = (
+                ("pending", now + 300 * 2**attempts) if attempts < 4 else ("failed", 0)
+            )
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed reminder %s: %s", key, exc)
             status = "uncertain"

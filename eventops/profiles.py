@@ -6,7 +6,15 @@ from unicodedata import category
 
 from .attendance import DAY
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, group_key, record_change, require_event
+from .domain import (
+    UserError,
+    allocate_id,
+    clean_entry,
+    fetch_one,
+    group_key,
+    record_change,
+    require_event,
+)
 
 CONTRIBUTIONS = {
     "player": "Участник",
@@ -123,7 +131,7 @@ class Profiles:
             (user_id,),
         )
         kudos = await self.db.rows(
-            "SELECT author_id,author_id AS id,message,day FROM kudos WHERE user_id=? "
+            "SELECT author_id,rowid AS id,message,day FROM kudos WHERE user_id=? "
             "ORDER BY created DESC,author_id",
             (user_id,),
         )
@@ -198,11 +206,12 @@ class Profiles:
                 )
                 if count["n"] >= 2:
                     raise UserError("Можно создать до двух персонажей за сутки.")
-                row = await conn.execute(
-                    "INSERT INTO characters(user_id,name,name_key,emoji,story) VALUES(?,?,?,?,?)",
-                    (user_id, *values),
+                char_id = await allocate_id(conn, "character")
+                await conn.execute(
+                    "INSERT INTO characters(id,user_id,name,name_key,emoji,story) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (char_id, user_id, *values),
                 )
-                char_id = row.lastrowid
                 await conn.execute(
                     "INSERT INTO character_creations(user_id,day) VALUES(?,?)", (user_id, day)
                 )
@@ -502,6 +511,14 @@ class Profiles:
         public = {
             key: value for key, value in snapshot.items() if key not in ("all_groups", "chosen")
         }
+        for section, limit in (
+            ("characters", 5),
+            ("events", 10),
+            ("achievements", 10),
+            ("kudos", 5),
+        ):
+            public[section] = public[section][:limit]
+        public["counts"] = dict(list((k, v) for k, v in public["counts"].items() if v)[:5])
         public["reputation"] = {
             key: value
             for key, value in public["reputation"].items()

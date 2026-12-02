@@ -1,10 +1,14 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import discord
 import pytest
 
 from eventops.cloning import ClonePlan, apply_clone, preview_clone
 from eventops.deliveries import enqueue_delivery
 from eventops.domain import UserError
+from eventops.task_dm import MemberTask
 from eventops.task_reminders import save_schedule
 
 
@@ -53,3 +57,39 @@ async def test_delivery_quota_and_duplicate_confirmation_are_atomic(db):
     )
     assert sum(isinstance(x, UserError) for x in second) == 1
     assert (await db.one("SELECT count(*) AS n FROM deliveries"))["n"] == 100
+
+
+async def test_dm_panel_rechecks_membership_and_hides_adm_context(db, planner):
+    group = await planner.add_group("Скрытая группа", "ADM", actor=42)
+    event = await planner.create_event(
+        "Закрытая подготовка", None, None, None, 42, 42, description="Закрыто", group_id=group["id"]
+    )
+    tid = await planner.add_task(event, "Моя задача", 43, None, None, 42)
+    member = SimpleNamespace(
+        id=43, bot=False, guild_permissions=discord.Permissions.none(), roles=[]
+    )
+    guild = SimpleNamespace(id=1, owner_id=42, fetch_member=AsyncMock(return_value=member))
+    bot = SimpleNamespace(
+        db=db,
+        planner=planner,
+        config=SimpleNamespace(guild_id=1, organizer_role_id=5),
+        get_guild=lambda _: guild,
+    )
+    view = MemberTask(bot, 1, 43, tid)
+    interaction = SimpleNamespace(
+        user=member,
+        guild_id=None,
+        response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    assert "Закрытая подготовка" not in (await view.render()).description
+    assert {item.label for item in view.children}.isdisjoint(
+        {"В архив", "Клонировать", "Поля задачи"}
+    )
+    await view.start.callback(interaction)
+    assert (await planner.task(tid))["state"] == "doing"
+    with pytest.raises(UserError, match="недоступно"):
+        await view.archive.callback(interaction)
+    await planner.change_task(tid, 42, owner=44)
+    with pytest.raises(UserError, match="недоступна"):
+        await view.done.callback(interaction)

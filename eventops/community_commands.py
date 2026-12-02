@@ -33,9 +33,7 @@ def install_community_commands(bot, event, service):
     achievement = app_commands.Group(
         name="ачивка", description="Конструктор достижений", default_permissions=locked
     )
-    reputation = app_commands.Group(
-        name="репутация", description="Явка и ограничения", default_permissions=locked
-    )
+    reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
     credits = [app_commands.Choice(name=label, value=k) for k, label in CONTRIBUTIONS.items()]
 
     @event.command(name="завершить", description="Закрыть событие и записать явку")
@@ -119,6 +117,21 @@ def install_community_commands(bot, event, service):
             событие, участник.id, роль, interaction.user.id, учесть, причина
         )
         await interaction.followup.send("Ручная правка статистики записана.", ephemeral=True)
+
+    @reputation.command(name="показать", description="Показать репутацию участника")
+    async def public_reputation(
+        interaction: discord.Interaction, участник: discord.Member | None = None
+    ):
+        require_home(bot, interaction)
+        target = участник or interaction.user
+        require_human(target)
+        await interaction.response.defer(ephemeral=True)
+        row = await bot.roles.attendance.reputation(target.id)
+        await interaction.followup.send(
+            f"<@{target.id}>\n{reputation_text(row)}",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @reputation.command(name="список", description="Открыть плашку «Список плохих детей»")
     async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):

@@ -463,7 +463,17 @@ class TaskFieldsModal(discord.ui.Modal):
             else:
                 reply += f" Пинг долетел в {channel.mention}."
 
-        await refresh_card(self.card, interaction, reply, focus_task_id=task_id)
+        try:
+            if interaction.message is not None:
+                await interaction.edit_original_response(
+                    embed=await self.card.render(focus_task_id=task_id), view=self.card
+                )
+        except (discord.HTTPException, UserError):
+            log.warning("Could not refresh event after task creation", exc_info=True)
+        task_card = TaskSettings(bot, actor.id, task_id, event_view=self.card)
+        await interaction.followup.send(
+            reply, embed=await task_card.render(), view=task_card, ephemeral=True
+        )
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)

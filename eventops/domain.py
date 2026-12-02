@@ -149,6 +149,15 @@ def changed_event_details(event, changes):
     return {key: value for key, value in details.items() if value != event[key]}
 
 
+async def allocate_id(conn, kind):
+    row = await fetch_one(
+        conn,
+        "UPDATE entity_sequences SET last_id=last_id+1 WHERE kind=? RETURNING last_id",
+        (kind,),
+    )
+    return row["last_id"]
+
+
 async def record_change(conn, actor, category, operation, kind, object_id, detail):
     await conn.execute(
         "INSERT INTO changes(correlation,guild_id,actor_id,category,operation,object_type,"
@@ -567,6 +576,7 @@ class Planner:
             )
             if not row.rowcount:
                 raise UserError("Группа удалена.")
+            native = await fetch_one(conn, "SELECT native_group_id FROM instance WHERE id=1", ())
             linked = [
                 row[0]
                 for row in await conn.execute_fetchall(
@@ -581,7 +591,13 @@ class Planner:
                 "UPDATE instance SET native_group_id=NULL WHERE native_group_id=?", (group_id,)
             )
             await record_change(
-                conn, actor, "delete", "group.delete", "group", group_id, {"events": linked}
+                conn,
+                actor,
+                "delete",
+                "group.delete",
+                "group",
+                group_id,
+                {"events": linked, "native_import": native["native_group_id"] == group_id},
             )
 
     async def event_group_ids(self, event_id):
@@ -673,13 +689,17 @@ class Planner:
             args.append(group_key(group))
         return await self.db.rows(sql + " ORDER BY starts,id", args)
 
-    async def all_events(self, *, group_id=None):
+    async def all_events(self, *, group_id=None, limit=None):
         sql = f"SELECT {EVENT_FIELDS} FROM events AS e WHERE e.archived=0"
         args = ()
         if group_id is not None:
             sql += " AND EXISTS (SELECT 1 FROM event_groups WHERE event_id=e.id AND group_id=?)"
             args = (group_id,)
-        return await self.db.rows(sql + f" ORDER BY {EVENT_ORDER}", args)
+        order = f" ORDER BY {EVENT_ORDER}"
+        if limit is not None:
+            order += " LIMIT ?"
+            args = (*args, limit)
+        return await self.db.rows(sql + order, args)
 
     async def event(self, event_id):
         return await self.db.one(
@@ -909,8 +929,17 @@ class Planner:
                 await audit(conn, event["id"], actor, "event.reopen", {"reason": "Открыта задача"})
             return new
 
-    async def remove_task(self, task_id, actor):
+    async def remove_task(self, task_id, actor, *, expected=None):
         async with self.db.transaction() as conn:
+            if expected is not None:
+                current = await fetch_one(
+                    conn,
+                    "SELECT coalesce(max(revision),0) AS v FROM changes "
+                    "WHERE object_type='task' AND object_id=?",
+                    (task_id,),
+                )
+                if current["v"] != expected:
+                    raise UserError("Задача изменилась. Обнови карточку.")
             task = await require_task(conn, task_id)
             rows = await conn.execute_fetchall(
                 """WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL
@@ -1013,13 +1042,13 @@ class Planner:
             (task_id,),
         )
 
-    async def assigned_tasks(self, user_id):
+    async def assigned_tasks(self, user_id, *, limit=-1):
         return await self.db.rows(
             "SELECT t.*,e.title AS event_title,a.assigned_by FROM task_assignees AS a "
             "JOIN tasks AS t ON t.id=a.task_id JOIN events AS e ON e.id=t.event_id "
             "WHERE a.user_id=? AND t.archived=0 AND e.archived=0 "
-            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id",
-            (user_id,),
+            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id LIMIT ?",
+            (user_id, limit),
         )
 
     async def sync_native(self, native, *, actor=None):

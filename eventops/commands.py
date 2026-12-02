@@ -7,7 +7,7 @@ from .access import require_home
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
 from .domain import TASK_STATES, UserError, group_key, task_stage
-from .help import HelpView
+from .help import HelpView, MemberHelpView
 from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
 from .settings import install_setup
 from .ui import (
@@ -471,6 +471,13 @@ def install_commands(bot):
         )
 
     async def help_command(interaction: discord.Interaction):
+        if not organizer(bot, interaction):
+            require_home(bot, interaction)
+            view = MemberHelpView(bot, interaction.user.id)
+            await interaction.response.send_message(
+                embed=await view.render(), view=view, ephemeral=True
+            )
+            return
         view = HelpView(bot, interaction.user.id)
         embed = view.render(interaction)
         await interaction.response.send_message(

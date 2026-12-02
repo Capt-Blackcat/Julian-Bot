@@ -140,7 +140,10 @@ async def test_command_tree_constructs_and_serializes():
     for command in commands:
         payload = command.to_dict(bot.tree)
         assert payload["default_member_permissions"] == (
-            None if command.name in ("профиль", "помощь", "help", "я", "персонажи", "ачивки") else 0
+            None
+            if command.name
+            in ("профиль", "помощь", "help", "я", "персонажи", "ачивки", "репутация")
+            else 0
         )
         assert len(payload["description"]) <= 100
         assert len(payload.get("options", [])) <= 25
@@ -179,8 +182,9 @@ async def test_both_help_commands_hide_commands_without_organizer_role():
         await bot.tree.get_command(name).callback(interaction)
         message = interaction.response.send_message.await_args.kwargs
         assert message["ephemeral"]
-        assert message["embed"].title == "Julian · Участнику"
-        assert not message["embed"].fields and message["view"] is discord.utils.MISSING
+        assert message["embed"].title == "Julian · Профиль"
+        assert not any(field.name.startswith("/орг") for field in message["embed"].fields)
+        assert message["view"]
 
     user.roles = [SimpleNamespace(id=3)]
     await bot.tree.get_command("help").callback(interaction)

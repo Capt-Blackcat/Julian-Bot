@@ -15,8 +15,15 @@ OPTIONS = {
 }
 
 
+async def authorize(card, interaction):
+    if interaction.guild_id is None and hasattr(card, "admin_check"):
+        await card.admin_check(interaction)
+    else:
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+
+
 async def open_clone(interaction, card, kind):
-    require_organizer(card.bot, interaction, user_id=card.user_id)
+    await authorize(card, interaction)
     if kind == "event":
         source = await card.bot.planner.event(card.event_id)
         if not source:
@@ -65,7 +72,7 @@ class CloneForm(discord.ui.Modal):
 
     async def on_submit(self, interaction):
         card = self.card
-        require_organizer(card.bot, interaction, user_id=card.user_id)
+        await authorize(card, interaction)
         try:
             ids = [int(x.strip()) for x in str(self.destination).split(",")]
             if self.kind == "task" and len(ids) != 1 or any(not 0 < x < 2**63 for x in ids):
@@ -101,7 +108,7 @@ class CloneForm(discord.ui.Modal):
         )
         if plan.people:
             content += "\nНовым ответственным по задачам придёт уведомление."
-        view = ConfirmClone(card.bot, card.user_id, plan, preview["fingerprint"])
+        view = ConfirmClone(card, plan, preview["fingerprint"])
         await interaction.followup.send(
             content, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -111,13 +118,22 @@ class CloneForm(discord.ui.Modal):
 
 
 class ConfirmClone(SafeView):
-    def __init__(self, bot, actor, plan, signature):
-        super().__init__(bot, actor)
+    def __init__(self, card, plan, signature):
+        super().__init__(card.bot, card.user_id)
+        self.card = card
         self.plan, self.signature, self.token = plan, signature, uuid4().hex
+
+    async def interaction_check(self, interaction):
+        try:
+            await authorize(self.card, interaction)
+        except UserError as exc:
+            await error_reply(interaction, exc)
+            return False
+        return True
 
     @discord.ui.button(label="Создать копию", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await authorize(self.card, interaction)
         await interaction.response.defer()
         result = await apply_clone(self.bot.db, self.plan, self.user_id, self.token, self.signature)
         view = (
@@ -125,5 +141,9 @@ class ConfirmClone(SafeView):
             if self.plan.kind == "event"
             else TaskSettings(self.bot, self.user_id, result)
         )
+        if interaction.guild_id is None:
+            from .task_dm import MemberTask
+
+            view = MemberTask(self.bot, self.bot.config.guild_id, self.user_id, result)
         await interaction.edit_original_response(content=None, embed=await view.render(), view=view)
         self.stop()

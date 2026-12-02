@@ -200,6 +200,7 @@ def install_feedback_setup(bot, org):
         заголовок: str | None = None,
         анонимно: bool = True,
         комментарий: bool = False,
+        повторить: bool = False,
     ):
         require_organizer(bot, interaction)
         await interaction.response.defer(ephemeral=True)
@@ -207,6 +208,31 @@ def install_feedback_setup(bot, org):
         info = await bot.community.review_info(событие)
         if not event or event["side"] != "MEM" or not info:
             raise UserError("Подходит завершённое событие MEM со сверкой явки.")
+        if повторить:
+            async with bot.db.transaction() as conn:
+                count = await conn.execute(
+                    "UPDATE jobs SET status='queued',retry_at=0,attempts=0 "
+                    "WHERE status='blocked' AND "
+                    "((kind='review_setup' AND subject_id=?) OR "
+                    "(kind IN ('review_log','review_post') AND subject_id IN "
+                    "(SELECT id FROM feedback WHERE event_id=?)))",
+                    (событие, событие),
+                )
+                if count.rowcount:
+                    await record_change(
+                        conn,
+                        interaction.user.id,
+                        "publish",
+                        "feedback.retry",
+                        "event",
+                        событие,
+                        {"deliveries": count.rowcount},
+                    )
+            await interaction.followup.send(
+                f"Снова в очереди · {count.rowcount}. Неопределённые отправки проверь вручную.",
+                ephemeral=True,
+            )
+            return
         if обсуждение is None:
             counts = await bot.db.one(
                 "SELECT count(*) AS n FROM attendance WHERE event_id=? AND status='present'",

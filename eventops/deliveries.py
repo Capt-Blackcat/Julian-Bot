@@ -1,5 +1,7 @@
 """Подтверждённая доставка постов, рассылок и уведомлений задач."""
 
+import csv
+import io
 import json
 import logging
 import time
@@ -77,6 +79,12 @@ async def delivery_body(bot, guild, row):
     member = await verified_member(guild, row["target"]) if row["kind"] == "dm" else None
     if row["kind"] == "dm" and not member:
         return None
+    if (
+        member
+        and data.get("audience_role")
+        and data["audience_role"] not in {role.id for role in member.roles}
+    ):
+        return None
     is_staff = member and staff(guild, member, bot.config.organizer_role_id)
     actor = (
         member
@@ -90,6 +98,7 @@ async def delivery_body(bot, guild, row):
         channel, role = destination(guild, row["target"], data.get("role"), actor=actor)
     source = data["source"]
     view = None
+    summary = None
     if source == "post":
         body = data["text"]
     elif source == "task":
@@ -113,9 +122,9 @@ async def delivery_body(bot, guild, row):
             event = await bot.planner.event(data["id"])
             events = [event] if event else []
         else:
-            events = await bot.planner.all_events(group_id=data["id"])
+            events = await bot.planner.all_events(group_id=data["id"], limit=251)
         visible = []
-        for event in events[:50]:
+        for event in events[:250]:
             if is_staff:
                 visible.append(event)
             elif (
@@ -124,9 +133,11 @@ async def delivery_body(bot, guild, row):
                 and event["state"] not in ("draft", "canceled")
             ):
                 try:
-                    native = await guild.fetch_scheduled_event(
-                        event["discord_id"], with_counts=False
-                    )
+                    native = guild.get_scheduled_event(event["discord_id"])
+                    if not native:
+                        native = await guild.fetch_scheduled_event(
+                            event["discord_id"], with_counts=False
+                        )
                 except discord.NotFound:
                     continue
                 if native.status == discord.EventStatus.canceled:
@@ -137,21 +148,21 @@ async def delivery_body(bot, guild, row):
                 ):
                     continue
                 visible.append(event)
-            if len(visible) >= 12:
-                break
         if not visible:
             return None
-        body = "События\n" + "\n".join(f"• {escaped(e['title'])}" for e in visible[:12])
+        body = "События\n" + "\n".join(f"• {escaped(e['title'])}" for e in visible[:8])
+        summary = visible
     else:
         user_id = data["id"]
         if not is_staff and row["target"] != user_id:
             return None
-        rows = await bot.planner.assigned_tasks(user_id)
+        rows = await bot.planner.assigned_tasks(user_id, limit=251)
         if not rows:
             return None
         body = "Назначенные задачи\n" + "\n".join(
-            f"• #{item['id']} · {escaped(item['title'])}" for item in rows[:12]
+            f"• #{item['id']} · {escaped(item['title'])}" for item in rows[:8]
         )
+        summary = rows
     allowed = discord.AllowedMentions.none()
     if role:
         allowed = discord.AllowedMentions(
@@ -161,8 +172,20 @@ async def delivery_body(bot, guild, row):
     opts = {"allowed_mentions": allowed}
     if view:
         opts["view"] = view
+    if summary and len(summary) > 8:
+        doc = io.StringIO()
+        writer = csv.writer(doc)
+        writer.writerow(["ID", "Название", "Срок (UTC Unix)"])
+        for item in summary[:250]:
+            title = item["title"]
+            if title.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+                title = "'" + title
+            writer.writerow([item["id"], title, item["deadline"]])
+        opts["file"] = discord.File(
+            io.BytesIO(doc.getvalue().encode("utf-8-sig")), filename="julian.csv"
+        )
+        body += "\nДо 250 записей в приложенной сводке."
     if data.get("attachment"):
-        import io
         from base64 import b64decode
 
         opts["file"] = discord.File(
@@ -219,14 +242,28 @@ async def process_delivery(bot):
 
 
 class DeliveryConfirmation(SafeView):
-    def __init__(self, bot, user_id, targets):
+    def __init__(self, bot, user_id, targets, *, task_card=None):
         super().__init__(bot, user_id)
+        self.task_card = task_card
         self.operation = uuid4().hex
         self.targets = targets
 
+    async def interaction_check(self, interaction):
+        if not self.task_card:
+            return await super().interaction_check(interaction)
+        try:
+            await self.task_card.admin_check(interaction)
+        except UserError as exc:
+            await error_reply(interaction, exc)
+            return False
+        return True
+
     @discord.ui.button(label="Подтвердить отправку", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if self.task_card:
+            await self.task_card.admin_check(interaction)
+        else:
+            require_organizer(self.bot, interaction, user_id=self.user_id)
         await interaction.response.defer()
         await enqueue_delivery(self.bot.db, self.operation, self.user_id, self.targets)
         await interaction.edit_original_response(
@@ -237,12 +274,12 @@ class DeliveryConfirmation(SafeView):
         self.stop()
 
 
-async def preview(interaction, bot, targets, body):
+async def preview(interaction, bot, targets, body, *, task_card=None):
     if not targets or len(targets) > 50:
         raise UserError("Выбери от 1 до 50 допустимых получателей.")
     await interaction.followup.send(
         content=body[:1950],
-        view=DeliveryConfirmation(bot, interaction.user.id, targets),
+        view=DeliveryConfirmation(bot, interaction.user.id, targets, task_card=task_card),
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
@@ -295,6 +332,54 @@ class TaskNotice(discord.ui.Modal, title="Уведомить о задаче"):
         await error_reply(interaction, error)
 
 
+class TaskNoticeDM(discord.ui.Modal, title="Уведомить о задаче"):
+    recipients = discord.ui.TextInput(
+        label="ID назначенных участников через пробел", max_length=540, required=False
+    )
+    channel = discord.ui.TextInput(label="ID канала", max_length=19, required=False)
+
+    def __init__(self, card):
+        super().__init__(timeout=600)
+        self.card = card
+
+    async def on_submit(self, interaction):
+        card = self.card
+        task = await card.admin_check(interaction)
+        users = str(self.recipients).split()
+        channel = str(self.channel).strip()
+        values = users + [channel] if channel else users
+        if len(users) > 25 or any(
+            not v.isascii() or not v.isdecimal() or not 0 < int(v) < 2**63 for v in values
+        ):
+            raise UserError("Укажи действительные ID и не больше 25 участников.")
+        ids = sorted(set(map(int, users)))
+        if not set(ids) <= set(assignee_ids(task)):
+            raise UserError("ЛС можно отправить только текущим ответственным.")
+        data = {"source": "task", "id": task["id"]}
+        targets = [("dm", uid, data) for uid in ids]
+        if channel:
+            guild = card.bot.get_guild(card.guild_id)
+            actor = await verified_member(guild, card.user_id)
+            dest, _ = destination(guild, int(channel), actor=actor)
+            if task["side"] == "ADM" and not staff_channel(
+                guild, dest, card.bot.config.organizer_role_id
+            ):
+                raise UserError("Для задачи ADM нужен закрытый канал организаторов.")
+            targets.append(("channel", dest.id, data))
+        audience = " ".join(f"<@{uid}>" for uid in ids) + (f" <#{channel}>" if channel else "")
+        await interaction.response.defer(ephemeral=True)
+        await preview(
+            interaction,
+            card.bot,
+            targets,
+            f"Задача #{task['id']} · {escaped(task['title'])}\nПолучатели · {audience}",
+            task_card=card,
+        )
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
 def install_delivery(bot, org):
     @org.command(name="пост", description="Предпросмотр и отправка поста от Julian")
     async def post(
@@ -327,6 +412,14 @@ def install_delivery(bot, org):
             raw = await вложение.read()
             if not raw or len(raw) > 256 * 1024:
                 raise UserError("Размер файла превышает лимит.")
+            suffix = PurePath(вложение.filename).suffix.casefold()
+            if suffix == ".pdf" and not raw.startswith(b"%PDF-"):
+                raise UserError("Файл не похож на PDF.")
+            if suffix == ".txt":
+                try:
+                    raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise UserError("Текстовое вложение должно быть в UTF-8.") from exc
             data.update(
                 attachment=b64encode(raw).decode(), filename=PurePath(вложение.filename).name[:80]
             )
@@ -391,7 +484,11 @@ def install_delivery(bot, org):
             raise UserError("Выбери конкретную роль получателя.")
         members = роль.members if роль else [участник or задачи_участника]
         if source in ("group", "event"):
-            events = [item] if source == "event" else await bot.planner.all_events(group_id=pk)
+            events = (
+                [item]
+                if source == "event"
+                else await bot.planner.all_events(group_id=pk, limit=250)
+            )
             is_public = any(
                 e["side"] == "MEM" and e["discord_id"] and e["state"] not in ("draft", "canceled")
                 for e in events
@@ -411,10 +508,18 @@ def install_delivery(bot, org):
             )
         }
         users = sorted(users)
-        data = {"source": source, "id": pk}
+        data = {"source": source, "id": pk, "audience_role": роль.id if роль else None}
+        source_name = (
+            item["title"]
+            if source == "event"
+            else item["name"]
+            if source == "group"
+            else item.display_name
+        )
         await preview(
             interaction,
             bot,
             [("dm", uid, data) for uid in users],
-            f"Получатели ЛС · {len(users)}\n" + " ".join(f"<@{uid}>" for uid in users[:50]),
+            f"Источник · {escaped(source_name)}\nПолучатели ЛС · {len(users)}\n"
+            + " ".join(f"<@{uid}>" for uid in users[:50]),
         )

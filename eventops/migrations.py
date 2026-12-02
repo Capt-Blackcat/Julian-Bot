@@ -133,6 +133,16 @@ MIGRATIONS = {
             topic TEXT
         )""",
     ),
+    30300: (
+        "CREATE TABLE entity_sequences(kind TEXT PRIMARY KEY, last_id INTEGER NOT NULL)",
+        "INSERT INTO entity_sequences SELECT 'character',coalesce(max(id),0) FROM characters",
+        "INSERT INTO entity_sequences SELECT 'preset',coalesce(max(id),0) FROM profile_presets",
+        "CREATE INDEX task_links_expiry ON task_links(expires)",
+        "CREATE INDEX jobs_retention ON jobs(status,id)",
+        "CREATE INDEX profile_shares_status ON profile_shares(status,id)",
+        "ALTER TABLE reminder_deliveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE event_announcements ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

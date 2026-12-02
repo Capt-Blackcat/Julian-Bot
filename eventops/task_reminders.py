@@ -17,8 +17,16 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
             or (set(config["offsets"]) - REMINDER_OFFSETS.keys())
         ):
             raise UserError("Укажи хотя бы один интервал.")
-        if not config["channel_id"] and not config["user_id"]:
-            raise UserError("Выбери канал или адресата ЛС.")
+        recipients = config.get("users", []) or (
+            [config["user_id"]] if config.get("user_id") else []
+        )
+        if len(recipients) > 25 or any(
+            type(uid) is not int or not 0 < uid < 2**63 for uid in recipients
+        ):
+            raise UserError("Допустимы до 25 действительных ID участников.")
+        if not config["channel_id"] and not recipients:
+            raise UserError("Выбери канал или адресатов ЛС.")
+        config = config | {"users": sorted(set(recipients))}
         data = json.dumps(config)
     else:
         data = None
@@ -32,6 +40,15 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
                 (task["event_id"], group_id),
             ):
                 raise UserError("Выбери действующую группу этого события.")
+            if mode == "custom" and config["users"]:
+                assignees = {
+                    row[0]
+                    for row in await conn.execute_fetchall(
+                        "SELECT user_id FROM task_assignees WHERE task_id=?", (task_id,)
+                    )
+                }
+                if not set(config["users"]) <= assignees:
+                    raise UserError("Для личного напоминания выбери назначенных участников.")
             await conn.execute(
                 "UPDATE tasks SET reminder_mode=?,reminder_group=?,reminder_config=?,"
                 "reminders_enabled=? WHERE id=?",
@@ -76,13 +93,13 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
         self.channel = discord.ui.ChannelSelect(
             min_values=0, required=False, channel_types=[discord.ChannelType.text]
         )
-        self.user = discord.ui.UserSelect(min_values=0, required=False)
+        self.user = discord.ui.UserSelect(min_values=0, max_values=25, required=False)
         self.add_item(discord.ui.Label(text="Режим", component=self.mode))
         if task_id:
             self.add_item(discord.ui.Label(text="ID группы для наследования", component=self.group))
         self.add_item(discord.ui.Label(text="Интервалы", component=self.offset))
         self.add_item(discord.ui.Label(text="Канал", component=self.channel))
-        self.add_item(discord.ui.Label(text="Адресат", component=self.user))
+        self.add_item(discord.ui.Label(text="Адресаты ЛС", component=self.user))
 
     async def on_submit(self, interaction):
         require_organizer(self.bot, interaction, user_id=self.user_id)
@@ -94,7 +111,7 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
                 raise UserError("Укажи числовой ID группы.")
             group = int(raw)
         channel = self.channel.values[0].id if self.channel.values else None
-        user = self.user.values[0].id if self.user.values else None
+        users = [user.id for user in self.user.values]
         if mode == "custom" and channel:
             destination(interaction.guild, channel, actor=interaction.user)
         await interaction.response.defer(ephemeral=True)
@@ -107,9 +124,75 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
             config={
                 "offsets": [int(v) for v in self.offset.values],
                 "channel_id": channel,
-                "user_id": user,
+                "user_id": None,
+                "users": users,
                 "role_id": None,
             },
+        )
+        await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class ReminderDM(discord.ui.Modal, title="Напоминания о задаче"):
+    mode = discord.ui.TextInput(label="Режим: выкл, свои или группа", max_length=8)
+    group = discord.ui.TextInput(label="ID группы для наследования", max_length=19, required=False)
+    offsets = discord.ui.TextInput(
+        label="Минуты до срока через пробел",
+        placeholder="1440 60 15",
+        max_length=12,
+        required=False,
+    )
+    channel = discord.ui.TextInput(label="ID канала", max_length=19, required=False)
+    users = discord.ui.TextInput(
+        label="ID ответственных через пробел", max_length=540, required=False
+    )
+
+    def __init__(self, view, task):
+        super().__init__(timeout=600)
+        self.view = view
+        self.mode.default = {"off": "выкл", "custom": "свои", "group": "группа"}[
+            task["reminder_mode"]
+        ]
+        self.group.default = str(task["reminder_group"] or "")
+        config = json.loads(task["reminder_config"] or "{}")
+        self.offsets.default = " ".join(map(str, config.get("offsets", [])))
+        self.channel.default = str(config.get("channel_id") or "")
+        self.users.default = " ".join(map(str, config.get("users", [])))
+
+    async def on_submit(self, interaction):
+        card = self.view
+        task = await card.admin_check(interaction)
+        mode = {"выкл": "off", "свои": "custom", "группа": "group"}.get(
+            str(self.mode).strip().lower()
+        )
+        group, channel = str(self.group).strip(), str(self.channel).strip()
+        times, users = str(self.offsets).split(), str(self.users).split()
+        values = [x for x in [group, channel, *times, *users] if x]
+        if mode is None or any(
+            not v.isascii() or not v.isdecimal() or not 0 < int(v) < 2**63 for v in values
+        ):
+            raise UserError("Выбери режим и введи числовые ID и интервалы.")
+        await interaction.response.defer(ephemeral=True)
+        if mode == "custom" and channel:
+            guild = card.bot.get_guild(card.guild_id)
+            actor = await guild.fetch_member(card.user_id)
+            destination(guild, int(channel), actor=actor)
+        config = {
+            "channel_id": int(channel) if channel else None,
+            "role_id": None,
+            "user_id": None,
+            "offsets": list(map(int, times)),
+            "users": list(map(int, users)),
+        }
+        await save_schedule(
+            card.bot.db,
+            card.user_id,
+            mode,
+            task_id=task["id"],
+            group_id=int(group) if group else None,
+            config=config,
         )
         await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
 

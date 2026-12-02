@@ -543,6 +543,8 @@ class Community:
             "JOIN events e ON e.id=f.event_id WHERE f.id=?",
             (feedback_id,),
         )
+        if entry and not entry["anonymous"] and not await self.member(guild, entry["user_id"]):
+            return "skipped"
         if not entry or entry["archived"] or entry["revision"] != version:
             return "skipped"
         embed = feedback_embed(entry["title"], entry, internal=internal)

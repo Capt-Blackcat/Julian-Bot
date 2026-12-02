@@ -7,7 +7,7 @@ import discord
 
 from .access import staff
 from .domain import TASK_STATE_LABELS, UserError, assignee_ids, task_stage
-from .ui import error_reply, escaped
+from .ui import error_reply, escaped, parse_deadline
 
 
 async def task_access(bot, task_id, user_id, guild_id):
@@ -72,8 +72,33 @@ class MemberTask(discord.ui.View):
         super().__init__(timeout=600)
         self.bot, self.guild_id, self.user_id, self.task_id = bot, guild_id, user_id, task_id
         self.revision = None
-        self.remove_item(self.edit_fields)
-        self.remove_item(self.advanced)
+        for item in self.admin_items:
+            self.remove_item(item)
+
+    @property
+    def admin_items(self):
+        return (
+            self.edit_fields,
+            self.links,
+            self.archive,
+            self.cancel,
+            self.clone,
+            self.notice,
+            self.reminders,
+            self.advanced,
+        )
+
+    async def admin_check(self, interaction):
+        task, admin = await self.check(interaction)
+        if not admin:
+            raise UserError("Действие недоступно.")
+        return task
+
+    async def load_task(self):
+        task, admin = await task_access(self.bot, self.task_id, self.user_id, self.guild_id)
+        if not admin:
+            raise UserError("Действие недоступно.")
+        return task
 
     async def check(self, interaction):
         if interaction.user.id != self.user_id or interaction.guild_id not in (None, self.guild_id):
@@ -83,7 +108,7 @@ class MemberTask(discord.ui.View):
     async def render(self):
         task, admin = await task_access(self.bot, self.task_id, self.user_id, self.guild_id)
         self.revision = task["revision"]
-        for item in (self.edit_fields, self.advanced):
+        for item in self.admin_items:
             if admin and item not in self.children:
                 self.add_item(item)
             elif not admin:
@@ -92,6 +117,8 @@ class MemberTask(discord.ui.View):
         info = [f"{TASK_STATE_LABELS[task_stage(task)]} · {due}", escaped(task["description"])]
         if admin or task["side"] == "MEM":
             info.insert(0, escaped(task["event_title"]))
+        if admin:
+            info.append("Ответственные · " + " ".join(f"<@{uid}>" for uid in assignee_ids(task)))
         if task["problem"]:
             info.append("⛔ " + escaped(task["problem"]))
         return discord.Embed(
@@ -148,6 +175,49 @@ class MemberTask(discord.ui.View):
             raise UserError("Действие недоступно.")
         await interaction.response.send_modal(EditTask(self, task))
 
+    @discord.ui.button(label="Связи", row=2)
+    async def links(self, interaction, button):
+        task = await self.admin_check(interaction)
+        await interaction.response.send_modal(EditLinks(self, task))
+
+    @discord.ui.button(label="В архив", row=2, style=discord.ButtonStyle.danger)
+    async def archive(self, interaction, button):
+        await self.admin_check(interaction)
+        await interaction.response.send_message(
+            f"Архивировать задачу #{self.task_id} с подзадачами?",
+            view=ConfirmTaskAction(self, "archive"),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Отменить", row=2)
+    async def cancel(self, interaction, button):
+        await self.admin_check(interaction)
+        await interaction.response.send_message(
+            f"Отменить задачу #{self.task_id}?",
+            view=ConfirmTaskAction(self, "cancel"),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Клонировать", row=2)
+    async def clone(self, interaction, button):
+        from .clone_ui import open_clone
+
+        await open_clone(interaction, self, "task")
+
+    @discord.ui.button(label="Уведомить", row=2)
+    async def notice(self, interaction, button):
+        from .deliveries import TaskNoticeDM
+
+        await self.admin_check(interaction)
+        await interaction.response.send_modal(TaskNoticeDM(self))
+
+    @discord.ui.button(label="Напоминания", row=3)
+    async def reminders(self, interaction, button):
+        from .task_reminders import ReminderDM
+
+        task = await self.admin_check(interaction)
+        await interaction.response.send_modal(ReminderDM(self, task))
+
     @discord.ui.button(label="Все действия", row=1)
     async def advanced(self, interaction, button):
         _, admin = await self.check(interaction)
@@ -194,22 +264,117 @@ class EditTask(discord.ui.Modal, title="Поля задачи"):
             required=False,
             style=discord.TextStyle.paragraph,
         )
+        from .ui import datetime_input
+
+        self.due = discord.ui.TextInput(
+            label="Дедлайн",
+            required=False,
+            max_length=40,
+            default=datetime_input(task["deadline"], view.bot.config.timezone)
+            if task["deadline"]
+            else None,
+        )
+        self.people = discord.ui.TextInput(
+            label="ID ответственных через пробел",
+            required=False,
+            max_length=540,
+            default=" ".join(map(str, assignee_ids(task))) or None,
+        )
         self.add_item(self.title_input)
         self.add_item(self.description)
+        self.add_item(self.due)
+        self.add_item(self.people)
 
     async def on_submit(self, interaction):
-        _, admin = await self.view.check(interaction)
-        if not admin:
-            raise UserError("Действие недоступно.")
+        from .deliveries import verified_member
+
+        task = await self.view.admin_check(interaction)
+        guild = self.view.bot.get_guild(self.view.guild_id)
+        raw = str(self.people).split()
+        if len(raw) > 25 or any(
+            not v.isascii() or not v.isdecimal() or not 0 < int(v) < 2**63 for v in raw
+        ):
+            raise UserError("Допустимы до 25 ID участников.")
+        people = sorted(set(map(int, raw)))
         await interaction.response.defer()
+        for uid in set(people) - set(assignee_ids(task)):
+            if not await verified_member(guild, uid):
+                raise UserError("Один из ответственных недоступен.")
+        due = parse_deadline(str(self.due), self.view.bot.config.timezone)
         await self.view.bot.planner.change_task(
             self.view.task_id,
             self.view.user_id,
             title=str(self.title_input),
             description=str(self.description),
+            deadline=due,
+            owner=people,
             expected=self.revision,
         )
         await interaction.edit_original_response(embed=await self.view.render(), view=self.view)
 
     async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class EditLinks(discord.ui.Modal, title="Связи задачи"):
+    def __init__(self, view, task):
+        super().__init__(timeout=600)
+        self.view, self.revision = view, task["revision"]
+        self.parent = discord.ui.TextInput(
+            label="ID родителя или пусто",
+            max_length=19,
+            required=False,
+            default=str(task["parent_id"] or ""),
+        )
+        self.dependency = discord.ui.TextInput(
+            label="ID зависимости или пусто",
+            max_length=19,
+            required=False,
+            default=str(task["depends_on"] or ""),
+        )
+        self.add_item(self.parent)
+        self.add_item(self.dependency)
+
+    async def on_submit(self, interaction):
+        await self.view.admin_check(interaction)
+        parent, dep = str(self.parent).strip(), str(self.dependency).strip()
+        for value in (parent, dep):
+            if value and (
+                not value.isascii() or not value.isdecimal() or not 0 < int(value) < 2**63
+            ):
+                raise UserError("Укажи ID задач числами.")
+        await interaction.response.defer()
+        await self.view.bot.planner.change_task(
+            self.view.task_id,
+            self.view.user_id,
+            parent=int(parent) if parent else None,
+            dependency=int(dep) if dep else None,
+            expected=self.revision,
+        )
+        await interaction.edit_original_response(embed=await self.view.render(), view=self.view)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class ConfirmTaskAction(discord.ui.View):
+    def __init__(self, card, action):
+        super().__init__(timeout=120)
+        self.card, self.action, self.revision = card, action, card.revision
+
+    @discord.ui.button(label="Подтвердить", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        card = self.card
+        await card.admin_check(interaction)
+        await interaction.response.defer()
+        if self.action == "archive":
+            await card.bot.planner.remove_task(card.task_id, card.user_id, expected=self.revision)
+        else:
+            await card.bot.planner.change_task(
+                card.task_id, card.user_id, state="canceled", expected=self.revision
+            )
+        await interaction.edit_original_response(content="Действие выполнено.", view=None)
+        self.stop()
+
+    async def on_error(self, interaction, error, item):
         await error_reply(interaction, error)

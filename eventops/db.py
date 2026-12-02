@@ -221,6 +221,14 @@ class Database:
             await self.conn.execute(
                 "UPDATE task_assignment_dm SET status='uncertain' WHERE status='sending'"
             )
+            for table in ("event_announcements", "reminder_deliveries"):
+                await self.conn.execute(
+                    f"UPDATE {table} SET status='uncertain' WHERE status='sending'"
+                )
+            await self.conn.execute(
+                "UPDATE profile_shares SET status='uncertain' WHERE id IN ("
+                "SELECT subject_id FROM jobs WHERE kind='share_own' AND status='uncertain')"
+            )
             await self.conn.commit()
         except BaseException:
             await self.close()
