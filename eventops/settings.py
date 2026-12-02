@@ -207,8 +207,11 @@ def install_setup(bot, org):
                 "Сохранить эти настройки?\n" + content, view=view, ephemeral=True
             )
         else:
+            from .feedback_setup import SettingsMenu
+
             await interaction.followup.send(
                 content + "\nВладелец меняет параметры этой командой. "
                 "Для публикации дайте Julian право управлять событиями.",
+                view=SettingsMenu(bot, interaction.user.id),
                 ephemeral=True,
             )

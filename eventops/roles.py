@@ -228,13 +228,15 @@ class RoleSync:
             event, candidates, _ = await self.completion_plan(event_id)
             return event, candidates
 
-    async def complete_with_attendance(self, event_id, actor, expected, absent, additional):
+    async def complete_with_attendance(
+        self, event_id, actor, expected, absent, additional, *, excused=()
+    ):
         async with self.lock:
             event, candidates, native = await self.completion_plan(event_id)
             if candidates != set(expected):
                 raise UserError("Список записи изменился. Открой /событие завершить ещё раз.")
             absent = set(absent)
-            if not absent <= candidates:
+            if not absent <= candidates or not set(excused) <= candidates or set(excused) & absent:
                 raise UserError("В списке отсутствующих есть участник вне списка записи.")
             if native:
                 # Save the last complete Discord snapshot before changing its status.
@@ -261,7 +263,13 @@ class RoleSync:
             elif not event["discord_id"] and event["state"] != "done":
                 await self.bot.planner.edit_event(event_id, actor, state="done")
             result = await self.attendance.close(
-                event_id, event["discord_id"], actor, candidates, absent, additional
+                event_id,
+                event["discord_id"],
+                actor,
+                candidates,
+                absent,
+                additional,
+                excused=excused,
             )
             self.requested = True
             return result

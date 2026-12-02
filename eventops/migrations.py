@@ -53,6 +53,86 @@ MIGRATIONS = {
             expires INTEGER NOT NULL
         )""",
     ),
+    30107: (
+        "ALTER TABLE achievements ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE instance ADD COLUMN rep_first INTEGER NOT NULL DEFAULT 14",
+        "ALTER TABLE instance ADD COLUMN rep_extra INTEGER NOT NULL DEFAULT 7",
+        "ALTER TABLE instance ADD COLUMN rep_max INTEGER NOT NULL DEFAULT 90",
+        "CREATE TABLE managed_roles(role_id INTEGER PRIMARY KEY)",
+        "ALTER TABLE attendance ADD COLUMN additional INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE characters ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+        """CREATE TABLE character_creations (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            created INTEGER NOT NULL DEFAULT (unixepoch()))""",
+        "CREATE INDEX character_daily_limit ON character_creations(user_id,day)",
+        """CREATE TABLE contribution_types (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+            emoji TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
+            legacy_key TEXT UNIQUE
+        )""",
+        "CREATE UNIQUE INDEX contribution_names ON contribution_types(name_key) WHERE archived=0",
+        """CREATE TABLE contribution_grants (
+            event_id INTEGER NOT NULL REFERENCES events(id),
+            user_id INTEGER NOT NULL,
+            type_id INTEGER NOT NULL REFERENCES contribution_types(id),
+            actor_id INTEGER NOT NULL,
+            PRIMARY KEY(event_id,user_id,type_id)
+        )""",
+        "CREATE INDEX contributions_by_user ON contribution_grants(user_id,event_id)",
+        """CREATE TABLE profile_presets (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            name_key TEXT NOT NULL,
+            layout TEXT NOT NULL,
+            UNIQUE(user_id,name_key)
+        )""",
+        """CREATE TABLE profile_shares (
+            id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER NOT NULL,
+            day TEXT NOT NULL, card_id INTEGER NOT NULL REFERENCES public_cards(id),
+            status TEXT NOT NULL DEFAULT 'queued'
+        )""",
+        "CREATE INDEX profile_shares_quota ON profile_shares(user_id,day,kind,target)",
+    ),
+    30200: (
+        "ALTER TABLE public_cards ADD COLUMN channel_id INTEGER",
+        """CREATE TABLE feedback_template (
+            id INTEGER PRIMARY KEY CHECK(id=1), channel INTEGER NOT NULL,
+            history INTEGER, tag INTEGER, topic TEXT, anonymous INTEGER NOT NULL,
+            comment_required INTEGER NOT NULL
+        )""",
+        "ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE instance ADD COLUMN undo_days INTEGER NOT NULL DEFAULT 30 "
+        "CHECK(undo_days BETWEEN 1 AND 90)",
+        "ALTER TABLE instance ADD COLUMN audit_days INTEGER NOT NULL DEFAULT 90 "
+        "CHECK(audit_days BETWEEN 30 AND 365)",
+        "ALTER TABLE instance ADD COLUMN feedback_days INTEGER NOT NULL DEFAULT 30 "
+        "CHECK(feedback_days BETWEEN 1 AND 90)",
+        """CREATE TABLE undone (
+            original_id INTEGER PRIMARY KEY,
+            actor_id INTEGER NOT NULL,
+            reverted INTEGER NOT NULL DEFAULT (unixepoch()),
+            reason TEXT NOT NULL
+        )""",
+        "ALTER TABLE feedback ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE feedback ADD COLUMN message_id INTEGER",
+        "ALTER TABLE feedback ADD COLUMN posted_version INTEGER NOT NULL DEFAULT 0",
+        "CREATE INDEX changes_actor ON changes(guild_id,actor_id,created,id)",
+        "CREATE INDEX changes_date ON changes(guild_id,created,id)",
+        """CREATE TABLE feedback_config (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id),
+            channel INTEGER NOT NULL,
+            history INTEGER,
+            tag INTEGER,
+            anonymous INTEGER NOT NULL DEFAULT 1,
+            comment_required INTEGER NOT NULL DEFAULT 0,
+            approved_by INTEGER NOT NULL,
+            topic TEXT
+        )""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

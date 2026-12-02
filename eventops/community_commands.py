@@ -10,7 +10,6 @@ from .community_ui import (
     ReputationView,
     open_attendance,
     require_staff,
-    share_profile,
 )
 from .domain import UserError
 from .profiles import (
@@ -103,7 +102,7 @@ def install_community_commands(bot, event, service):
         )
         await interaction.followup.send("Настройки сообщества сохранены.", ephemeral=True)
 
-    @service.command(name="правка_статы", description="Вручную учесть или скрыть участие в анкете")
+    @service.command(name="правка_статы", description="Вручную учесть или скрыть участие в профиле")
     @app_commands.choices(роль=credits)
     async def edit_stats(
         interaction: discord.Interaction,
@@ -157,7 +156,7 @@ def install_community_commands(bot, event, service):
             "Отметка исправлена, репутация пересчитана.", ephemeral=True
         )
 
-    @profile.command(name="показать", description="Моя анкета или публичная репутация участника")
+    @profile.command(name="показать", description="Мой профиль или публичная репутация участника")
     async def show(interaction: discord.Interaction, участник: discord.Member | None = None):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -168,35 +167,62 @@ def install_community_commands(bot, event, service):
                 title="Репутация участника",
                 description=(
                     f"<@{участник.id}>\n{reputation_text(row)}\n\n"
-                    "Полную анкету можно запросить через /профиль запросить."
+                    "Полную профиль можно запросить через /профиль запросить."
                 ),
                 color=0xA878FF,
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
-        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+        from .profile_layout import select_fields
+
+        snapshot = select_fields(await bot.community.profiles.snapshot(interaction.user.id), [])
         await ProfileView(bot, interaction.user.id, snapshot).open(interaction)
 
-    @profile.command(name="группы", description="Выбрать группы, видимые в списке событий анкеты")
+    @profile.command(name="группы", description="Выбрать группы, видимые в списке событий профиля")
     async def profile_groups(interaction: discord.Interaction):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await ProfileGroups(bot, interaction.user.id).open(interaction)
 
-    @profile.command(name="персонаж", description="Добавить персонажа или обновить запись по имени")
+    @profile.command(name="персонаж", description="Создать персонажа с именем и тотемом")
     async def character(
         interaction: discord.Interaction,
         имя: app_commands.Range[str, 1, NAME_LIMIT],
         тотем: app_commands.Range[str, 1, 64],
-        история: app_commands.Range[str, 0, STORY_LIMIT] = "",
+        слово: app_commands.Range[str, 0, STORY_LIMIT] = "",
     ):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         emoji = checked_emoji(тотем, interaction.guild)
-        await bot.community.profiles.character(interaction.user.id, имя, emoji, история)
-        await interaction.followup.send("Персонаж в анкете.", ephemeral=True)
+        await bot.community.profiles.character(interaction.user.id, имя, emoji, слово)
+        await interaction.followup.send("Персонаж в профиле.", ephemeral=True)
 
-    @profile.command(name="убрать_персонажа", description="Удалить своего персонажа из анкеты")
+    characters = app_commands.Group(name="персонажи", description="Мои персонажи")
+    characters.command(name="создать", description="Создать персонажа с именем и словом")(
+        character.callback
+    )
+
+    @characters.command(name="список", description="Открыть список своих персонажей")
+    async def character_list(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+        snapshot["layout"] = ["characters"]
+        await ProfileView(bot, interaction.user.id, snapshot).open(interaction)
+
+    @characters.command(name="изменить", description="Отредактировать своего персонажа")
+    async def edit_character(
+        interaction: discord.Interaction, персонаж: str, имя: str, тотем: str, слово: str = ""
+    ):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        emoji = checked_emoji(тотем, interaction.guild)
+        await bot.community.profiles.character(
+            interaction.user.id, имя, emoji, слово, edit=персонаж
+        )
+        await interaction.followup.send("Персонаж обновлён.", ephemeral=True)
+
+    @profile.command(name="убрать_персонажа", description="Удалить своего персонажа из профиля")
     async def delete_character(
         interaction: discord.Interaction,
         имя: app_commands.Range[str, 1, NAME_LIMIT],
@@ -204,24 +230,10 @@ def install_community_commands(bot, event, service):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         await bot.community.profiles.remove_character(interaction.user.id, имя)
-        await interaction.followup.send("Персонаж убран из анкеты.", ephemeral=True)
-
-    @profile.command(name="опубликовать", description="Показать свою анкету в этом канале")
-    async def publish(interaction: discord.Interaction):
-        require_home(bot, interaction)
-        if not postable_channel(interaction.channel, interaction.user, sending=True):
-            raise UserError("Открой команду в текстовом канале или ветке, где ты можешь писать.")
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
-        card = await bot.community.profiles.make_public_card(snapshot)
-        try:
-            await share_profile(bot.community, interaction.channel, card)
-        except discord.Forbidden as exc:
-            raise UserError("Julian не может отправлять анкеты в этот канал.") from exc
-        await interaction.followup.send("Анкета опубликована здесь.", ephemeral=True)
+        await interaction.followup.send("Персонаж убран из профиля.", ephemeral=True)
 
     @profile.command(
-        name="запросить", description="Спросить разрешение показать чужую анкету здесь"
+        name="запросить", description="Спросить разрешение показать чужую профиль здесь"
     )
     async def request_profile(interaction: discord.Interaction, участник: discord.Member):
         require_home(bot, interaction)
@@ -236,7 +248,7 @@ def install_community_commands(bot, event, service):
             interaction.user.id, участник.id, interaction.channel_id
         )
         await interaction.followup.send(
-            "Запрос в очереди на отправку в ЛС. Анкета появится здесь после согласия.",
+            "Запрос в очереди на отправку в ЛС. Профиль появится здесь после согласия.",
             ephemeral=True,
         )
 
@@ -252,14 +264,14 @@ def install_community_commands(bot, event, service):
         await bot.community.profiles.star(участник.id, interaction.user.id, подпись)
         await interaction.followup.send("⭐ Звёздочка отправлена.", ephemeral=True)
 
-    @profile.command(name="помощь", description="Что можно делать с анкетами участников")
+    @profile.command(name="помощь", description="Работа с профилями участников")
     async def profile_help(interaction: discord.Interaction):
         require_home(bot, interaction)
         await interaction.response.send_message(
-            "**/профиль показать** — моя анкета и вкладки. С указанием участника — его репутация.\n"
-            "**/профиль персонаж** и **/профиль группы** — настроить анкету.\n"
-            "**/профиль опубликовать** — показать свою анкету в этом канале. "
-            "**/профиль запросить** — попросить разрешение показать чужую.\n"
+            "**/профиль показать** — профиль или репутация выбранного участника.\n"
+            "**/профиль персонаж** и **/профиль группы** — настроить профиль.\n"
+            "**/профиль поделиться** — отправить выбранные разделы после подтверждения. "
+            "**/профиль запросить** — попросить разрешение показать чужой профиль.\n"
             "**/профиль звезда** — подарить звёздочку с подписью, раз в день.\n"
             "Отметки о явке, назначения задач и приглашения к отзыву приходят в ЛС.",
             ephemeral=True,
@@ -291,7 +303,7 @@ def install_community_commands(bot, event, service):
         require_human(участник)
         await interaction.response.defer(ephemeral=True)
         await bot.community.profiles.grant(название, участник.id, interaction.user.id)
-        await interaction.followup.send("Ачивка в анкете участника.", ephemeral=True)
+        await interaction.followup.send("Ачивка в профиле участника.", ephemeral=True)
 
     @grant.autocomplete("название")
     async def achievement_names(interaction, current):
@@ -302,7 +314,7 @@ def install_community_commands(bot, event, service):
             return []
         rows = await bot.db.rows(
             "SELECT name,emoji FROM achievements "
-            "WHERE instr(name_key,?)>0 ORDER BY name_key LIMIT 25",
+            "WHERE archived=0 AND instr(name_key,?)>0 ORDER BY name_key LIMIT 25",
             (current.casefold().strip(),),
         )
         return [
@@ -310,5 +322,23 @@ def install_community_commands(bot, event, service):
             for row in rows
         ]
 
-    for group in (profile, reputation, achievement):
+    characters.command(name="удалить", description="Удалить своего персонажа")(
+        delete_character.callback
+    )
+    from .players import install_profile_constructor
+
+    install_profile_constructor(bot, profile)
+
+    @bot.tree.command(name="ачивки", description="Мои ачивки и звёзды")
+    async def my_achievements(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        from .profile_layout import select_fields
+
+        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+        await ProfileView(
+            bot, interaction.user.id, select_fields(snapshot, [("ачивки", []), ("звёзды", [])])
+        ).open(interaction)
+
+    for group in (profile, reputation, achievement, characters):
         bot.tree.add_command(group)

@@ -6,7 +6,7 @@ from unicodedata import category
 
 from .attendance import DAY
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, group_key, require_event
+from .domain import UserError, clean_entry, fetch_one, group_key, record_change, require_event
 
 CONTRIBUTIONS = {
     "player": "Участник",
@@ -48,6 +48,7 @@ STAT_EVENTS = """
 WITH activity(event_id,kind) AS (
     SELECT event_id,'player' FROM attendance WHERE user_id=:user AND status='present'
     UNION SELECT event_id,kind FROM event_credits WHERE user_id=:user
+    UNION SELECT event_id,'type:' || type_id FROM contribution_grants WHERE user_id=:user
     UNION SELECT a.event_id,'organizer' FROM event_assignees a JOIN events linked
         ON linked.id=a.event_id LEFT JOIN event_closures c ON c.event_id=a.event_id
     WHERE a.user_id=:user AND (linked.discord_id IS NULL OR c.closed_at IS NOT NULL OR EXISTS (
@@ -90,7 +91,11 @@ class Profiles:
         chosen = set(json.loads(preference["group_ids"])) if preference else None
         events = {}
         group_map = {}
-        counts = dict.fromkeys(CONTRIBUTIONS, 0)
+        types = await self.db.rows("SELECT id,name,emoji FROM contribution_types")
+        labels = CONTRIBUTIONS | {
+            f"type:{t['id']}": f"{t['emoji']} {t['name']}".strip() for t in types
+        }
+        counts = dict.fromkeys(labels, 0)
         for row in activities:
             entry = events.setdefault(
                 row["id"], {k: row[k] for k in ("id", "title", "starts")} | {"roles": []}
@@ -98,7 +103,7 @@ class Profiles:
             entry["roles"].append(row["kind"])
             entry["groups"] = json.loads(row["groups"])
             group_map.update((g["id"], g["name"]) for g in entry["groups"])
-            counts[row["kind"]] += 1
+            counts[row["kind"]] = counts.get(row["kind"], 0) + 1
         if chosen is not None:
             events = {
                 eid: event
@@ -108,17 +113,17 @@ class Profiles:
             for event in events.values():
                 event["groups"] = [g for g in event["groups"] if g["id"] in chosen]
         characters = await self.db.rows(
-            "SELECT name,emoji,story FROM characters WHERE user_id=? ORDER BY id",
+            "SELECT id,name,emoji,story FROM characters WHERE user_id=? ORDER BY id",
             (user_id,),
         )
         achievements = await self.db.rows(
-            "SELECT a.name,a.emoji,g.actor_id,g.granted_at FROM achievement_grants g "
+            "SELECT a.id,a.name,a.emoji,g.actor_id,g.granted_at FROM achievement_grants g "
             "JOIN achievements a ON a.id=g.achievement_id "
             "WHERE g.user_id=? ORDER BY g.granted_at DESC,a.id DESC",
             (user_id,),
         )
         kudos = await self.db.rows(
-            "SELECT author_id,message,day FROM kudos WHERE user_id=? "
+            "SELECT author_id,author_id AS id,message,day FROM kudos WHERE user_id=? "
             "ORDER BY created DESC,author_id",
             (user_id,),
         )
@@ -126,6 +131,7 @@ class Profiles:
             "user_id": user_id,
             "reputation": await self.attendance.reputation(user_id),
             "counts": counts,
+            "labels": labels,
             "events": list(events.values()),
             "all_groups": sorted(group_map.items(), key=lambda item: item[1].casefold()),
             "chosen": sorted(chosen) if chosen is not None else None,
@@ -150,39 +156,88 @@ class Profiles:
     async def show_all_groups(self, user_id):
         await self.db.write("DELETE FROM preferences WHERE user_id=?", (user_id,))
 
-    async def character(self, user_id, name, emoji, story):
+    async def character(self, user_id, name, emoji, story, *, edit=None, actor=None):
         name = clean_entry(name, NAME_LIMIT, "Имя персонажа")
-        story = clean_entry(story, STORY_LIMIT, "История", optional=True)
+        story = clean_entry(story, STORY_LIMIT, "Слово", optional=True)
+        if not emoji or len(emoji) > 64:
+            raise UserError("Укажи тотем персонажа.")
+        key = group_key(name)
+        day = datetime.now(self.timezone).date().isoformat()
+        actor = user_id if actor is None else actor
         async with self.db.transaction() as conn:
-            count = await fetch_one(
+            before = (
+                await fetch_one(
+                    conn,
+                    "SELECT * FROM characters WHERE user_id=? AND name_key=?",
+                    (user_id, group_key(edit)),
+                )
+                if edit
+                else None
+            )
+            if edit and not before:
+                raise UserError("Персонаж с таким именем не найден.")
+            duplicate = await fetch_one(
+                conn, "SELECT id FROM characters WHERE user_id=? AND name_key=?", (user_id, key)
+            )
+            if duplicate and (not before or duplicate["id"] != before["id"]):
+                raise UserError("У тебя уже есть персонаж с таким именем.")
+            values = (name, key, emoji, story)
+            if before:
+                char_id = before["id"]
+                await conn.execute(
+                    "UPDATE characters SET name=?,name_key=?,emoji=?,story=?,"
+                    "revision=revision+1 WHERE id=?",
+                    (*values, char_id),
+                )
+                category = "edit"
+            else:
+                count = await fetch_one(
+                    conn,
+                    "SELECT count(*) AS n FROM character_creations WHERE user_id=? AND day=?",
+                    (user_id, day),
+                )
+                if count["n"] >= 2:
+                    raise UserError("Можно создать до двух персонажей за сутки.")
+                row = await conn.execute(
+                    "INSERT INTO characters(user_id,name,name_key,emoji,story) VALUES(?,?,?,?,?)",
+                    (user_id, *values),
+                )
+                char_id = row.lastrowid
+                await conn.execute(
+                    "INSERT INTO character_creations(user_id,day) VALUES(?,?)", (user_id, day)
+                )
+                category = "create"
+            await record_change(
                 conn,
-                "SELECT count(*) AS total FROM characters WHERE user_id=?",
-                (user_id,),
+                actor,
+                category,
+                "character." + category,
+                "character",
+                char_id,
+                {"user_id": user_id, "before": before, "name": name},
             )
-            key = group_key(name)
-            existing = await fetch_one(
-                conn,
-                "SELECT 1 FROM characters WHERE user_id=? AND name_key=?",
-                (user_id, key),
-            )
-            if count["total"] >= 12 and not existing:
-                raise UserError("В анкете помещается 12 персонажей.")
-            await conn.execute(
-                "INSERT INTO characters(user_id,name,name_key,emoji,story) "
-                "VALUES(?,?,?,?,?) "
-                "ON CONFLICT(user_id,name_key) DO UPDATE SET name=excluded.name,"
-                "emoji=excluded.emoji,story=excluded.story",
-                (user_id, name, key, emoji, story),
-            )
+            return char_id
 
-    async def remove_character(self, user_id, name):
+    async def remove_character(self, user_id, name, *, actor=None, reason=None):
+        reason = clean_entry(reason or "", 240, "Причина", optional=actor is None)
         async with self.db.transaction() as conn:
-            cur = await conn.execute(
-                "DELETE FROM characters WHERE user_id=? AND name_key=?",
+            before = await fetch_one(
+                conn,
+                "SELECT * FROM characters WHERE user_id=? AND name_key=?",
                 (user_id, group_key(name)),
             )
-            if not cur.rowcount:
+            if not before:
                 raise UserError("Персонаж с таким именем не найден.")
+            await conn.execute("DELETE FROM characters WHERE id=?", (before["id"],))
+            await record_change(
+                conn,
+                user_id if actor is None else actor,
+                "delete",
+                "character.delete",
+                "character",
+                before["id"],
+                {"user_id": user_id, "before": before, "reason": reason},
+            )
 
     async def event_credit(self, event_id, user_id, kind, actor, *, present):
         if kind not in CONTRIBUTIONS or kind == "player":
@@ -206,6 +261,77 @@ class Profiles:
                     (event_id, user_id, kind),
                 )
 
+    async def set_contribution_type(self, name, emoji, actor, *, type_id=None, archived=False):
+        name = clean_entry(name, 60, "Тип вклада")
+        async with self.db.transaction() as conn:
+            before = (
+                await fetch_one(conn, "SELECT * FROM contribution_types WHERE id=?", (type_id,))
+                if type_id
+                else None
+            )
+            if type_id and (not before or before["archived"]):
+                raise UserError("Тип вклада недоступен.")
+            key = group_key(name)
+            if not archived and await fetch_one(
+                conn,
+                "SELECT 1 FROM contribution_types WHERE name_key=? AND archived=0 AND id IS NOT ?",
+                (key, type_id),
+            ):
+                raise UserError("Такой тип уже существует.")
+            if before:
+                await conn.execute(
+                    "UPDATE contribution_types SET name=?,name_key=?,emoji=?,archived=? WHERE id=?",
+                    (name, key, emoji, int(archived), type_id),
+                )
+            else:
+                cursor = await conn.execute(
+                    "INSERT INTO contribution_types(name,name_key,emoji) VALUES(?,?,?)",
+                    (name, key, emoji),
+                )
+                type_id = cursor.lastrowid
+            category = "delete" if archived else "edit" if before else "create"
+            await record_change(
+                conn,
+                actor,
+                category,
+                "contribution." + category,
+                "contribution",
+                type_id,
+                {"before": before, "name": name},
+            )
+            return type_id
+
+    async def set_contribution(self, event_id, user_id, type_id, actor, *, present):
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            if event["state"] != "done" or event["side"] != "MEM":
+                raise UserError("Для профиля нужно завершённое событие MEM.")
+            kind = await fetch_one(
+                conn, "SELECT id FROM contribution_types WHERE id=? AND archived=0", (type_id,)
+            )
+            if not kind:
+                raise UserError("Тип вклада недоступен.")
+            if present:
+                cursor = await conn.execute(
+                    "INSERT OR IGNORE INTO contribution_grants VALUES(?,?,?,?)",
+                    (event_id, user_id, type_id, actor),
+                )
+            else:
+                cursor = await conn.execute(
+                    "DELETE FROM contribution_grants WHERE event_id=? AND user_id=? AND type_id=?",
+                    (event_id, user_id, type_id),
+                )
+            if cursor.rowcount:
+                await record_change(
+                    conn,
+                    actor,
+                    "assign",
+                    "contribution.grant",
+                    "member",
+                    user_id,
+                    {"event_id": event_id, "type_id": type_id, "present": present},
+                )
+
     async def correct_stat(self, event_id, user_id, kind, actor, included, reason):
         if kind not in CONTRIBUTIONS:
             raise UserError("Неизвестный тип вклада.")
@@ -221,23 +347,65 @@ class Profiles:
                 "SET included=excluded.included,actor_id=excluded.actor_id,reason=excluded.reason",
                 (event_id, user_id, kind, int(included), actor, reason),
             )
+            await record_change(
+                conn,
+                actor,
+                "edit",
+                "statistics.correct",
+                "member",
+                user_id,
+                {"event_id": event_id, "kind": kind, "included": included, "reason": reason},
+            )
 
-    async def achievement(self, name, emoji, actor):
+    async def achievement(self, name, emoji, actor, *, achievement_id=None, archived=False):
         name = clean_entry(name, ACHIEVEMENT_LIMIT, "Название")
         async with self.db.transaction() as conn:
-            cur = await conn.execute(
-                "INSERT OR IGNORE INTO achievements(name,name_key,emoji,created_by) "
-                "VALUES(?,?,?,?)",
-                (name, group_key(name), emoji, actor),
+            old = (
+                await fetch_one(
+                    conn, "SELECT * FROM achievements WHERE id=? AND archived=0", (achievement_id,)
+                )
+                if achievement_id
+                else None
             )
-            if not cur.rowcount:
-                raise UserError("Достижение с таким названием уже есть.")
-            return cur.lastrowid
+            if achievement_id and not old:
+                raise UserError("Ачивка недоступна.")
+            key = group_key(name)
+            if await fetch_one(
+                conn,
+                "SELECT id FROM achievements WHERE name_key=? AND id IS NOT ?",
+                (key, achievement_id),
+            ):
+                raise UserError("Ачивка с таким названием уже есть.")
+            if old:
+                await conn.execute(
+                    "UPDATE achievements SET name=?,name_key=?,emoji=?,archived=? WHERE id=?",
+                    (name, key, emoji, int(archived), achievement_id),
+                )
+                category = "delete" if archived else "edit"
+            else:
+                cursor = await conn.execute(
+                    "INSERT INTO achievements(name,name_key,emoji,created_by) VALUES(?,?,?,?)",
+                    (name, key, emoji, actor),
+                )
+                achievement_id = cursor.lastrowid
+                category = "create"
+            await record_change(
+                conn,
+                actor,
+                category,
+                "achievement." + category,
+                "achievement",
+                achievement_id,
+                {"before": old, "name": name},
+            )
+            return achievement_id
 
     async def grant(self, name, user_id, actor):
         async with self.db.transaction() as conn:
             row = await fetch_one(
-                conn, "SELECT * FROM achievements WHERE name_key=?", (group_key(name),)
+                conn,
+                "SELECT * FROM achievements WHERE name_key=? AND archived=0",
+                (group_key(name),),
             )
             if not row:
                 raise UserError("Сначала создай достижение через /ачивка создать.")
@@ -257,6 +425,30 @@ class Profiles:
                 name=row["name"],
                 emoji=row["emoji"],
                 actor=actor,
+            )
+
+    async def revoke_achievement(self, achievement_id, user_id, actor, reason):
+        reason = clean_entry(reason, 240, "Причина")
+        async with self.db.transaction() as conn:
+            old = await fetch_one(
+                conn,
+                "SELECT * FROM achievement_grants WHERE achievement_id=? AND user_id=?",
+                (achievement_id, user_id),
+            )
+            if not old:
+                raise UserError("У участника нет этой ачивки.")
+            await conn.execute(
+                "DELETE FROM achievement_grants WHERE achievement_id=? AND user_id=?",
+                (achievement_id, user_id),
+            )
+            await record_change(
+                conn,
+                actor,
+                "assign",
+                "achievement.revoke",
+                "member",
+                user_id,
+                {"achievement_id": achievement_id, "reason": reason},
             )
 
     async def star(self, user_id, author, message, *, now=None):

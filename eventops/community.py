@@ -143,7 +143,8 @@ class Community:
             ),
         )
         await self.db.write(
-            "UPDATE jobs SET retry_at=0 WHERE status='queued' "
+            "UPDATE jobs SET retry_at=0,attempts=0,status='queued' "
+            "WHERE status IN ('queued','blocked') "
             "AND kind IN ('review_setup','review_dm','review_log','review_post')"
         )
 
@@ -201,36 +202,67 @@ class Community:
             except discord.HTTPException as exc:
                 log.warning("Could not update restriction role for %s: %s", row["user_id"], exc)
 
-    async def feedback(self, event_id, user_id, anonymous, ratings, comment):
-        if len(ratings) != len(FEEDBACK_LABELS) or any(rate not in range(1, 6) for rate in ratings):
+    async def feedback(self, event_id, user_id, anonymous, ratings, comment, *, revision=None):
+        if len(ratings) != len(FEEDBACK_LABELS) or any(
+            type(rate) is not int or rate not in range(1, 6) for rate in ratings
+        ):
             raise UserError("Все пять оценок должны быть от 1 до 5.")
         comment = clean_entry(comment, REVIEW_COMMENT_LIMIT, "Комментарий", optional=True)
         async with self.db.transaction() as conn:
             valid = await fetch_one(
                 conn,
-                "SELECT c.feedback_thread FROM event_closures c "
+                "SELECT c.feedback_thread,c.closed_at,i.feedback_days,"
+                "coalesce(f.comment_required,0) AS required FROM event_closures c "
+                "JOIN instance i ON i.id=1 LEFT JOIN feedback_config f ON f.event_id=c.event_id "
                 "WHERE c.event_id=? AND EXISTS(SELECT 1 FROM attendance a "
                 "WHERE a.event_id=c.event_id AND a.user_id=? AND a.status='present')",
                 (event_id, user_id),
             )
             if not valid or not valid["feedback_thread"]:
                 raise UserError("Форма доступна только участникам этого события.")
-            cur = await conn.execute(
-                "INSERT OR IGNORE INTO feedback"
-                "(event_id,user_id,anonymous,ratings,comment) VALUES(?,?,?,?,?)",
-                (event_id, user_id, int(anonymous), json.dumps(ratings), comment),
+            if (
+                not valid["closed_at"]
+                or valid["closed_at"] + valid["feedback_days"] * 86400 <= time.time()
+            ):
+                raise UserError("Срок приёма отзывов истёк.")
+            if valid["required"] and not comment:
+                raise UserError("Добавь комментарий.")
+            old = await fetch_one(
+                conn, "SELECT * FROM feedback WHERE event_id=? AND user_id=?", (event_id, user_id)
             )
-            if not cur.rowcount:
+            if old and revision is None:
                 raise UserError("Твой отзыв об этом событии уже принят.")
-            await enqueue(conn, f"review-log:{cur.lastrowid}", "review_log", cur.lastrowid, user_id)
+            if revision is not None and (not old or old["revision"] != revision):
+                raise UserError("Отзыв изменился. Открой свежую форму.")
+            values = (int(anonymous), json.dumps(ratings), comment)
+            if old:
+                if values == (old["anonymous"], old["ratings"], old["comment"]):
+                    return
+                feedback_id, version = old["id"], revision + 1
+                await conn.execute(
+                    "UPDATE feedback SET anonymous=?,ratings=?,comment=?,revision=? WHERE id=?",
+                    (*values, version, feedback_id),
+                )
+                previous = {k: old[k] for k in ("anonymous", "ratings", "comment")}
+                key = f"review-log:{feedback_id}:{version}"
+            else:
+                cur = await conn.execute(
+                    "INSERT INTO feedback(event_id,user_id,anonymous,ratings,comment) "
+                    "VALUES(?,?,?,?,?)",
+                    (event_id, user_id, *values),
+                )
+                feedback_id, version, previous = cur.lastrowid, 1, None
+                key = f"review-log:{feedback_id}"
+            await enqueue(
+                conn, key, "review_log", feedback_id, user_id, version=version, before=previous
+            )
 
     async def review_info(self, event_id):
         return await self.db.one(
             "SELECT c.*,(SELECT count(*) FROM feedback f "
             "WHERE f.event_id=c.event_id) AS count, "
-            "(SELECT count(*) FROM feedback f JOIN jobs p "
-            "ON p.key='review-post:' || f.id WHERE f.event_id=c.event_id "
-            "AND p.status='sent') AS posted, "
+            "(SELECT count(*) FROM feedback f WHERE f.event_id=c.event_id "
+            "AND f.posted_version>0) AS posted, "
             "(SELECT count(*) FROM jobs j WHERE j.subject_id=c.event_id "
             "AND j.kind='review_dm' AND j.status='sent') AS invited, "
             "(SELECT count(*) FROM jobs j WHERE j.subject_id=c.event_id "
@@ -315,7 +347,8 @@ class Community:
         for job in jobs:
             async with self.db.transaction() as conn:
                 cur = await conn.execute(
-                    "UPDATE jobs SET status='sending' WHERE id=? AND status='queued'",
+                    "UPDATE jobs SET status='sending',attempts=attempts+1 "
+                    "WHERE id=? AND status='queued'",
                     (job["id"],),
                 )
                 if not cur.rowcount:
@@ -324,22 +357,35 @@ class Community:
             try:
                 status = await self.deliver(guild, job) or "sent"
             except DeliveryDelay:
-                status, retry_at = "queued", now + 120
+                attempts = job.get("attempts", 0)
+                status, retry_at = (
+                    ("queued", now + 120 * 2**attempts) if attempts < 5 else ("blocked", 0)
+                )
             except discord.HTTPException as exc:
                 known = exc.status in (400, 403, 404) and job["kind"] in (
                     "review_setup",
                     "review_log",
                     "review_post",
                 )
-                status, retry_at = ("queued", now + 300) if known else ("uncertain", 0)
+                if known:
+                    attempts = job.get("attempts", 0)
+                    status, retry_at = (
+                        ("queued", now + 300 * 2**attempts) if attempts < 5 else ("blocked", 0)
+                    )
+                else:
+                    status, retry_at = "uncertain", 0
                 log.warning("Delivery %s (%s): %s", job["id"], job["kind"], exc)
             except Exception:
                 status = "uncertain"
                 log.exception("Delivery %s failed (%s)", job["id"], job["kind"])
-            await self.db.write(
-                "UPDATE jobs SET status=?,retry_at=? WHERE id=?",
-                (status, retry_at, job["id"]),
-            )
+            async with self.db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE jobs SET status=?,retry_at=? WHERE id=?", (status, retry_at, job["id"])
+                )
+                if job["kind"] == "share_own":
+                    await conn.execute(
+                        "UPDATE profile_shares SET status=? WHERE id=?", (status, job["subject_id"])
+                    )
 
     async def deliver(self, guild, job):
         kind, subject = job["kind"], job["subject_id"]
@@ -347,9 +393,31 @@ class Community:
         if kind == "review_setup":
             return await self.open_discussion(guild, subject)
         if kind in ("review_log", "review_post"):
-            return await self.post_feedback(guild, subject, internal=kind == "review_log")
+            return await self.post_feedback(
+                guild, subject, internal=kind == "review_log", data=data
+            )
         if kind == "roll_call":
             return await self.notify_staff(guild, subject)
+        if kind == "share_own":
+            from .community_ui import share_profile
+
+            share = await self.db.one("SELECT * FROM profile_shares WHERE id=?", (subject,))
+            actor = await self.member(guild, job["user_id"])
+            if not share or not actor:
+                return "skipped"
+            if share["kind"] == "dm":
+                target = await self.member(guild, share["target"])
+            else:
+                target = guild.get_channel_or_thread(share["target"])
+                if not postable_channel(target, actor, sending=True):
+                    return "denied"
+            if not target:
+                return "skipped"
+            try:
+                await share_profile(self, target, share["card_id"])
+            except (discord.Forbidden, discord.NotFound):
+                return "denied"
+            return "sent"
         if kind == "share":
             from .community_ui import share_profile
 
@@ -387,23 +455,51 @@ class Community:
         closure = await self.review_info(event_id)
         if not closure or not closure["closed_at"] or closure["feedback_thread"]:
             return "skipped"
+        if closure["recorded_at"] is None:
+            raise DeliveryDelay
         event = await self.bot.planner.event(event_id)
         if not event or event["state"] != "done" or event["side"] != "MEM":
             return "skipped"
+        custom = await self.db.one("SELECT * FROM feedback_config WHERE event_id=?", (event_id,))
+        if not custom:
+            template = await self.db.one("SELECT * FROM feedback_template WHERE id=1")
+            if template:
+                async with self.db.transaction() as conn:
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO feedback_config(event_id,channel,history,tag,"
+                        "anonymous,comment_required,approved_by,topic) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            event_id,
+                            template["channel"],
+                            template["history"],
+                            template["tag"],
+                            template["anonymous"],
+                            template["comment_required"],
+                            closure["recorded_by"],
+                            template["topic"],
+                        ),
+                    )
+                custom = await self.db.one(
+                    "SELECT * FROM feedback_config WHERE event_id=?", (event_id,)
+                )
         settings = await self.settings()
-        if not settings:
+        if not custom and not settings:
             raise DeliveryDelay
-        channel = guild.get_channel(settings["feedback_channel"])
-        history = guild.get_channel(settings["feedback_log"])
-        if not private_log(guild, history, self.bot.config.organizer_role_id):
+        public = custom["channel"] if custom else settings["feedback_channel"]
+        private = custom["history"] if custom else settings["feedback_log"]
+        tag_id = custom["tag"] if custom else settings["forum_tag"]
+        channel = guild.get_channel(public)
+        if private and not private_log(
+            guild, guild.get_channel(private), self.bot.config.organizer_role_id
+        ):
             raise DeliveryDelay
-        name = event["title"][:100]
+        if not private and not await self.feedback_moderator(guild, closure, custom):
+            raise DeliveryDelay
+        name = (custom["topic"] if custom and custom["topic"] else event["title"])[:100]
         intro = "Отзывы об ивенте. Julian добавит ответы из личной формы."
         if isinstance(channel, discord.ForumChannel):
             try:
-                tag = forum_tag(
-                    channel, str(settings["forum_tag"]) if settings["forum_tag"] else None
-                )
+                tag = forum_tag(channel, str(tag_id) if tag_id else None)
             except UserError as exc:
                 raise DeliveryDelay from exc
             info = await channel.create_thread(
@@ -430,33 +526,76 @@ class Community:
                 (event_id,),
             )
 
-    async def post_feedback(self, guild, feedback_id, *, internal):
+    async def feedback_moderator(self, guild, closure, custom):
+        picked = (custom or {}).get("approved_by") or closure.get("recorded_by") or guild.owner_id
+        for uid in dict.fromkeys((picked, guild.owner_id)):
+            member = await self.member(guild, uid)
+            if member and staff(guild, member, self.bot.config.organizer_role_id):
+                return member
+        return None
+
+    async def post_feedback(self, guild, feedback_id, *, internal, data=None):
+        data = data or {}
+        version = data.get("version", 1)
         entry = await self.db.one(
-            "SELECT f.*,e.title,c.feedback_thread FROM feedback f "
-            "JOIN event_closures c ON c.event_id=f.event_id "
+            "SELECT f.*,e.title,e.archived,c.feedback_thread,c.recorded_by "
+            "FROM feedback f JOIN event_closures c ON c.event_id=f.event_id "
             "JOIN events e ON e.id=f.event_id WHERE f.id=?",
             (feedback_id,),
         )
-        if not entry:
+        if not entry or entry["archived"] or entry["revision"] != version:
             return "skipped"
+        embed = feedback_embed(entry["title"], entry, internal=internal)
         if internal:
+            custom = await self.db.one(
+                "SELECT * FROM feedback_config WHERE event_id=?", (entry["event_id"],)
+            )
             settings = await self.settings()
-            channel = guild.get_channel(settings["feedback_log"]) if settings else None
-            if not private_log(guild, channel, self.bot.config.organizer_role_id):
+            if not custom and not settings:
                 raise DeliveryDelay
-        else:
-            channel = guild.get_thread(entry["feedback_thread"])
-            if channel is None:
-                channel = await guild.fetch_channel(entry["feedback_thread"])
-            if not isinstance(channel, discord.Thread):
-                raise DeliveryDelay
-        await channel.send(
-            embed=feedback_embed(entry["title"], entry, internal=internal),
-            allowed_mentions=NO_PINGS,
-        )
-        if internal:
+            private = custom["history"] if custom else settings["feedback_log"]
+            if private:
+                channel = guild.get_channel(private)
+                if not private_log(guild, channel, self.bot.config.organizer_role_id):
+                    raise DeliveryDelay
+            else:
+                channel = await self.feedback_moderator(guild, entry, custom)
+                if not channel:
+                    raise DeliveryDelay
+            embed.set_footer(text=f"Версия {version}")
+            if data.get("before"):
+                before = data["before"]
+                mode = "скрыто" if before["anonymous"] else "видно"
+                summary = f"Оценки {before['ratings']} · имя {mode}"
+                embed.add_field(
+                    name="До правки", value=(summary + "\n" + escaped(before["comment"]))[:1024]
+                )
+            await channel.send(embed=embed, allowed_mentions=NO_PINGS)
             async with self.db.transaction() as conn:
-                await enqueue(conn, f"review-post:{feedback_id}", "review_post", feedback_id)
+                key = (
+                    f"review-post:{feedback_id}"
+                    if version == 1
+                    else f"review-post:{feedback_id}:{version}"
+                )
+                await enqueue(conn, key, "review_post", feedback_id, version=version)
+            return "sent"
+        channel = guild.get_thread(entry["feedback_thread"])
+        if channel is None:
+            channel = await guild.fetch_channel(entry["feedback_thread"])
+        if not isinstance(channel, discord.Thread):
+            raise DeliveryDelay
+        if entry["message_id"]:
+            msg = channel.get_partial_message(entry["message_id"])
+            await msg.edit(embed=embed, allowed_mentions=NO_PINGS)
+            message_id = entry["message_id"]
+        else:
+            message = await channel.send(embed=embed, allowed_mentions=NO_PINGS)
+            message_id = message.id if isinstance(message.id, int) else None
+        await self.db.write(
+            "UPDATE feedback SET message_id=?,posted_version=? WHERE id=?",
+            (message_id, version, feedback_id),
+        )
+        return "sent"
 
     async def notify_staff(self, guild, event_id):
         info = await self.review_info(event_id)
@@ -588,10 +727,10 @@ class Community:
             )
             if not row:
                 return "skipped"
-            title = "Запрос на публикацию твоей анкеты"
+            title = "Запрос на публикацию твоей профиля"
             blurb = (
-                f"<@{row['requester']}> просит показать твою анкету в <#{row['channel_id']}>. "
-                "При согласии Julian отправит анкету в этот канал и отметит запросившего. "
+                f"<@{row['requester']}> просит показать твою профиль в <#{row['channel_id']}>. "
+                "При согласии Julian отправит профиль в этот канал и отметит запросившего. "
                 f"Ответить можно до <t:{row['expires']}:f>."
             )
             view = entry_view(
@@ -601,7 +740,7 @@ class Community:
                 ("profile_no", "Отклонить"),
             )
         elif kind == "declined":
-            title, blurb = "Запрос на анкету", f"<@{data['owner']}> отклонил запрос."
+            title, blurb = "Запрос на профиль", f"<@{data['owner']}> отклонил запрос."
         elif kind == "achievement":
             title = "Новое достижение"
             blurb = f"{data['emoji']} **{escaped(data['name'])}** · выдал <@{data['actor']}>."

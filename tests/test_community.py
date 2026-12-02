@@ -26,7 +26,7 @@ def test_reputation_replays_a_month_of_strikes_and_keeps_a_fixed_restriction():
     assert (state.score, state.strikes, state.blocked_until) == (-2, 2, None)
     marks = history((1, "absent"), (10, "absent"), (15, "absent"), (16, "absent"), (18, "present"))
     state = calculate_reputation(marks, 18 * DAY)
-    assert (state.score, state.strikes, state.blocked_until) == (-3, 3, 36 * DAY)
+    assert (state.score, state.strikes, state.blocked_until) == (-3, 3, 35 * DAY)
     after = calculate_reputation(marks, 36 * DAY)
     assert (after.strikes, after.blocked_until) == (3, None)
     after_month = calculate_reputation(marks, 46 * DAY)
@@ -259,7 +259,7 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert snapshot["characters"][0]["emoji"] == "🦇"
     assert snapshot["achievements"][0]["name"] == "Бессонный маппер"
     assert snapshot["kudos"][0]["author_id"] == owner.id
-    assert (await ProfileView(bot, member.id, snapshot).render()).title == "Анкета участника"
+    assert (await ProfileView(bot, member.id, snapshot).render()).title == "Профиль участника"
     group_id = snapshot["all_groups"][0][0]
     await profiles.groups(member.id, [group_id], [], all_groups=[group_id])
     hidden = await profiles.snapshot(member.id)
@@ -286,7 +286,8 @@ async def test_profile_share_requires_owner_and_uses_original_channel(community_
     post = channel.send.await_args.kwargs
     assert f"<@{member.id}>" in post["content"]
     assert post["allowed_mentions"].to_dict()["users"] == [member.id]
-    assert "персонажей 0" in post["embed"].fields[1].value
+    assert "Новая тайна" not in str(post["embed"].to_dict())
+    assert all(field.name != "Персонажи" for field in post["embed"].fields)
 
 
 async def test_manual_stat_command_and_moderation_check_current_permissions(community_env, eid):
@@ -345,3 +346,17 @@ async def test_restriction_marker_is_removed_after_expiry(community_env):
     await service.sync_restriction_roles(guild, later)
     member.remove_roles.assert_awaited_once()
     assert not (await service.attendance.reputation(member.id, now=later))["applied_role"]
+
+
+async def test_character_quota_survives_deletion_and_normalizes_names(community_env):
+    bot, *_ = community_env
+    service = bot.community.profiles
+    await service.character(42, " Café ", "⭐", "Первый")
+    with pytest.raises(UserError, match="уже есть"):
+        await service.character(42, "CAFE\u0301", "⭐", "")
+    await service.character(42, "Луна", "🌙", "")
+    await service.remove_character(42, "café")
+    with pytest.raises(UserError, match="двух персонажей"):
+        await service.character(42, "Солнце", "⭐", "")
+    await service.character(42, "Ночь", "🌙", "", edit="Луна")
+    assert [r["name"] for r in (await service.snapshot(42))["characters"]] == ["Ночь"]

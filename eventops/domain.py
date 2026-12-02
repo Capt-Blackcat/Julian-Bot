@@ -567,11 +567,22 @@ class Planner:
             )
             if not row.rowcount:
                 raise UserError("Группа удалена.")
+            linked = [
+                row[0]
+                for row in await conn.execute_fetchall(
+                    "SELECT event_id FROM event_groups WHERE group_id=? ORDER BY event_id",
+                    (group_id,),
+                )
+            ]
+            if len(linked) > 100:
+                raise UserError("Сначала перенеси часть событий, связанных с группой.")
             await conn.execute("DELETE FROM event_groups WHERE group_id=?", (group_id,))
             await conn.execute(
                 "UPDATE instance SET native_group_id=NULL WHERE native_group_id=?", (group_id,)
             )
-            await record_change(conn, actor, "delete", "group.delete", "group", group_id, {})
+            await record_change(
+                conn, actor, "delete", "group.delete", "group", group_id, {"events": linked}
+            )
 
     async def event_group_ids(self, event_id):
         rows = await self.db.rows("SELECT group_id FROM event_groups WHERE event_id=?", (event_id,))

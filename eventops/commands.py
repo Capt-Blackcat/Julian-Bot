@@ -3,10 +3,10 @@ from typing import Literal
 import discord
 from discord import app_commands
 
-from .access import require_home, require_owner
+from .access import require_home
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
-from .domain import TASK_STATES, UserError, audit, group_key, task_stage
+from .domain import TASK_STATES, UserError, group_key, task_stage
 from .help import HelpView
 from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
 from .settings import install_setup
@@ -290,20 +290,6 @@ def install_commands(bot):
         await bot.roles.cancel_event(событие, interaction.user.id)
         await saved(interaction, "Событие отменено.")
 
-    @event.command(name="восстановить", description="Вернуть архивированное событие в календарь")
-    async def restore(interaction: discord.Interaction, событие: int):
-        require_owner(bot, interaction)
-        await privileged(bot, interaction)
-        async with bot.db.transaction() as conn:
-            rows = await conn.execute_fetchall(
-                "SELECT id FROM events WHERE id=? AND archived=1", (событие,)
-            )
-            if not rows:
-                raise UserError("Архивированное событие не найдено.")
-            await conn.execute("UPDATE events SET archived=0 WHERE id=?", (событие,))
-            await audit(conn, событие, interaction.user.id, "event.restore", {})
-        await saved(interaction)
-
     @event.command(name="открыть", description="Открыть событие по названию или номеру")
     @app_commands.describe(
         событие="Название или номер. Оставь пустым, чтобы посмотреть весь список."
@@ -525,6 +511,18 @@ def install_commands(bot):
 
     install_setup(bot, org)
     install_delivery(bot, org)
+    from .players import install_player_panel
+
+    install_player_panel(bot, org)
+    from .manage import install_management
+
+    install_management(bot, org)
+    from .feedback_setup import install_feedback_setup
+
+    install_feedback_setup(bot, org)
+    from .role_admin import install_roles
+
+    install_roles(bot, org)
     bot.tree.add_command(org)
     install_community_commands(bot, event, service)
 

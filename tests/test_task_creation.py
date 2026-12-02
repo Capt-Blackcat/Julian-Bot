@@ -822,10 +822,17 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     assert (await planner.event(event_id))["state"] == "canceled"
     await events.get_command("удалить").callback(interaction, событие=event_id, подтвердить=True)
     assert await planner.event(event_id) is None
+    change = await db.one(
+        "SELECT id FROM changes WHERE operation='event.archive' AND object_id=?", (event_id,)
+    )
+    grep = bot.tree.get_command("орг").get_command("греп")
+    arguments = dict(восстановить=change["id"], причина="Вернуть событие")
     with pytest.raises(UserError, match="владельцу"):
-        await events.get_command("восстановить").callback(interaction, событие=event_id)
+        await grep.callback(interaction, **arguments)
     interaction.guild.owner_id = interaction.user.id
-    await events.get_command("восстановить").callback(interaction, событие=event_id)
+    await grep.callback(interaction, **arguments)
+    restore = interaction.followup.send.await_args.kwargs["view"]
+    await restore.restore.callback(interaction)
     assert await planner.event(event_id) is not None
     channel.send.assert_not_awaited()
     await client.close()

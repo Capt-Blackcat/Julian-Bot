@@ -12,6 +12,7 @@ from .db import Database
 from .deliveries import process_delivery
 from .domain import Planner
 from .notifications import Notifier
+from .recovery import prune_audit
 from .roles import RoleSync
 from .settings import load_settings
 from .task_dm import OpenTask
@@ -35,6 +36,7 @@ class EventBot(discord.Client):
         self.notifier = Notifier(self)
         self.tree = app_commands.CommandTree(self)
         self.last_reconcile = 0
+        self.last_prune = 0
         install_commands(self)
 
     async def setup_hook(self):
@@ -132,6 +134,10 @@ class EventBot(discord.Client):
         try:
             await self.community.process()
             await process_delivery(self)
+            now = time.monotonic()
+            if now - self.last_prune >= 3600:
+                await prune_audit(self.db)
+                self.last_prune = now
         except Exception:
             log.exception("Community delivery cycle failed")
 

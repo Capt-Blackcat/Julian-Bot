@@ -3,7 +3,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, require_event
+from .domain import UserError, clean_entry, fetch_one, record_change, require_event
 
 DAY = 86_400
 WINDOW = 30 * DAY
@@ -18,12 +18,13 @@ class Reputation:
     next_check: int | None
 
 
-def calculate_reputation(history, now, *, reset=None):
+def calculate_reputation(history, now, *, reset=None, first=14, extra=7, maximum=90):
     """Review past changes in event order so corrections preserve causality."""
     balance = 0
     strikes = deque()
     restriction = reset["manual_until"] if reset else None
     reset_at = reset["created"] if reset else -1
+    streak = 0
     for mark in history:
         at, status = mark["happened_at"], mark["status"]
         balance += (status == "present") - (status == "absent")
@@ -31,16 +32,22 @@ def calculate_reputation(history, now, *, reset=None):
             continue
         while strikes and strikes[0] <= at - WINDOW:
             strikes.popleft()
-        if status == "present" and strikes:
-            strikes.popleft()
+        if status == "present":
+            streak += 1
+            if strikes:
+                strikes.popleft()
+            if restriction and restriction > at:
+                restriction = max(at, restriction - min(streak, 3) * DAY)
         if status == "absent":
+            streak = 0
             strikes.append(at)
             if len(strikes) >= 3:
                 restriction = (
-                    restriction + 7 * DAY
+                    restriction + extra * DAY
                     if restriction and restriction > at
-                    else at + (14 + 7 * (len(strikes) - 3)) * DAY
+                    else at + (first + extra * (len(strikes) - 3)) * DAY
                 )
+                restriction = min(restriction, at + maximum * DAY)
     while strikes and strikes[0] <= now - WINDOW:
         strikes.popleft()
     if restriction and restriction <= now:
@@ -62,7 +69,17 @@ async def replay(conn, user_id, now):
         "WHERE user_id=? AND action='reset' ORDER BY id DESC LIMIT 1",
         (user_id,),
     )
-    return calculate_reputation(history, now, reset=reset)
+    limits = await fetch_one(
+        conn, "SELECT rep_first,rep_extra,rep_max FROM instance WHERE id=1", ()
+    )
+    return calculate_reputation(
+        history,
+        now,
+        reset=reset,
+        first=limits["rep_first"],
+        extra=limits["rep_extra"],
+        maximum=limits["rep_max"],
+    )
 
 
 async def recompute(conn, user_id, now):
@@ -132,7 +149,9 @@ async def mark_finished(conn, event_id, now, *, ask, feedback):
             await enqueue(conn, f"review-setup:{event_id}", "review_setup", event_id)
 
 
-async def change_mark(conn, event_id, user_id, status, actor, reason, happened, now):
+async def change_mark(
+    conn, event_id, user_id, status, actor, reason, happened, now, *, additional=False
+):
     old = await fetch_one(
         conn,
         "SELECT status,reason FROM attendance WHERE event_id=? AND user_id=?",
@@ -141,15 +160,24 @@ async def change_mark(conn, event_id, user_id, status, actor, reason, happened, 
     if old == {"status": status, "reason": reason}:
         return
     await conn.execute(
-        "INSERT INTO attendance(event_id,user_id,status,happened_at,actor_id,reason) "
-        "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,user_id) DO UPDATE SET "
+        "INSERT INTO attendance(event_id,user_id,status,happened_at,actor_id,reason,additional) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id,user_id) DO UPDATE SET "
         "status=excluded.status,actor_id=excluded.actor_id,reason=excluded.reason",
-        (event_id, user_id, status, happened, actor, reason),
+        (event_id, user_id, status, happened, actor, reason, int(additional)),
     )
     cur = await conn.execute(
         "INSERT INTO reputation_actions(user_id,actor_id,event_id,action,reason,created) "
         "VALUES(?,?,?,?,?,?)",
         (user_id, actor, event_id, status, reason, now),
+    )
+    await record_change(
+        conn,
+        actor,
+        "reputation",
+        "attendance.mark",
+        "member",
+        user_id,
+        {"event_id": event_id, "before": old, "status": status, "reason": reason},
     )
     state = await recompute(conn, user_id, now)
     await enqueue(
@@ -185,10 +213,12 @@ class Attendance:
         return {row["user_id"] for row in rows}
 
     async def close(
-        self, event_id, native_id, actor, candidates, absent, additional=(), *, now=None
+        self, event_id, native_id, actor, candidates, absent, additional=(), *, excused=(), now=None
     ):
         now = int(time.time()) if now is None else now
-        absent, candidates = set(absent), set(candidates)
+        absent, candidates, excused = set(absent), set(candidates), set(excused)
+        if not excused <= candidates or excused & absent:
+            raise UserError("Уважительная отметка нужна только записавшемуся вне списка неявок.")
         if not absent <= candidates:
             raise UserError("В списке отсутствующих есть участник вне списка записи.")
         async with self.db.transaction() as conn:
@@ -209,19 +239,24 @@ class Attendance:
             )
             if closed["recorded_at"] is not None:
                 raise UserError("Явка уже записана. Правки доступны в «Списке плохих детей».")
-            present = (stored - absent) | (set(additional) - stored)
+            present = (stored - absent - excused) | (set(additional) - stored)
             await mark_finished(conn, event_id, now, ask=False, feedback=bool(native_id or present))
             happened = closed["closed_at"] if closed["closed_at"] is not None else now
-            for user_id in sorted(present | absent):
+            for user_id in sorted(present | absent | excused):
                 await change_mark(
                     conn,
                     event_id,
                     user_id,
-                    "absent" if user_id in absent else "present",
+                    "excused"
+                    if user_id in excused
+                    else "absent"
+                    if user_id in absent
+                    else "present",
                     actor,
                     "",
                     happened,
                     now,
+                    additional=user_id in present - stored,
                 )
             await conn.execute(
                 "UPDATE event_closures SET recorded_at=?,recorded_by=? WHERE event_id=?",
@@ -247,13 +282,21 @@ class Attendance:
                 raise UserError("Сначала запиши явку по событию.")
             row = await fetch_one(
                 conn,
-                "SELECT 1 FROM attendance WHERE event_id=? AND user_id=?",
+                "SELECT additional FROM attendance WHERE event_id=? AND user_id=?",
                 (event_id, user_id),
             )
             if not row:
                 raise UserError("У этого участника нет отметки в ведомости события.")
             await change_mark(
-                conn, event_id, user_id, status, actor, reason, closed["closed_at"], now
+                conn,
+                event_id,
+                user_id,
+                status,
+                actor,
+                reason,
+                closed["closed_at"],
+                now,
+                additional=bool(row["additional"]),
             )
 
     async def reset(self, user_id, actor, days, reason, *, now=None):
@@ -266,6 +309,15 @@ class Attendance:
                 "INSERT INTO reputation_actions"
                 "(user_id,actor_id,action,reason,created,manual_until) VALUES(?,?,'reset',?,?,?)",
                 (user_id, actor, reason, now, now + days * DAY if days else None),
+            )
+            await record_change(
+                conn,
+                actor,
+                "reputation",
+                "reputation.reset",
+                "member",
+                user_id,
+                {"reason": reason, "days": days},
             )
             state = await recompute(conn, user_id, now)
             await enqueue(

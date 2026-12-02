@@ -82,7 +82,7 @@ class AttendanceView(CommunityView):
     def __init__(self, bot, actor, event, candidates, *, dm=False):
         super().__init__(bot, actor, organizer=True, allow_dm=dm)
         self.event, self.candidates = event, sorted(candidates)
-        self.absent, self.additional = set(), set()
+        self.absent, self.additional, self.excused = set(), set(), set()
 
     async def render(self):
         self.clear_items()
@@ -94,7 +94,7 @@ class AttendanceView(CommunityView):
                 "Отметь отсутствующих во всех страницах списка. Остальные записавшиеся "
                 "будут отмечены как пришедшие.\n"
                 f"Записались {len(self.candidates)} · не пришли {len(self.absent)} · "
-                f"доп. явка {len(self.additional)}"
+                f"уважительные причины {len(self.excused)} · доп. явка {len(self.additional)}"
             ),
             color=COLOR,
         )
@@ -123,11 +123,36 @@ class AttendanceView(CommunityView):
             async def pick(interaction):
                 await interaction.response.defer()
                 self.absent.difference_update(names)
-                self.absent.update(map(int, select.values))
+                selected = set(map(int, select.values))
+                self.absent.update(selected)
+                self.excused.difference_update(selected)
                 await self.redraw(interaction)
 
             select.callback = pick
             self.add_item(select)
+            excused = discord.ui.Select(
+                placeholder="Уважительные причины на этой странице",
+                min_values=0,
+                max_values=len(names),
+                row=3,
+                options=[
+                    discord.SelectOption(
+                        label=o.label, value=o.value, default=int(o.value) in self.excused
+                    )
+                    for o in options
+                ],
+            )
+
+            async def pick_excused(interaction):
+                await interaction.response.defer()
+                self.excused.difference_update(names)
+                selected = set(map(int, excused.values))
+                self.excused.update(selected)
+                self.absent.difference_update(selected)
+                await self.redraw(interaction)
+
+            excused.callback = pick_excused
+            self.add_item(excused)
             self.pager(len(self.candidates))
         if not self.allow_dm:
             extras = discord.ui.UserSelect(
@@ -150,6 +175,15 @@ class AttendanceView(CommunityView):
 
             extras.callback = extra
             self.add_item(extras)
+        else:
+            additional = discord.ui.Button(label="Добавить пришедших по ID", row=1)
+
+            async def extra_dm(interaction):
+                await self.check(interaction)
+                await interaction.response.send_modal(AttendanceExtra(self))
+
+            additional.callback = extra_dm
+            self.add_item(additional)
         for label, all_present in (("Все пришли", True), ("Записать отметки", False)):
             control = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=2)
 
@@ -162,6 +196,7 @@ class AttendanceView(CommunityView):
                     self.candidates,
                     () if everyone else self.absent,
                     self.additional,
+                    excused=() if everyone else self.excused,
                 )
                 await interaction.edit_original_response(
                     content=f"Явка записана. Пришли {present}, не пришли {absent}.",
@@ -173,6 +208,35 @@ class AttendanceView(CommunityView):
             control.callback = confirm
             self.add_item(control)
         return embed
+
+
+class AttendanceExtra(Form, title="Пришедшие вне записи"):
+    people = discord.ui.TextInput(label="Discord ID через пробел", max_length=540, required=False)
+
+    def __init__(self, panel):
+        super().__init__(timeout=600)
+        self.panel = panel
+        self.people.default = " ".join(map(str, sorted(panel.additional))) or None
+
+    async def on_submit(self, interaction):
+        await self.panel.check(interaction)
+        ids = str(self.people).split()
+        if len(ids) > 25 or any(
+            not v.isascii() or not v.isdecimal() or not 0 < int(v) < 2**63 for v in ids
+        ):
+            raise UserError("Укажи до 25 действительных Discord ID.")
+        await interaction.response.defer()
+        guild = self.panel.bot.get_guild(self.panel.bot.config.guild_id)
+        picked = set(map(int, ids)) - set(self.panel.candidates)
+        for uid in picked:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound as exc:
+                raise UserError("Один из ID не соответствует участнику сервера.") from exc
+            if member.bot:
+                raise UserError("В ведомости учитываются участники сервера.")
+        self.panel.additional = picked
+        await self.panel.redraw(interaction)
 
 
 async def open_attendance(bot, interaction, event_id):
@@ -320,25 +384,40 @@ class ReputationView(CommunityView):
 
 
 def profile_embed(snapshot):
-    counts = snapshot["counts"]
-    stats = (
-        "\n".join(f"{CONTRIBUTIONS[key]} · {value}" for key, value in counts.items() if value)
-        or "Пока пусто."
+    layout = snapshot.get(
+        "layout", ["reputation", "counts", "events", "characters", "achievements", "kudos"]
     )
+    labels = snapshot.get("labels", CONTRIBUTIONS)
     embed = discord.Embed(
-        title="Анкета участника",
-        description=f"<@{snapshot['user_id']}>\n{reputation_text(snapshot['reputation'])}",
-        color=COLOR,
+        title="Профиль участника", description=f"<@{snapshot['user_id']}>", color=COLOR
     )
-    embed.add_field(name="Участие в ивентах", value=stats, inline=False)
-    embed.add_field(
-        name="В анкете",
-        value=(
-            f"Событий {len(snapshot['events'])} · персонажей {len(snapshot['characters'])} · "
-            f"ачивок {len(snapshot['achievements'])} · звёзд {len(snapshot['kudos'])}"
-        ),
-        inline=False,
-    )
+    for section in layout:
+        if section == "reputation":
+            embed.add_field(
+                name="Репутация", value=reputation_text(snapshot["reputation"]), inline=False
+            )
+        elif section == "counts":
+            stats = [
+                f"{escaped(labels.get(key, key))} · {value}"
+                for key, value in snapshot["counts"].items()
+                if value
+            ]
+            if stats:
+                embed.add_field(
+                    name="Участие в событиях", value="\n".join(stats)[:1000], inline=False
+                )
+        elif snapshot[section]:
+            title = {
+                "events": "События",
+                "characters": "Персонажи",
+                "achievements": "Ачивки",
+                "kudos": "Звёзды",
+            }[section]
+            embed.add_field(name=title, value=f"Записей · {len(snapshot[section])}", inline=False)
+    if not layout:
+        embed.add_field(
+            name="Пустой профиль", value="Выбери разделы через /профиль конструктор.", inline=False
+        )
     return embed
 
 
@@ -357,7 +436,12 @@ class ProfileView(CommunityView):
     async def render(self):
         self.clear_items()
         embed = profile_embed(self.snapshot)
-        for tab, label in self.TABS.items():
+        layout = self.snapshot.get("layout", list(self.TABS))
+        sections = [tab for tab in layout if tab in self.TABS]
+        if self.tab not in sections:
+            self.tab = sections[0] if sections else None
+        for tab in sections:
+            label = self.TABS[tab]
             button = discord.ui.Button(
                 label=label,
                 row=0,
@@ -374,6 +458,8 @@ class ProfileView(CommunityView):
 
             button.callback = switch
             self.add_item(button)
+        if not self.tab:
+            return embed
         records = self.snapshot[self.tab]
         if not records:
             embed.set_footer(text=f"{self.TABS[self.tab]} · пока пусто")
@@ -382,10 +468,10 @@ class ProfileView(CommunityView):
 
         def label(item):
             if self.tab == "events":
-                return item["title"]
+                return f"#{item['id']} {item['title']}"
             if self.tab == "kudos":
                 return f"⭐ {item['message']}"
-            return item["name"]
+            return f"#{item['id']} {item['name']}" if "id" in item else item["name"]
 
         menu = discord.ui.Select(
             placeholder=f"{self.TABS[self.tab]} · выбрать запись",
@@ -411,19 +497,20 @@ class ProfileView(CommunityView):
         if self.selected is not None:
             data = records[self.selected]
             if self.tab == "events":
-                value = ", ".join(CONTRIBUTIONS[role] for role in data["roles"])
+                labels = self.snapshot.get("labels", CONTRIBUTIONS)
+                value = ", ".join(escaped(labels.get(role, role)) for role in data["roles"])
                 if data["starts"]:
                     value += f" · <t:{data['starts']}:D>"
                 groups = ", ".join(escaped(g["name"]) for g in data["groups"])
                 if groups:
                     value += "\n" + groups[:650]
             elif self.tab == "characters":
-                value = f"{data['emoji']} {escaped(data['story']) or 'История пока не добавлена.'}"
+                value = f"{data['emoji']} {escaped(data['story']) or 'Слово пока не добавлено.'}"
             elif self.tab == "achievements":
                 value = f"{data['emoji']} Выдал <@{data['actor_id']}> · <t:{data['granted_at']}:D>"
             else:
                 value = f"От <@{data['author_id']}> · {data['day']}\n{escaped(data['message'])}"
-            embed.add_field(name=escaped(label(data))[:256], value=value, inline=False)
+            embed.add_field(name=escaped(label(data))[:256], value=value[:1024], inline=False)
         return embed
 
 
@@ -435,9 +522,9 @@ class ProfileGroups(CommunityView):
         all_ids = {group[0] for group in groups}
         selected = all_ids if snapshot["chosen"] is None else set(snapshot["chosen"])
         embed = discord.Embed(
-            title="Группы в моей анкете",
+            title="Группы в моей профиле",
             description=(
-                "Названия ивентов из выбранных групп попадут в список анкеты. "
+                "Названия ивентов из выбранных групп попадут в список профиля. "
                 "Общие счётчики учитывают все группы. Пустой выбор скрывает группы на странице."
             ),
             color=COLOR,
@@ -490,21 +577,36 @@ def ratings_field(*, width=1):
 
 
 class FeedbackForm(Form, title="Отзыв об ивенте"):
-    def __init__(self, bot, event_id, user_id):
+    def __init__(self, bot, event_id, user_id, *, entry=None, config=None):
         super().__init__()
         self.bot, self.event_id, self.user_id = bot, event_id, user_id
+        self.revision = entry["revision"] if entry else None
+        anonymous = (
+            bool(entry["anonymous"]) if entry else bool((config or {}).get("anonymous", True))
+        )
+        self.title = "Редактировать отзыв" if entry else "Отзыв об ивенте"
         self.overall = ratings_field()
         self.technical = ratings_field(width=3)
         self.story = ratings_field(width=3)
         self.identity = discord.ui.Select(
             options=[
-                discord.SelectOption(label="Анонимно в обсуждении", value="yes", default=True),
-                discord.SelectOption(label="Показать моё имя в обсуждении", value="no"),
+                discord.SelectOption(label="Анонимно в обсуждении", value="yes", default=anonymous),
+                discord.SelectOption(
+                    label="Подтверждаю публикацию имени", value="no", default=not anonymous
+                ),
             ],
         )
         self.comment = discord.ui.TextInput(
-            style=discord.TextStyle.paragraph, max_length=REVIEW_COMMENT_LIMIT, required=False
+            style=discord.TextStyle.paragraph,
+            max_length=REVIEW_COMMENT_LIMIT,
+            required=bool((config or {}).get("comment_required")),
+            default=entry["comment"] if entry else None,
         )
+        if entry:
+            overall, technical, story, mapping, management = json.loads(entry["ratings"])
+            self.overall.default = str(overall)
+            self.technical.default = f"{technical} {mapping}"
+            self.story.default = f"{story} {management}"
         for label, control, text in (
             ("Общая оценка", self.overall, "Одно число от 1 до 5"),
             ("Техника и маппинг", self.technical, "Сначала техника, затем маппинг"),
@@ -535,6 +637,7 @@ class FeedbackForm(Form, title="Отзыв об ивенте"):
             self.identity.values[0] == "yes",
             [int(value) for value in scores],
             str(self.comment),
+            revision=self.revision,
         )
         await interaction.followup.send(
             "Отзыв принят. Julian добавит его в обсуждение.", ephemeral=True
@@ -552,10 +655,14 @@ async def card_snapshot(community, card_id):
 
 async def share_profile(community, channel, card_id, *, requester=None):
     snapshot = await card_snapshot(community, card_id)
+    if isinstance(channel, (discord.TextChannel, discord.Thread)):
+        await community.db.write(
+            "UPDATE public_cards SET channel_id=? WHERE id=?", (channel.id, card_id)
+        )
     await channel.send(
-        content=f"<@{requester}>, анкету разрешили показать." if requester else None,
+        content=f"<@{requester}>, профиль разрешили показать." if requester else None,
         embed=profile_embed(snapshot),
-        view=entry_view(card_id, ("public_card", "Открыть анкету")),
+        view=entry_view(card_id, ("public_card", "Открыть профиль")),
         allowed_mentions=(
             discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(requester)])
             if requester
@@ -585,11 +692,27 @@ class CommunityButton(
     async def open_entry(self, interaction):
         bot = interaction.client
         if self.action == "public_card":
-            if interaction.guild_id != bot.config.guild_id:
-                raise UserError("Открой карточку на сервере.")
+            dm = interaction.guild_id is None
+            if dm:
+                recipient = await bot.db.one(
+                    "SELECT 1 FROM profile_shares WHERE card_id=? AND kind='dm' AND target=?",
+                    (self.subject, interaction.user.id),
+                )
+                guild = bot.get_guild(bot.config.guild_id)
+                if (
+                    not recipient
+                    or not guild
+                    or not await bot.community.member(guild, interaction.user.id)
+                ):
+                    raise UserError("Профиль недоступен.")
+            elif interaction.guild_id != bot.config.guild_id or not await bot.db.one(
+                "SELECT 1 FROM public_cards WHERE id=? AND channel_id=?",
+                (self.subject, interaction.channel_id or 0),
+            ):
+                raise UserError("Открой карточку в исходном канале.")
             await interaction.response.defer(ephemeral=True, thinking=True)
             snapshot = await card_snapshot(bot.community, self.subject)
-            await ProfileView(bot, interaction.user.id, snapshot).open(interaction)
+            await ProfileView(bot, interaction.user.id, snapshot, allow_dm=dm).open(interaction)
             return
         if interaction.guild_id is not None:
             raise UserError("Открой это сообщение в ЛС с Julian.")
@@ -598,7 +721,15 @@ class CommunityButton(
         if not member:
             raise UserError("Это действие доступно участникам сервера.")
         if self.action == "feedback":
-            await interaction.response.send_modal(FeedbackForm(bot, self.subject, member.id))
+            entry = await bot.db.one(
+                "SELECT * FROM feedback WHERE event_id=? AND user_id=?", (self.subject, member.id)
+            )
+            config = await bot.db.one(
+                "SELECT * FROM feedback_config WHERE event_id=?", (self.subject,)
+            )
+            await interaction.response.send_modal(
+                FeedbackForm(bot, self.subject, member.id, entry=entry, config=config)
+            )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         if self.action == "attendance":
@@ -622,7 +753,7 @@ class CommunityButton(
             snapshot = await bot.community.profiles.snapshot(member.id)
             card = await bot.community.profiles.make_public_card(snapshot)
         await bot.community.profiles.answer(self.subject, member.id, consent=consent, card=card)
-        text = "Анкета отправится в канал запроса." if consent else "Запрос отклонён."
+        text = "Профиль отправится в канал запроса." if consent else "Запрос отклонён."
         await interaction.followup.send(text, ephemeral=True)
 
 
