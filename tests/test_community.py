@@ -149,6 +149,23 @@ def community_env(db, planner):
     return bot, guild, owner, member, second, log_channel, forum, thread, public
 
 
+async def test_feedback_invites_only_confirmed_attendees(community_env, eid):
+    bot, _, owner, attendee, absentee, *_ = community_env
+    await bot.db.write(
+        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
+        " VALUES(1,6,11,10)"
+    )
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(
+        eid, None, owner.id, {absentee.id}, {absentee.id}, {attendee.id}
+    )
+    await bot.community.open_discussion(bot.get_guild(1), eid)
+    invites = await bot.db.rows("SELECT user_id FROM profiles.jobs WHERE kind='review_dm'")
+    assert invites == [{"user_id": attendee.id}]
+    with pytest.raises(UserError, match="только участникам"):
+        await bot.community.feedback(eid, absentee.id, True, [5] * 5, "")
+
+
 async def test_anonymous_feedback_only_posts_after_private_log(community_env, eid):
     bot, guild, owner, member, other, log_channel, forum, thread, _ = community_env
     service = bot.community

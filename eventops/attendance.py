@@ -229,7 +229,7 @@ class Attendance:
                 (now, actor, event_id),
             )
             if closed["feedback_thread"]:
-                for user_id in sorted(present - stored):
+                for user_id in sorted(present):
                     await enqueue(
                         conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
                     )

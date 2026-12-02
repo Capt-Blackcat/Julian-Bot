@@ -238,11 +238,9 @@ class Community:
             valid = await fetch_one(
                 conn,
                 "SELECT c.feedback_thread FROM profiles.event_closures c "
-                "WHERE c.event_id=? AND (EXISTS(SELECT 1 FROM profiles.roster r "
-                "WHERE r.event_id=c.event_id AND r.user_id=?) OR EXISTS("
-                "SELECT 1 FROM profiles.attendance a WHERE a.event_id=c.event_id "
-                "AND a.user_id=? AND a.status='present'))",
-                (event_id, user_id, user_id),
+                "WHERE c.event_id=? AND EXISTS(SELECT 1 FROM profiles.attendance a "
+                "WHERE a.event_id=c.event_id AND a.user_id=? AND a.status='present')",
+                (event_id, user_id),
             )
             if not valid or not valid["feedback_thread"]:
                 raise UserError("Форма доступна только участникам этого события.")
@@ -446,10 +444,10 @@ class Community:
             )
             await conn.execute(
                 "INSERT OR IGNORE INTO profiles.jobs(key,kind,subject_id,user_id,data) "
-                "SELECT 'review-dm:' || ? || ':' || user_id,'review_dm',?,user_id,'{}' FROM ("
-                "SELECT user_id FROM profiles.roster WHERE event_id=? UNION "
-                "SELECT user_id FROM profiles.attendance WHERE event_id=? AND status='present')",
-                (event_id, event_id, event_id, event_id),
+                "SELECT 'review-dm:' || event_id || ':' || user_id,"
+                "'review_dm',event_id,user_id,'{}' "
+                "FROM profiles.attendance WHERE event_id=? AND status='present'",
+                (event_id,),
             )
 
     async def post_feedback(self, guild, feedback_id, *, internal):
@@ -525,6 +523,12 @@ class Community:
                 return "skipped"
             title = event["title"]
             if kind == "review_dm":
+                if not await self.db.one(
+                    "SELECT 1 FROM profiles.attendance WHERE event_id=? AND user_id=? "
+                    "AND status='present'",
+                    (subject, member.id),
+                ):
+                    return "skipped"
                 blurb = (
                     "Как прошёл ивент? Оставь пять оценок и комментарий по желанию. "
                     "Можно скрыть имя в обсуждении. В закрытом логе организаторов имя сохраняется."
