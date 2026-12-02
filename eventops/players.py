@@ -115,7 +115,9 @@ def install_player_panel(bot, org):
             )
         await interaction.followup.send("Персонажи обновлены.", ephemeral=True)
 
-    @org.command(name="ачивка", description="Переименовать, архивировать или снять ачивку")
+    @org.get_command("ачивка").command(
+        name="править", description="Переименовать, архивировать или снять ачивку"
+    )
     async def manage_achievement(
         interaction: discord.Interaction,
         действие: Literal["изменить", "архивировать", "снять"],

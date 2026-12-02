@@ -1,9 +1,10 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
+import discord
 import pytest
 
 from eventops.bot import EventBot
@@ -11,6 +12,7 @@ from eventops.config import Config
 from eventops.db import Database
 from eventops.domain import Planner, UserError
 from eventops.settings import SetupConfirmation, load_settings, read_cover
+from eventops.setup_wizard import GroupForm, SetupWizard
 
 
 async def test_empty_install_side_boundaries_and_atomic_audit(tmp_path):
@@ -98,3 +100,53 @@ async def test_cover_checks_data_and_size():
         await read_cover(SimpleNamespace(size=4, read=AsyncMock(return_value=b"text")))
     with pytest.raises(UserError):
         await read_cover(SimpleNamespace(size=9 * 1024 * 1024))
+
+
+async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
+    bot = EventBot(Config("fake", 7, 0, 0, ZoneInfo("UTC"), tmp_path / "julian.db"))
+    await bot.db.open()
+    guild = SimpleNamespace(id=7, owner_id=42)
+    user = Mock(spec=discord.Member, id=42)
+    interaction = SimpleNamespace(
+        guild=guild,
+        guild_id=7,
+        user=user,
+        response=SimpleNamespace(defer=AsyncMock(), send_modal=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    try:
+        command = bot.tree.get_command("адм").get_command("джул")
+        await command.callback(interaction)
+        reply = interaction.followup.send.await_args.kwargs
+        wizard = reply["view"]
+        assert isinstance(wizard, SetupWizard) and reply["ephemeral"]
+        button = next(
+            child for child in wizard.children if getattr(child, "label", None) == "Создать группу"
+        )
+        await button.callback(interaction)
+        form = interaction.response.send_modal.await_args.args[0]
+        assert isinstance(form, GroupForm)
+        form.name_input._value = "Календарь команды"
+        form.side._handle_submit(interaction, {"values": ["ADM"]}, {})
+        guild.owner_id = 43
+        with pytest.raises(UserError, match="владельцу"):
+            await form.on_submit(interaction)
+        guild.owner_id = 42
+        await form.on_submit(interaction)
+        group = await bot.db.one("SELECT name,side FROM groups WHERE id=?", (wizard.group_id,))
+        assert group == {"name": "Календарь команды", "side": "ADM"}
+        for step, label in enumerate(
+            ("Выбрать роли", "Голосовой канал и время", "События группы", "Шаблон отзывов"), start=1
+        ):
+            wizard.step = step
+            await wizard.render()
+            assert wizard.to_components()
+            button = next(
+                child for child in wizard.children if getattr(child, "label", None) == label
+            )
+            await button.callback(interaction)
+            form = interaction.response.send_modal.await_args.args[0]
+            assert 0 < len(form.to_dict()["components"]) <= 5
+    finally:
+        await bot.close()

@@ -90,12 +90,13 @@ class Community:
     async def settings(self):
         return await self.db.one("SELECT * FROM settings WHERE id=1")
 
-    def restriction_role(self, guild, role_id):
+    def restriction_role(self, guild, role_id, *, reserved=None):
+        if reserved is None:
+            reserved = (self.bot.config.event_role_id, self.bot.config.organizer_role_id)
         role = guild.get_role(role_id)
         if (
             not role
-            or role.id
-            in (guild.id, self.bot.config.event_role_id, self.bot.config.organizer_role_id)
+            or role.id in (guild.id, *reserved)
             or role.managed
             or role.permissions.value
             or role >= guild.me.top_role
@@ -128,20 +129,25 @@ class Community:
         )
         if not (perms.view_channel and can_create and perms.send_messages_in_threads):
             raise UserError("Дай Julian доступ к каналу и право создавать ветки и писать в них.")
-        await self.db.write(
-            "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log,"
-            "denied_channel,forum_tag) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-            "restriction_role=excluded.restriction_role,feedback_channel=excluded.feedback_channel,"
-            "feedback_log=excluded.feedback_log,denied_channel=excluded.denied_channel,"
-            "forum_tag=excluded.forum_tag",
-            (
-                role_id,
-                review.id,
-                history.id,
-                denied.id if denied else None,
-                picked_tag.id if picked_tag else None,
-            ),
-        )
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log,"
+                "denied_channel,forum_tag) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "restriction_role=excluded.restriction_role,feedback_channel=excluded.feedback_channel,"
+                "feedback_log=excluded.feedback_log,denied_channel=excluded.denied_channel,"
+                "forum_tag=excluded.forum_tag",
+                (
+                    role_id,
+                    review.id,
+                    history.id,
+                    denied.id if denied else None,
+                    picked_tag.id if picked_tag else None,
+                ),
+            )
+            await conn.execute(
+                "UPDATE instance SET restriction_role_id=?,revision=revision+1 WHERE id=1",
+                (role_id,),
+            )
         await self.db.write(
             "UPDATE jobs SET retry_at=0,attempts=0,status='queued' "
             "WHERE status IN ('queued','blocked') "
@@ -161,7 +167,10 @@ class Community:
 
     async def sync_restriction_roles(self, guild, now):
         settings = await self.settings()
-        configured = settings["restriction_role"] if settings else None
+        instance = await self.db.one("SELECT restriction_role_id FROM instance WHERE id=1")
+        configured = instance["restriction_role_id"] or (
+            settings["restriction_role"] if settings else None
+        )
         role = None
         if configured:
             try:

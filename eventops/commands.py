@@ -49,12 +49,8 @@ def confirmation_required(value):
 
 def install_commands(bot):
     disabled = discord.Permissions.none()
-    calendar = app_commands.Group(
-        name="календарь", description="Даты событий", default_permissions=disabled
-    )
     event = app_commands.Group(name="событие", description="События", default_permissions=disabled)
     task = app_commands.Group(name="задача", description="Задачи", default_permissions=disabled)
-    journal = app_commands.Group(name="журнал", description="Заметки", default_permissions=disabled)
     service = app_commands.Group(name="сервис", description="Сверка", default_permissions=disabled)
     group = app_commands.Group(name="группа", description="Группы", default_permissions=disabled)
     remind = app_commands.Group(
@@ -66,7 +62,6 @@ def install_commands(bot):
         if key != "task_deadline"
     ]
 
-    @calendar.command(name="показать", description="Открыть сетку месяца для организаторов")
     async def show(interaction: discord.Interaction):
         await privileged(bot, interaction)
         await send_month(bot, interaction)
@@ -359,9 +354,6 @@ def install_commands(bot):
         await bot.planner.remove_task(задача, interaction.user.id)
         await saved(interaction, f"Задача #{задача} в архиве.")
 
-    @journal.command(
-        name="показать", description="Показать историю изменений и заметки, включая архив"
-    )
     @app_commands.describe(задача="Номер задачи, если нужна только её история.")
     async def show_log(interaction: discord.Interaction, событие: int, задача: int | None = None):
         await privileged(bot, interaction)
@@ -443,7 +435,7 @@ def install_commands(bot):
         setup = (
             f"Роль <@&{community['restriction_role']}> · Отзывы <#{community['feedback_channel']}>"
             if community
-            else "владелец сервера может подключить через /сервис сообщество"
+            else "владелец сервера может подключить через /адм сервис сообщество"
         )
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
@@ -466,60 +458,65 @@ def install_commands(bot):
         await interaction.followup.send(
             "Сверка завершена."
             if success
-            else "Сверка отложена или не удалась. Подробности: /сервис статус.",
+            else "Сверка отложена или не удалась. Подробности: /адм сервис статус.",
             ephemeral=True,
         )
 
     async def help_command(interaction: discord.Interaction):
-        if not organizer(bot, interaction):
-            require_home(bot, interaction)
-            view = MemberHelpView(bot, interaction.user.id)
-            await interaction.response.send_message(
-                embed=await view.render(), view=view, ephemeral=True
-            )
-            return
-        view = HelpView(bot, interaction.user.id)
-        embed = view.render(interaction)
+        require_home(bot, interaction)
+        view = MemberHelpView(bot, interaction.user.id)
         await interaction.response.send_message(
-            embed=embed,
-            view=view if view.children else discord.utils.MISSING,
-            ephemeral=True,
+            embed=await view.render(), view=view, ephemeral=True
         )
 
     for name in ("помощь", "help"):
-        bot.tree.command(name=name, description="Все команды и порядок работы")(help_command)
-
-    for command_group in (calendar, event, task, journal, service, group, remind):
-        bot.tree.add_command(command_group)
+        bot.tree.command(name=name, description="Справка участника")(help_command)
 
     org = app_commands.Group(
-        name="орг", description="Работа организатора", default_permissions=disabled
+        name="адм", description="Работа организатора", default_permissions=disabled
     )
+    for command_group in (event, task, service, group, remind):
+        org.add_command(command_group)
+
     org.command(name="события", description="Открыть события и задачи события")(event_list.callback)
     org.command(name="группы", description="Открыть группы событий")(show_group.callback)
     org.command(name="задачи", description="Посмотреть задачи по ответственному")(
         personal_tasks.callback
     )
-    org.command(name="календарь", description="Открыть календарь организатора")(show.callback)
+    org.command(name="календарь", description="Открыть календарь организатора")(show)
+
+    org.command(name="журнал", description="История события или задачи")(show_log)
 
     @org.command(name="помощь", description="Справка организатора и участника")
     async def org_help(interaction: discord.Interaction):
         require_organizer(bot, interaction)
-        await help_command(interaction)
+        view = HelpView(bot, interaction.user.id)
+        await interaction.response.send_message(
+            embed=view.render(interaction), view=view, ephemeral=True
+        )
 
     @bot.tree.command(name="я", description="Мои задачи, события и дедлайны")
     async def mine(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await open_mine(interaction, admin=False)
+
+    @org.command(name="я", description="Мои задачи и события организатора")
+    async def admin_mine(interaction: discord.Interaction):
+        require_organizer(bot, interaction)
+        await open_mine(interaction, admin=True)
+
+    async def open_mine(interaction, *, admin):
         from .workspace import MyWorkspace
 
-        require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        view = MyWorkspace(bot, interaction.user.id, interaction)
+        view = MyWorkspace(bot, interaction.user.id, admin=admin)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     install_setup(bot, org)
     install_delivery(bot, org)
     from .players import install_player_panel
 
+    install_community_commands(bot, org, event, service)
     install_player_panel(bot, org)
     from .manage import install_management
 
@@ -531,7 +528,6 @@ def install_commands(bot):
 
     install_roles(bot, org)
     bot.tree.add_command(org)
-    install_community_commands(bot, event, service)
 
     @bot.tree.error
     async def on_error(interaction, error):

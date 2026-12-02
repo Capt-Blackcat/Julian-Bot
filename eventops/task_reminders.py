@@ -2,6 +2,7 @@ import json
 
 import discord
 
+from .access import staff_channel
 from .domain import UserError, audit, fetch_one, record_change, require_task
 from .notifications import REMINDER_OFFSETS, destination
 from .ui import error_reply, require_organizer
@@ -71,9 +72,10 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
 
 
 class ReminderForm(discord.ui.Modal, title="Напоминания о задачах"):
-    def __init__(self, bot, user_id, *, task_id=None, group_id=None):
+    def __init__(self, bot, user_id, *, task_id=None, group_id=None, wizard=None):
         super().__init__(timeout=600)
         self.bot, self.user_id, self.task_id, self.group_id = bot, user_id, task_id, group_id
+        self.wizard = wizard
         choices = [("off", "Выключено"), ("custom", "Свои интервалы")]
         if task_id:
             choices.append(("group", "Наследовать настройки группы"))
@@ -103,6 +105,8 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
 
     async def on_submit(self, interaction):
         require_organizer(self.bot, interaction, user_id=self.user_id)
+        if self.wizard:
+            self.wizard.check(interaction)
         mode = self.mode.values[0]
         group = self.group_id
         if mode == "group":
@@ -113,7 +117,19 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
         channel = self.channel.values[0].id if self.channel.values else None
         users = [user.id for user in self.user.values]
         if mode == "custom" and channel:
-            destination(interaction.guild, channel, actor=interaction.user)
+            dest, _ = destination(interaction.guild, channel, actor=interaction.user)
+            if self.wizard:
+                storage = await self.bot.db.one(
+                    "SELECT side FROM groups WHERE id=? AND archived=0", (group,)
+                )
+                if (
+                    storage
+                    and storage["side"] == "ADM"
+                    and not staff_channel(
+                        interaction.guild, dest, self.bot.config.organizer_role_id
+                    )
+                ):
+                    raise UserError("Укажи закрытый канал организаторов для группы ADM.")
         await interaction.response.defer(ephemeral=True)
         await save_schedule(
             self.bot.db,
@@ -129,7 +145,10 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
                 "role_id": None,
             },
         )
-        await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
+        if self.wizard:
+            await self.wizard.redraw(interaction)
+        else:
+            await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)

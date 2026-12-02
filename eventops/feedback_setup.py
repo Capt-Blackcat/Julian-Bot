@@ -166,27 +166,6 @@ class FeedbackTemplate(discord.ui.Modal, title="Шаблон отзывов"):
         await error_reply(interaction, error)
 
 
-class SettingsMenu(SafeView):
-    @discord.ui.button(label="Шаблон отзывов")
-    async def feedback(self, interaction, button):
-        from .access import require_owner
-
-        require_owner(self.bot, interaction)
-        if interaction.user.id != self.user_id:
-            raise UserError("Открой собственную настройку.")
-        await interaction.response.send_modal(FeedbackTemplate(self.bot, self.user_id))
-
-    @discord.ui.button(label="Диагностика")
-    async def diagnostics(self, interaction, button):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.send_message(
-            "Открой /орг диагностика для статуса, очередей и хранения. "
-            "Группы и напоминания настраиваются через /орг группы, "
-            "ручная сверка через /сервис сверить.",
-            ephemeral=True,
-        )
-
-
 def install_feedback_setup(bot, org):
     @org.command(
         name="отзывы", description="Настроить обсуждение и рассылку форм после сверки явки"

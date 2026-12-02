@@ -8,7 +8,7 @@ from hashlib import blake2s
 import discord
 
 from .access import staff_channel
-from .domain import EVENT_SIDE, UserError, assignee_ids
+from .domain import EVENT_SIDE, UserError, assignee_ids, fetch_one, record_change
 
 log = logging.getLogger(__name__)
 TEXT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
@@ -18,23 +18,27 @@ REMINDER_TYPES = {
     "event_deadline": "Дедлайны событий",
     "task_deadline": "Дедлайны задач",
 }
+EVENT_REMINDERS = ("discord", "internal", "event_deadline")
 REMINDER_OFFSETS = {1440: "За день", 60: "За час", 15: "За 15 минут"}
 
 UPCOMING = {
     "discord": """
-        SELECT e.discord_id AS subject_id,e.title,e.starts AS due,a.channel_id AS post_channel
+        SELECT e.id AS event_id,e.discord_id AS subject_id,e.title,e.starts AS due,
+               a.channel_id AS post_channel
         FROM events e JOIN role_events r ON r.id=e.discord_id
         LEFT JOIN event_announcements a ON a.native_id=e.discord_id
         WHERE e.archived=0 AND e.state IN ('draft','planning','ready') AND r.status='scheduled'
           AND e.starts>? AND e.starts<=?
     """,
     "internal": f"""
-        SELECT {EVENT_SIDE} AS side,id AS subject_id,title,starts AS due FROM events e
+        SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,title,starts AS due
+        FROM events e
         WHERE archived=0 AND discord_id IS NULL AND state IN ('draft','planning','ready')
           AND starts>? AND starts<=?
     """,
     "event_deadline": f"""
-        SELECT {EVENT_SIDE} AS side,id AS subject_id,title,deadline AS due FROM events e
+        SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,title,deadline AS due
+        FROM events e
         WHERE archived=0 AND state NOT IN ('done','canceled')
           AND deadline>? AND deadline<=?
     """,
@@ -50,6 +54,79 @@ UPCOMING = {
           AND e.archived=0 AND e.state NOT IN ('done','canceled') AND t.deadline>? AND t.deadline<=?
     """,
 }
+
+
+GROUP_REMINDERS = """
+    SELECT upcoming.*, COALESCE((
+        SELECT json_group_array(json_object(
+            'channel_id', channel_id, 'offsets', json(offsets), 'role_id', role_id, 'user_id', NULL
+        )) FROM (
+            SELECT r.channel_id,r.offsets,r.role_id FROM event_groups m
+            JOIN group_event_reminders r ON r.group_id=m.group_id AND r.kind=?
+            JOIN groups g ON g.id=m.group_id AND g.archived=0
+            WHERE m.event_id=upcoming.event_id ORDER BY m.group_id
+        )
+    ), '[]') AS group_settings FROM ({upcoming}) AS upcoming
+"""
+
+
+async def save_group_reminder(
+    db,
+    guild,
+    actor,
+    organizer_role,
+    event_role,
+    group_id,
+    kind,
+    *,
+    channel_id=None,
+    offsets=(),
+    role_id=None,
+):
+    if kind not in EVENT_REMINDERS:
+        raise UserError("Выбери тип напоминания о событии.")
+    async with db.transaction() as conn:
+        group = await fetch_one(
+            conn, "SELECT side FROM groups WHERE id=? AND archived=0", (group_id,)
+        )
+        if not group:
+            raise UserError("Группа удалена. Выбери другую группу.")
+        if kind == "discord" and group["side"] != "MEM":
+            raise UserError("События Discord доступны группам MEM.")
+        if channel_id is not None:
+            if not offsets or set(offsets) - REMINDER_OFFSETS.keys():
+                raise UserError("Выбери хотя бы один интервал.")
+            if kind == "discord" and not event_role:
+                raise UserError("Сначала настрой роль участия на шаге «Роли».")
+            role_id = event_role if kind == "discord" else role_id
+            channel, _ = destination(guild, channel_id, role_id, actor=actor)
+            if group["side"] == "ADM" and not staff_channel(guild, channel, organizer_role):
+                raise UserError("Укажи закрытый канал организаторов для группы ADM.")
+            await conn.execute(
+                "INSERT INTO group_event_reminders VALUES(?,?,?,?,?) "
+                "ON CONFLICT(group_id,kind) DO UPDATE SET channel_id=excluded.channel_id, "
+                "offsets=excluded.offsets,role_id=excluded.role_id",
+                (
+                    group_id,
+                    kind,
+                    channel_id,
+                    json.dumps(sorted(set(offsets))),
+                    None if kind == "discord" else role_id,
+                ),
+            )
+        else:
+            await conn.execute(
+                "DELETE FROM group_event_reminders WHERE group_id=? AND kind=?", (group_id, kind)
+            )
+        await record_change(
+            conn,
+            actor.id,
+            "settings",
+            "group.event_reminders",
+            "group",
+            group_id,
+            {"kind": kind, "channel": channel_id},
+        )
 
 
 def destination(guild, channel_id, role_id=None, *, actor=None):
@@ -210,23 +287,43 @@ class Notifier:
             for post in posts:
                 await self.post_announcement(post["native_id"], now=now)
         fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
+        enabled = {
+            r["kind"]
+            for r in await self.db.rows(
+                "SELECT DISTINCT r.kind FROM group_event_reminders r "
+                "JOIN groups g ON g.id=r.group_id AND g.archived=0"
+            )
+        }
         for kind, query in UPCOMING.items():
             if kind == "discord" and (not native_ready or not self.bot.config.event_role_id):
                 continue
             settings = await self.settings(kind)
-            offsets = list(REMINDER_OFFSETS) if kind == "task_deadline" else settings["offsets"]
+            has_groups = kind in enabled
+            offsets = (
+                list(REMINDER_OFFSETS)
+                if kind == "task_deadline" or has_groups
+                else settings["offsets"]
+            )
             if not offsets:
                 continue
             cursor = self.cursors.get(kind, (0, 0))
+            params = (now, now + max(offsets) * 60, *cursor)
+            if has_groups:
+                query = GROUP_REMINDERS.format(upcoming=query)
+                params = (kind, *params)
             rows = await self.db.rows(
                 f"SELECT * FROM ({query}) WHERE (due,subject_id)>(?,?) "
                 "ORDER BY due,subject_id LIMIT 250",
-                (now, now + max(offsets) * 60, *cursor),
+                params,
             )
             self.cursors[kind] = (
                 (rows[-1]["due"], rows[-1]["subject_id"]) if len(rows) == 250 else (0, 0)
             )
             for row in rows:
+                rules = json.loads(row.get("group_settings", "[]"))
+                if rules:
+                    await self.send_group_reminders(guild, kind, row, now, rules)
+                    continue
                 active = settings
                 if kind == "task_deadline":
                     if not row["config"]:
@@ -258,6 +355,29 @@ class Notifier:
                             now,
                             ledger=f"{kind}:dm:{uid}",
                         )
+
+    async def send_group_reminders(self, guild, kind, row, now, rules):
+        channels = {}
+        for rule in rules:
+            due = [o for o in rule["offsets"] if row["due"] - o * 60 <= now]
+            if not due:
+                continue
+            channel = rule["channel_id"]
+            minutes = min(due)
+            # If groups share a channel, the closest due interval wins. Ties use group ID order.
+            if channel not in channels or minutes < channels[channel][0]:
+                channels[channel] = (minutes, rule)
+        for channel, (minutes, rule) in channels.items():
+            await self.send_reminder(
+                guild,
+                kind,
+                row,
+                minutes,
+                channel,
+                rule,
+                now,
+                ledger=f"{kind}:group-channel:{channel}",
+            )
 
     async def send_reminder(
         self, guild, kind, row, minutes, channel_id, settings, now, *, ledger=None

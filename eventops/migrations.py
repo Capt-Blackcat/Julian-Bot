@@ -143,6 +143,17 @@ MIGRATIONS = {
         "ALTER TABLE reminder_deliveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE event_announcements ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
     ),
+    30301: (
+        "ALTER TABLE instance ADD COLUMN restriction_role_id INTEGER",
+        """CREATE TABLE group_event_reminders (
+            group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('discord','internal','event_deadline')),
+            channel_id INTEGER NOT NULL,
+            offsets TEXT NOT NULL,
+            role_id INTEGER,
+            PRIMARY KEY(group_id,kind)
+        )""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

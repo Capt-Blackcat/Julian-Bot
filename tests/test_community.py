@@ -332,7 +332,7 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     )
     member.roles = [SimpleNamespace(id=3)]
     member.guild_permissions = discord.Permissions(administrator=True)
-    command = tree.get_command("сервис").get_command("правка_статы")
+    command = tree.get_command("адм").get_command("сервис").get_command("правка_статы")
     with pytest.raises(UserError, match="только владельцу"):
         await command.callback(interaction, eid, member, "player", True, "Проверка")
     panel = ReputationView(bot, member.id, owner.id)

@@ -1,0 +1,522 @@
+"""Первоначальная настройка из одного сообщения /адм джул."""
+
+import json
+
+import discord
+
+from .access import require_owner
+from .domain import UserError, fetch_one, record_change
+from .feedback_setup import FeedbackTemplate
+from .notifications import (
+    EVENT_REMINDERS,
+    REMINDER_OFFSETS,
+    REMINDER_TYPES,
+    destination,
+    save_group_reminder,
+)
+from .settings import format_settings, save_settings
+from .task_reminders import ReminderForm
+from .ui import SafeView, error_reply, escaped, selected_channel
+
+STEPS = ("Пространства", "Роли", "События Discord", "Напоминания", "Итог")
+PAGE_SIZE = 25
+
+
+def role_select(role_id=None):
+    return discord.ui.RoleSelect(
+        min_values=0,
+        required=False,
+        default_values=[
+            discord.SelectDefaultValue(id=role_id, type=discord.SelectDefaultValueType.role)
+        ]
+        if role_id
+        else (),
+    )
+
+
+def channel_select(types, channel_id=None, *, required=False):
+    return discord.ui.ChannelSelect(
+        channel_types=types,
+        min_values=int(required),
+        required=required,
+        default_values=[
+            discord.SelectDefaultValue(id=channel_id, type=discord.SelectDefaultValueType.channel)
+        ]
+        if channel_id
+        else (),
+    )
+
+
+def format_task_schedule(config):
+    if not config:
+        return "Выключены"
+    settings = json.loads(config)
+    intervals = ", ".join(REMINDER_OFFSETS[k] for k in settings["offsets"])
+    channel = settings["channel_id"]
+    where = f"<#{channel}>" if channel else "ЛС назначенным"
+    return f"{where} · {intervals}"
+
+
+class SetupWizard(SafeView):
+    def __init__(self, bot, owner):
+        super().__init__(bot, owner)
+        self.step = 0
+        self.group_id = None
+        self.page = 0
+        self.values = {}
+
+    def check(self, interaction):
+        require_owner(self.bot, interaction)
+        if interaction.user.id != self.user_id:
+            raise UserError("Открой свой мастер через /адм джул.")
+
+    async def interaction_check(self, interaction):
+        try:
+            self.check(interaction)
+        except UserError as exc:
+            await error_reply(interaction, exc)
+            return False
+        return True
+
+    async def redraw(self, interaction):
+        await interaction.edit_original_response(embed=await self.render(), view=self)
+
+    async def render(self):
+        self.clear_items()
+        self.values = await self.bot.db.one(
+            "SELECT i.organizer_role_id,i.event_role_id,i.timezone,i.default_time, "
+            "i.voice_channel_id, "
+            "i.revision,i.native_group_id,length(i.cover) AS cover_bytes, "
+            "coalesce(i.restriction_role_id,"
+            "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
+            "FROM instance i WHERE id=1"
+        )
+        self.values.update(
+            organizer_role_id=self.bot.config.organizer_role_id,
+            event_role_id=self.bot.config.event_role_id,
+            timezone=str(self.bot.config.timezone),
+        )
+        embed = discord.Embed(title=f"Настройка Julian · {STEPS[self.step]}", color=0xA878FF)
+        embed.set_footer(
+            text=f"Шаг {self.step + 1} из {len(STEPS)} · шаги можно пропускать и открывать снова"
+        )
+        menu = discord.ui.Select(
+            placeholder="Перейти к шагу",
+            row=0,
+            options=[
+                discord.SelectOption(label=label, value=str(i), default=i == self.step)
+                for i, label in enumerate(STEPS)
+            ],
+        )
+
+        async def change(interaction):
+            self.check(interaction)
+            await interaction.response.defer()
+            self.step = int(menu.values[0])
+            await self.redraw(interaction)
+
+        menu.callback = change
+        self.add_item(menu)
+        if self.step in (0, 3):
+            await self.groups(embed)
+        elif self.step == 1:
+            embed.description = (
+                "**Организатор** даёт доступ к /адм. Назначай эту роль вручную в Discord.\n"
+                "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
+                "Роль снимается, когда открытых записей больше нет.\n"
+                "**Ограничение** Julian выдаёт на время активной санкции за неявки, "
+                "а после её истечения снимает. Пока действует санкция, роль участия не выдаётся."
+            )
+            fields = (
+                ("Организатор", "organizer_role_id"),
+                ("Участие", "event_role_id"),
+                ("Ограничение", "restriction"),
+            )
+            configured = [
+                f"{label} · " + (f"<@&{self.values[key]}>" if self.values[key] else "не выбрана")
+                for label, key in fields
+            ]
+            embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
+            self.modal("Выбрать роли", RolesForm)
+        elif self.step == 2:
+            embed.description = (
+                "Julian подставляет этот голосовой канал при анонсе события MEM. "
+                "Для конкретного анонса можно выбрать другой."
+            )
+            voice = self.values["voice_channel_id"]
+            embed.add_field(name="Голосовой канал", value=f"<#{voice}>" if voice else "Не выбран")
+            embed.add_field(name="Часовой пояс", value=self.values["timezone"])
+            embed.add_field(name="Время", value=self.values["default_time"] or "Не задано")
+            post = await self.bot.db.one(
+                "SELECT channel_id,role_id FROM announcement_defaults WHERE id=1"
+            )
+            if post:
+                embed.add_field(
+                    name="Пост по умолчанию",
+                    value=f"<#{post['channel_id']}> · <@&{post['role_id']}>",
+                    inline=False,
+                )
+            self.modal("Голосовой канал и время", VoiceForm)
+            self.modal("Канал и роль анонса", lambda wizard: AnnouncementForm(wizard, post))
+        else:
+            embed.description = "Настройки сохраняются при отправке каждой формы."
+            embed.add_field(name="Сохранено", value=format_settings(self.values), inline=False)
+            if self.values["restriction"]:
+                embed.add_field(name="Роль ограничения", value=f"<@&{self.values['restriction']}>")
+            self.modal(
+                "Шаблон отзывов", lambda wizard: FeedbackTemplate(wizard.bot, wizard.user_id)
+            )
+        self.navigation()
+        return embed
+
+    async def groups(self, embed):
+        rows = await self.bot.db.rows(
+            "SELECT id,name,side,task_reminders FROM groups WHERE archived=0 ORDER BY name_key"
+        )
+        current = next((group for group in rows if group["id"] == self.group_id), None)
+        if not current and rows:
+            current = rows[0]
+            self.group_id = current["id"]
+        if not current:
+            self.group_id = None
+        pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.page = min(self.page, pages - 1)
+        if rows:
+            pick = discord.ui.Select(
+                placeholder="Выбрать группу",
+                row=1,
+                options=[
+                    discord.SelectOption(
+                        label=f"{r['side']} · {r['name']}",
+                        value=str(r["id"]),
+                        default=r["id"] == self.group_id,
+                    )
+                    for r in rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
+                ],
+            )
+
+            async def select(interaction):
+                self.check(interaction)
+                await interaction.response.defer()
+                self.group_id = int(pick.values[0])
+                await self.redraw(interaction)
+
+            pick.callback = select
+            self.add_item(pick)
+        if self.step == 0:
+            embed.description = (
+                "**ADM** — внутренние планы и задачи команды.\n"
+                "**MEM** — события для участников, которые можно анонсировать в Discord.\n"
+                "В одном событии можно объединить несколько групп одной стороны."
+            )
+            self.modal("Создать группу", GroupForm)
+            native = next((r for r in rows if r["id"] == self.values["native_group_id"]), None)
+            if native:
+                embed.add_field(
+                    name="Группа импорта Discord", value=escaped(native["name"]), inline=False
+                )
+            if current and current["side"] == "MEM":
+                self.action(
+                    "Импортировать сюда",
+                    self.set_import,
+                    row=2,
+                    disabled=current["id"] == self.values["native_group_id"],
+                )
+        else:
+            embed.description = (
+                "Выбери группу. Для её событий можно задать канал, интервалы и упоминание. "
+                "При совпадении каналов Julian объединяет напоминания. "
+                "Задачи могут наследовать настройки своей группы."
+            )
+            if current:
+                schedules = await self.bot.db.rows(
+                    "SELECT * FROM group_event_reminders WHERE group_id=? ORDER BY kind",
+                    (self.group_id,),
+                )
+                for rule in schedules:
+                    offsets = ", ".join(REMINDER_OFFSETS[k] for k in json.loads(rule["offsets"]))
+                    embed.add_field(
+                        name=REMINDER_TYPES[rule["kind"]],
+                        value=f"<#{rule['channel_id']}> · {offsets}",
+                        inline=False,
+                    )
+                if not schedules:
+                    embed.add_field(name="События", value="Используются общие правила сервера.")
+                embed.add_field(
+                    name="Дедлайны задач",
+                    value=format_task_schedule(current["task_reminders"]),
+                )
+                self.modal("События группы", lambda wizard: GroupEventForm(wizard, current))
+                self.modal(
+                    "Дедлайны задач",
+                    lambda wizard: ReminderForm(
+                        wizard.bot, wizard.user_id, group_id=current["id"], wizard=wizard
+                    ),
+                )
+            else:
+                embed.add_field(
+                    name="Групп пока нет", value="Создай первую на шаге «Пространства»."
+                )
+        if pages > 1:
+            for label, delta in (("‹ Группы", -1), ("Группы ›", 1)):
+
+                async def turn(interaction, delta=delta):
+                    await interaction.response.defer()
+                    self.page += delta
+                    await self.redraw(interaction)
+
+                self.action(label, turn, row=3, disabled=not 0 <= self.page + delta < pages)
+
+    async def set_import(self, interaction):
+        self.check(interaction)
+        group_id = self.group_id
+        await interaction.response.defer()
+        async with self.bot.db.transaction() as conn:
+            group = await fetch_one(
+                conn, "SELECT id FROM groups WHERE id=? AND side='MEM' AND archived=0", (group_id,)
+            )
+            if not group:
+                raise UserError("Выбери действующую группу MEM.")
+            result = await conn.execute(
+                "UPDATE instance SET native_group_id=? WHERE id=1 AND native_group_id IS NOT ?",
+                (group_id, group_id),
+            )
+            if result.rowcount:
+                await record_change(
+                    conn, self.user_id, "settings", "group.import", "group", group_id, {}
+                )
+        self.bot.roles.requested = True
+        await self.redraw(interaction)
+
+    def action(self, label, callback, *, row, disabled=False, style=discord.ButtonStyle.secondary):
+        button = discord.ui.Button(label=label, row=row, disabled=disabled, style=style)
+
+        async def run(interaction):
+            self.check(interaction)
+            await callback(interaction)
+
+        button.callback = run
+        self.add_item(button)
+
+    def modal(self, label, form):
+        async def show(interaction):
+            await interaction.response.send_modal(form(self))
+
+        self.action(label, show, row=2)
+
+    def navigation(self):
+        for label, delta in (("Назад", -1), ("Далее", 1)):
+
+            async def go(interaction, delta=delta):
+                await interaction.response.defer()
+                self.step += delta
+                await self.redraw(interaction)
+
+            self.action(label, go, row=4, disabled=not 0 <= self.step + delta < len(STEPS))
+
+        async def close(interaction):
+            self.stop()
+            await interaction.response.edit_message(content="Мастер закрыт.", embed=None, view=None)
+
+        self.action("Завершить" if self.step == len(STEPS) - 1 else "Закрыть", close, row=4)
+
+
+class WizardForm(discord.ui.Modal):
+    def __init__(self, wizard):
+        super().__init__(timeout=600)
+        self.wizard = wizard
+        self.revision = wizard.values.get("revision")
+
+    def field(self, label, component, description=None):
+        self.add_item(discord.ui.Label(text=label, component=component, description=description))
+        return component
+
+    async def update(self, interaction, updates):
+        wizard = self.wizard
+        wizard.check(interaction)
+        if not updates:
+            raise UserError("Выбери хотя бы одно изменение.")
+        await interaction.response.defer()
+        await save_settings(wizard.bot, interaction.guild, wizard.user_id, self.revision, updates)
+        await wizard.redraw(interaction)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class GroupForm(WizardForm, title="Новая группа"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.name_input = self.field("Название", discord.ui.TextInput(max_length=60))
+        self.side = self.field(
+            "Пространство",
+            discord.ui.Select(
+                options=[
+                    discord.SelectOption(label="ADM · Работа команды", value="ADM"),
+                    discord.SelectOption(label="MEM · События участников", value="MEM"),
+                ]
+            ),
+        )
+
+    async def on_submit(self, interaction):
+        wizard = self.wizard
+        wizard.check(interaction)
+        await interaction.response.defer()
+        group = await wizard.bot.planner.add_group(
+            str(self.name_input), self.side.values[0], actor=wizard.user_id
+        )
+        wizard.group_id = group["id"]
+        await wizard.redraw(interaction)
+
+
+class RolesForm(WizardForm, title="Роли Julian"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.inputs = {
+            key: self.field(label, role_select(wizard.values.get(source)))
+            for key, source, label in (
+                ("organizer_role_id", "organizer_role_id", "Доступ к /адм"),
+                ("event_role_id", "event_role_id", "Участие по «Интересно»"),
+                ("restriction_role_id", "restriction", "Временное ограничение за неявки"),
+            )
+        }
+
+    async def on_submit(self, interaction):
+        updates = {key: field.values[0].id for key, field in self.inputs.items() if field.values}
+        await self.update(interaction, updates)
+
+
+class VoiceForm(WizardForm, title="Канал и время событий"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.channel = self.field(
+            "Голосовой канал",
+            channel_select([discord.ChannelType.voice], wizard.values["voice_channel_id"]),
+        )
+        self.timezone = self.field(
+            "Часовой пояс",
+            discord.ui.TextInput(required=False, default=wizard.values["timezone"], max_length=60),
+        )
+        self.clock = self.field(
+            "Время по умолчанию",
+            discord.ui.TextInput(
+                required=False,
+                default=wizard.values["default_time"],
+                placeholder="19:00",
+                max_length=5,
+            ),
+        )
+
+    async def on_submit(self, interaction):
+        updates = {
+            key: value
+            for key, value in (
+                ("voice_channel_id", selected_channel(self.channel)),
+                ("timezone", str(self.timezone).strip() or None),
+                ("default_time", str(self.clock).strip() or None),
+            )
+            if value is not None
+        }
+        await self.update(interaction, updates)
+
+
+class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
+    def __init__(self, wizard, post):
+        super().__init__(wizard)
+        self.channel = self.field(
+            "Канал поста",
+            channel_select(
+                [discord.ChannelType.text, discord.ChannelType.news],
+                (post or {}).get("channel_id"),
+                required=True,
+            ),
+        )
+        self.role = self.field("Роль для упоминания", role_select((post or {}).get("role_id")))
+
+    async def on_submit(self, interaction):
+        wizard = self.wizard
+        wizard.check(interaction)
+        channel = selected_channel(self.channel)
+        if not self.role.values:
+            raise UserError("Выбери роль для анонса.")
+        role = self.role.values[0].id
+        destination(interaction.guild, channel, role, actor=interaction.user)
+        await interaction.response.defer()
+        async with wizard.bot.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO announcement_defaults VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET channel_id=excluded.channel_id,"
+                "role_id=excluded.role_id",
+                (channel, role),
+            )
+            await record_change(
+                conn,
+                wizard.user_id,
+                "settings",
+                "announcement.settings",
+                "guild",
+                interaction.guild_id,
+                {"channel": channel, "role": role},
+            )
+        await wizard.redraw(interaction)
+
+
+class GroupEventForm(WizardForm, title="Напоминания о событиях группы"):
+    def __init__(self, wizard, group):
+        super().__init__(wizard)
+        self.group_id = group["id"]
+        self.kind = self.field(
+            "О чём напоминать",
+            discord.ui.Select(
+                options=[
+                    discord.SelectOption(label=REMINDER_TYPES[k], value=k)
+                    for k in EVENT_REMINDERS
+                    if k != "discord" or group["side"] == "MEM"
+                ]
+            ),
+        )
+        self.channel = self.field(
+            "Канал",
+            channel_select([discord.ChannelType.text, discord.ChannelType.news]),
+            "Выбери текстовый канал для правила.",
+        )
+        self.intervals = self.field(
+            "Когда",
+            discord.ui.Select(
+                min_values=0,
+                max_values=3,
+                required=False,
+                options=[
+                    discord.SelectOption(label=label, value=str(i))
+                    for i, label in REMINDER_OFFSETS.items()
+                ],
+            ),
+        )
+        self.role = self.field(
+            "Роль для упоминания",
+            role_select(),
+            "Для старта Discord Julian использует настроенную роль участия.",
+        )
+
+        self.reset = self.field("Вернуть общее правило сервера", discord.ui.Checkbox())
+
+    async def on_submit(self, interaction):
+        wizard = self.wizard
+        wizard.check(interaction)
+        channel = selected_channel(self.channel)
+        if not channel and not self.reset.value:
+            raise UserError("Выбери канал или явно верни общее правило.")
+        await interaction.response.defer()
+        await save_group_reminder(
+            wizard.bot.db,
+            interaction.guild,
+            interaction.user,
+            wizard.bot.config.organizer_role_id,
+            wizard.bot.config.event_role_id,
+            self.group_id,
+            self.kind.values[0],
+            channel_id=None if self.reset.value else channel,
+            offsets=[int(k) for k in self.intervals.values],
+            role_id=self.role.values[0].id if self.role.values else None,
+        )
+        await wizard.redraw(interaction)

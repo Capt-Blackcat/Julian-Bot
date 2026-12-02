@@ -120,22 +120,14 @@ async def test_command_tree_constructs_and_serializes():
     bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
     commands = bot.tree.get_commands()
     assert {c.name for c in commands} == {
-        "календарь",
-        "событие",
-        "задача",
-        "журнал",
-        "сервис",
-        "группа",
-        "напоминания",
+        "адм",
         "помощь",
         "help",
-        "орг",
-        "персонажи",
-        "ачивки",
         "я",
         "профиль",
-        "ачивка",
+        "персонажи",
         "репутация",
+        "ачивки",
     }
     for command in commands:
         payload = command.to_dict(bot.tree)
@@ -183,11 +175,11 @@ async def test_both_help_commands_hide_commands_without_organizer_role():
         message = interaction.response.send_message.await_args.kwargs
         assert message["ephemeral"]
         assert message["embed"].title == "Julian · Профиль"
-        assert not any(field.name.startswith("/орг") for field in message["embed"].fields)
+        assert not any(field.name.startswith("/адм") for field in message["embed"].fields)
         assert message["view"]
 
     user.roles = [SimpleNamespace(id=3)]
-    await bot.tree.get_command("help").callback(interaction)
+    await bot.tree.get_command("адм").get_command("помощь").callback(interaction)
     view = interaction.response.send_message.await_args.kwargs["view"]
     next_page = next(item for item in view.children if getattr(item, "label", "") == "Дальше →")
     user.roles = []

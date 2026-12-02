@@ -89,10 +89,10 @@ def filter_rows(rows, view):
 
 
 class MyWorkspace(ResultsView):
-    def __init__(self, bot, user_id, interaction):
+    def __init__(self, bot, user_id, *, admin):
         super().__init__(bot, user_id)
         self.private = False
-        self.admin = organizer(bot, interaction)
+        self.admin = admin
         self.group_filter = self.state_filter = None
         self.sort = "due"
         self.section = "task"

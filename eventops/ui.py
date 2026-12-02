@@ -109,7 +109,7 @@ async def error_reply(interaction, error):
         message = str(error)
     else:
         log.error("Discord interaction failed", exc_info=(type(error), error, error.__traceback__))
-        message = "Упс, я споткнулся. Подробности в журнале бота или в /сервис статус."
+        message = "Упс, я споткнулся. Подробности в журнале бота или в /адм сервис статус."
     if interaction.response.is_done():
         await interaction.followup.send(message, ephemeral=True)
     else:
@@ -857,7 +857,7 @@ class EventActions(SafeView):
             title=f"Событие #{self.event_id} · {event['title']}"[:256],
             description=f"**{EVENT_STATES[event['state']]}**\n"
             f"Ведут событие · {display_people(event, limit=8)}\n"
-            f"Явка · /событие завершить событие:{self.event_id}",
+            f"Явка · /адм событие завершить событие:{self.event_id}",
             color=0xA878FF,
         )
         self.clear_items()
@@ -1249,7 +1249,7 @@ class PublicPanel(discord.ui.View):
             "SELECT 1 FROM panels WHERE message_id=?", (interaction.message.id,)
         )
         if not row:
-            raise UserError("Плашка удалена из списка. Вызови /календарь показать.")
+            raise UserError("Плашка удалена из списка. Вызови /адм календарь.")
         await send_month(self.bot, interaction)
 
     async def on_error(self, interaction, error, item):

@@ -510,7 +510,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    group = bot.tree.get_command("событие")
+    group = bot.tree.get_command("адм").get_command("событие")
     command = group.get_command("анонсировать")
     cover = Mock(
         spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"GIF89atest")
@@ -559,9 +559,9 @@ async def test_calendar_panel_and_month_are_private(task_ui):
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    calendar = bot.tree.get_command("календарь")
-    assert calendar.get_command("плашка") is None
-    await calendar.get_command("показать").callback(interaction)
+    calendar = bot.tree.get_command("адм").get_command("календарь")
+    assert bot.tree.get_command("календарь") is None
+    await calendar.callback(interaction)
     interaction.response.defer.assert_awaited_with(ephemeral=True)
     assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
     channel.send.assert_not_awaited()
@@ -580,7 +580,7 @@ async def test_internal_event_without_schedule_accepts_deadline_later(task_ui, p
     bot = view.bot
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    events = bot.tree.get_command("событие")
+    events = bot.tree.get_command("адм").get_command("событие")
     await events.get_command("добавить").callback(
         interaction, название="Джулиан", группа="Ивент", описание="Описание", **schedule
     )
@@ -620,7 +620,7 @@ async def test_event_creation_with_schedule_and_groups(task_ui, planner):
     bot = view.bot
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    group = bot.tree.get_command("событие")
+    group = bot.tree.get_command("адм").get_command("событие")
     create = group.get_command("добавить")
     await create.callback(
         interaction,
@@ -644,7 +644,7 @@ async def test_open_event_accepts_title_and_opens_picker_without_argument(task_u
     bot = view.bot
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    group = bot.tree.get_command("событие")
+    group = bot.tree.get_command("адм").get_command("событие")
     command = group.get_command("открыть")
     options = command.to_dict(group)["options"]
     assert options[0]["type"] == discord.AppCommandOptionType.string.value
@@ -670,7 +670,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    groups = bot.tree.get_command("группа")
+    groups = bot.tree.get_command("адм").get_command("группа")
     await groups.get_command("показать").callback(interaction)
     menu = interaction.followup.send.await_args.kwargs["view"]
     assert isinstance(menu, GroupsView) and interaction.followup.send.await_args.kwargs["ephemeral"]
@@ -724,7 +724,7 @@ async def test_groups_select_changes_across_pages_and_move_keeps_other_membershi
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    group = bot.tree.get_command("группа")
+    group = bot.tree.get_command("адм").get_command("группа")
     for number in range(8):
         await planner.add_group(f"A {number}", "MEM", actor=42)
     await group.get_command("добавить").callback(
@@ -766,7 +766,7 @@ async def test_create_in_group_then_rename_and_remove_its_membership(task_ui, pl
     client = discord.Client(intents=discord.Intents.none())
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
-    group = bot.tree.get_command("группа")
+    group = bot.tree.get_command("адм").get_command("группа")
     await group.get_command("показать").callback(interaction, группа="Дискорд")
     events = interaction.followup.send.await_args.kwargs["view"]
     create = await open_form(events, interaction, "Создать событие")
@@ -805,8 +805,8 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
     event_id = view.event_id
-    events = bot.tree.get_command("событие")
-    assert bot.tree.get_command("журнал").get_command("удалить_заметку") is None
+    events = bot.tree.get_command("адм").get_command("событие")
+    assert bot.tree.get_command("журнал") is None
     interaction.user.roles = []
     with pytest.raises(UserError, match="роли организатора"):
         await events.get_command("удалить").callback(
@@ -825,7 +825,7 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     change = await db.one(
         "SELECT id FROM changes WHERE operation='event.archive' AND object_id=?", (event_id,)
     )
-    grep = bot.tree.get_command("орг").get_command("греп")
+    grep = bot.tree.get_command("адм").get_command("греп")
     arguments = dict(восстановить=change["id"], причина="Вернуть событие")
     with pytest.raises(UserError, match="владельцу"):
         await grep.callback(interaction, **arguments)
@@ -846,7 +846,7 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     install_commands(bot)
     role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
     interaction.guild.get_role = {role.id: role}.get
-    reminder = bot.tree.get_command("напоминания")
+    reminder = bot.tree.get_command("адм").get_command("напоминания")
     await reminder.get_command("настроить").callback(interaction, тип="internal")
     form = interaction.response.send_modal.await_args.args[0]
     await submit_fields(

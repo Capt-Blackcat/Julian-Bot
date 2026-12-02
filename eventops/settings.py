@@ -18,6 +18,7 @@ SETTING_KEYS = {
     "default_time",
     "voice_channel_id",
     "cover",
+    "restriction_role_id",
 }
 
 
@@ -72,6 +73,7 @@ def validate_settings(guild, values):
 async def load_settings(bot):
     values = await bot.db.one(
         "SELECT organizer_role_id,event_role_id,timezone,default_time,voice_channel_id,revision,"
+        "restriction_role_id,"
         "length(cover) AS cover_bytes FROM instance WHERE id=1"
     )
     bot.config = replace(
@@ -106,6 +108,55 @@ def format_settings(values):
     )
 
 
+async def save_settings(bot, guild, actor, revision, updates):
+    if not updates or set(updates) - SETTING_KEYS:
+        raise ValueError("Invalid settings")
+    async with bot.db.transaction() as conn:
+        current = dict((await conn.execute_fetchall("SELECT * FROM instance WHERE id=1"))[0])
+        if current["revision"] != revision:
+            raise UserError("Настройки изменились. Открой /адм джул ещё раз.")
+        effective = current | updates
+        effective["organizer_role_id"] = (
+            effective["organizer_role_id"] or bot.config.organizer_role_id
+        )
+        effective["event_role_id"] = effective["event_role_id"] or bot.config.event_role_id
+        restriction = effective["restriction_role_id"]
+        if restriction is None:
+            legacy = await conn.execute_fetchall("SELECT restriction_role FROM settings WHERE id=1")
+            restriction = legacy[0][0] if legacy else None
+        if restriction and (
+            restriction == effective["event_role_id"]
+            or restriction == effective["organizer_role_id"]
+        ):
+            raise UserError("Для ограничения нужна отдельная роль.")
+        if "restriction_role_id" in updates:
+            bot.community.restriction_role(
+                guild,
+                restriction,
+                reserved=(effective["event_role_id"], effective["organizer_role_id"]),
+            )
+        validate_settings(guild, effective)
+        fields = ", ".join(f"{key}=?" for key in updates)
+        await conn.execute(
+            f"UPDATE instance SET {fields},revision=revision+1 WHERE id=1",
+            tuple(effective[key] for key in updates),
+        )
+        detail = {k: {"was": current[k], "now": effective[k]} for k in updates if k != "cover"}
+        if "cover" in updates:
+            detail["cover_bytes"] = len(updates["cover"])
+        await record_change(
+            conn,
+            actor,
+            "settings",
+            "settings.edit",
+            "guild",
+            guild.id,
+            detail,
+        )
+    await load_settings(bot)
+    bot.roles.requested = True
+
+
 class SetupConfirmation(SafeView):
     def __init__(self, bot, actor, revision, updates):
         super().__init__(bot, actor)
@@ -118,39 +169,7 @@ class SetupConfirmation(SafeView):
         if interaction.user.id != self.user_id:
             raise UserError("Открой собственную настройку.")
         await interaction.response.defer()
-        async with self.bot.db.transaction() as conn:
-            current = dict((await conn.execute_fetchall("SELECT * FROM instance WHERE id=1"))[0])
-            if current["revision"] != self.revision:
-                raise UserError("Настройки изменились. Открой /орг джул ещё раз.")
-            effective = current | self.updates
-            effective["organizer_role_id"] = (
-                effective["organizer_role_id"] or self.bot.config.organizer_role_id
-            )
-            effective["event_role_id"] = effective["event_role_id"] or self.bot.config.event_role_id
-            validate_settings(interaction.guild, effective)
-            if set(self.updates) - SETTING_KEYS:
-                raise ValueError("Unknown setting")
-            fields = ", ".join(f"{key}=?" for key in self.updates)
-            await conn.execute(
-                f"UPDATE instance SET {fields},revision=revision+1 WHERE id=1",
-                tuple(effective[key] for key in self.updates),
-            )
-            detail = {
-                k: {"was": current[k], "now": effective[k]} for k in self.updates if k != "cover"
-            }
-            if "cover" in self.updates:
-                detail["cover_bytes"] = len(self.updates["cover"])
-            await record_change(
-                conn,
-                self.user_id,
-                "settings",
-                "settings.edit",
-                "guild",
-                interaction.guild_id,
-                detail,
-            )
-        await load_settings(self.bot)
-        self.bot.roles.requested = True
+        await save_settings(self.bot, interaction.guild, self.user_id, self.revision, self.updates)
         self.stop()
         await interaction.edit_original_response(
             content="Настройки сохранены.", view=None, embed=None
@@ -207,11 +226,14 @@ def install_setup(bot, org):
                 "Сохранить эти настройки?\n" + content, view=view, ephemeral=True
             )
         else:
-            from .feedback_setup import SettingsMenu
+            from .setup_wizard import SetupWizard
 
-            await interaction.followup.send(
-                content + "\nВладелец меняет параметры этой командой. "
-                "Для публикации дайте Julian право управлять событиями.",
-                view=SettingsMenu(bot, interaction.user.id),
-                ephemeral=True,
-            )
+            if interaction.user.id == interaction.guild.owner_id:
+                view = SetupWizard(bot, interaction.user.id)
+                await interaction.followup.send(
+                    embed=await view.render(), view=view, ephemeral=True
+                )
+            else:
+                await interaction.followup.send(
+                    content + "\nМастер доступен владельцу сервера.", ephemeral=True
+                )

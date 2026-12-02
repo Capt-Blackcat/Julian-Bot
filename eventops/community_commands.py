@@ -27,13 +27,11 @@ def require_human(member):
         raise UserError("Выбери участника сервера.")
 
 
-def install_community_commands(bot, event, service):
-    locked = discord.Permissions.none()
+def install_community_commands(bot, org, event, service):
     profile = app_commands.Group(name="профиль", description="Анкеты и репутация участников")
-    achievement = app_commands.Group(
-        name="ачивка", description="Конструктор достижений", default_permissions=locked
-    )
+    achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
     reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
+    moderation = app_commands.Group(name="репутация", description="Модерация явки и репутации")
     credits = [app_commands.Choice(name=label, value=k) for k, label in CONTRIBUTIONS.items()]
 
     @event.command(name="завершить", description="Закрыть событие и записать явку")
@@ -133,7 +131,7 @@ def install_community_commands(bot, event, service):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @reputation.command(name="список", description="Открыть плашку «Список плохих детей»")
+    @moderation.command(name="список", description="Открыть плашку «Список плохих детей»")
     async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
@@ -142,7 +140,7 @@ def install_community_commands(bot, event, service):
             interaction
         )
 
-    @reputation.command(
+    @moderation.command(
         name="исправить", description="Исправить явку, неявку или уважительную причину"
     )
     @app_commands.choices(
@@ -302,7 +300,7 @@ def install_community_commands(bot, event, service):
         icon = checked_emoji(эмодзи, interaction.guild)
         await bot.community.profiles.achievement(название, icon, interaction.user.id)
         await interaction.followup.send(
-            "Ачивка готова. Выдай её через /ачивка выдать.", ephemeral=True
+            "Ачивка готова. Выдай её через /адм ачивка выдать.", ephemeral=True
         )
 
     @achievement.command(name="выдать", description="Назначить готовую ачивку участнику")
@@ -353,5 +351,7 @@ def install_community_commands(bot, event, service):
             bot, interaction.user.id, select_fields(snapshot, [("ачивки", []), ("звёзды", [])])
         ).open(interaction)
 
-    for group in (profile, reputation, achievement, characters):
+    for group in (achievement, moderation):
+        org.add_command(group)
+    for group in (profile, reputation, characters):
         bot.tree.add_command(group)

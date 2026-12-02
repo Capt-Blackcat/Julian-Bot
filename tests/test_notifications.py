@@ -6,7 +6,7 @@ import discord
 import pytest
 
 from eventops.domain import UserError
-from eventops.notifications import Notifier
+from eventops.notifications import Notifier, save_group_reminder
 from eventops.task_reminders import save_schedule
 
 NOW = 2_000_000_000
@@ -130,3 +130,59 @@ async def test_notifications_claim_once_and_retry_known_denials(notifications, d
     )
     assert "sent" in results and channel.send.await_count == 2
     assert (await db.one("SELECT status FROM event_announcements"))["status"] == "sent"
+
+
+async def test_group_event_reminders_override_defaults_without_duplicates(notifications, planner):
+    notifier, channels = notifications
+    guild = notifier.guild()
+    actor = guild.get_member(42)
+    a = await planner.group("Ивент")
+    b = await planner.group("Дискорд")
+    await notifier.configure("internal", [60], channel_id=11)
+    for group in (a, b):
+        await save_group_reminder(
+            notifier.db,
+            guild,
+            actor,
+            3,
+            6,
+            group["id"],
+            "internal",
+            channel_id=12,
+            offsets=[60],
+            role_id=7,
+        )
+    grouped = await planner.create_event(
+        "Событие с настройкой",
+        NOW + 3600,
+        None,
+        "Ивент",
+        42,
+        42,
+        description="Описание",
+    )
+    await planner.change_event_groups(grouped, 42, add=[b["id"]])
+    other = await planner.add_group("Другая группа", "MEM", actor=42)
+    await planner.create_event(
+        "Общее правило",
+        NOW + 3600,
+        None,
+        None,
+        42,
+        42,
+        group_id=other["id"],
+        description="Описание",
+    )
+    await notifier.process(now=NOW)
+    await notifier.process(now=NOW + 1)
+    channels[11].send.assert_awaited_once()
+    channels[12].send.assert_awaited_once()
+    assert "Общее правило" in channels[11].send.await_args.args[0]
+    assert "Событие с настройкой" in channels[12].send.await_args.args[0]
+    assert channels[12].send.await_args.kwargs["allowed_mentions"].to_dict()["roles"] == [7]
+    adm = await planner.add_group("Закрытая группа", "ADM", actor=42)
+    guild.default_role = SimpleNamespace(id=guild.id)
+    with pytest.raises(UserError, match="закрытый канал"):
+        await save_group_reminder(
+            notifier.db, guild, actor, 3, 6, adm["id"], "internal", channel_id=12, offsets=[60]
+        )
