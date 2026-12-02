@@ -59,18 +59,16 @@ async def test_close_once_and_correct_an_excused_absence(db, planner):
     await attendance.correct(event_id, 42, 1, "excused", "Болезнь", now=4 * DAY)
     current = await attendance.reputation(42, now=4 * DAY)
     assert (current["score"], current["strikes"], current["blocked_until"]) == (-2, 2, None)
-    rows = await db.rows(
-        "SELECT user_id,data FROM profiles.jobs WHERE kind='attendance_dm' AND user_id=42"
-    )
+    rows = await db.rows("SELECT user_id,data FROM jobs WHERE kind='attendance_dm' AND user_id=42")
     assert [json.loads(row["data"])["mark"] for row in rows] == [
         "absent",
         "absent",
         "absent",
         "excused",
     ]
-    with closing(sqlite3.connect(db.statistics_path)) as separate:
+    with closing(sqlite3.connect(db.path)) as separate:
         assert separate.execute("SELECT count(*) FROM attendance").fetchone()[0] == 6
-    assert not await db.rows("SELECT 1 FROM main.sqlite_master WHERE name='attendance'")
+    assert len(await db.rows("PRAGMA database_list")) == 1
 
 
 def person(user_id):
@@ -152,15 +150,14 @@ def community_env(db, planner):
 async def test_feedback_invites_only_confirmed_attendees(community_env, eid):
     bot, _, owner, attendee, absentee, *_ = community_env
     await bot.db.write(
-        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
-        " VALUES(1,6,11,10)"
+        "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log) VALUES(1,6,11,10)"
     )
     await bot.planner.edit_event(eid, owner.id, state="done")
     await bot.roles.attendance.close(
         eid, None, owner.id, {absentee.id}, {absentee.id}, {attendee.id}
     )
     await bot.community.open_discussion(bot.get_guild(1), eid)
-    invites = await bot.db.rows("SELECT user_id FROM profiles.jobs WHERE kind='review_dm'")
+    invites = await bot.db.rows("SELECT user_id FROM jobs WHERE kind='review_dm'")
     assert invites == [{"user_id": attendee.id}]
     with pytest.raises(UserError, match="только участникам"):
         await bot.community.feedback(eid, absentee.id, True, [5] * 5, "")
@@ -170,8 +167,7 @@ async def test_anonymous_feedback_only_posts_after_private_log(community_env, ei
     bot, guild, owner, member, other, log_channel, forum, thread, _ = community_env
     service = bot.community
     await bot.db.write(
-        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
-        "VALUES(1,6,11,10)"
+        "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log)VALUES(1,6,11,10)"
     )
     service.restriction_role = Mock()
     await bot.planner.edit_event(eid, owner.id, state="done")
@@ -202,7 +198,7 @@ async def test_anonymous_feedback_only_posts_after_private_log(community_env, ei
         if target.id == guild.default_role.id
         else discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
     )
-    await bot.db.write("UPDATE profiles.jobs SET retry_at=0 WHERE kind='review_log'")
+    await bot.db.write("UPDATE jobs SET retry_at=0 WHERE kind='review_log'")
     await service.process()
     log_channel.send.assert_awaited_once()
     assert f"<@{member.id}>" in log_channel.send.await_args.kwargs["embed"].description
@@ -311,6 +307,8 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     panel = ReputationView(bot, member.id, owner.id)
     await panel.check(interaction)
     member.roles = []
+    await panel.check(interaction)
+    member.guild_permissions = discord.Permissions.none()
     with pytest.raises(UserError, match="роль организатора"):
         await panel.check(interaction)
 
@@ -322,7 +320,7 @@ async def test_expired_restriction_is_not_consumed_by_profile_view(db):
     assert (await attendance.reputation(32))["blocked_until"] is None
     assert await attendance.refresh_expired(int(time.time()))
     assert not await attendance.refresh_expired(int(time.time()))
-    messages = await db.rows("SELECT key FROM profiles.jobs WHERE kind='reputation_dm' ORDER BY id")
+    messages = await db.rows("SELECT key FROM jobs WHERE kind='reputation_dm' ORDER BY id")
     assert [row["key"].split(":")[0] for row in messages] == ["rep-reset", "rep-expired"]
 
 
@@ -333,8 +331,7 @@ async def test_restriction_marker_is_removed_after_expiry(community_env):
     service.restriction_role = Mock(return_value=role)
     guild.get_role = {6: role}.get
     await bot.db.write(
-        "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log)"
-        "VALUES(1,6,11,10)"
+        "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log)VALUES(1,6,11,10)"
     )
     now = int(time.time())
     await service.attendance.reset(member.id, owner.id, 14, "Проверка", now=now)

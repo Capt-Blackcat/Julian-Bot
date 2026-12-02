@@ -203,10 +203,10 @@ async def test_native_completion_checks_roster_and_never_penalizes_blocked_peopl
     assert await sync.complete_with_attendance(event_id, 1, roster, {42}, set()) == (1, 1)
     assert live.status == discord.EventStatus.completed
     assert not player.role_ids and also_interested.role_ids == {2}
-    assert not await db.one("SELECT 1 FROM profiles.attendance WHERE user_id=44")
+    assert not await db.one("SELECT 1 FROM attendance WHERE user_id=44")
     await sync.event_changed(live, deleted=True)
     assert (await sync.bot.planner.event(event_id))["state"] == "done"
-    assert len(await db.rows("SELECT 1 FROM profiles.jobs WHERE kind='review_setup'")) == 1
+    assert len(await db.rows("SELECT 1 FROM jobs WHERE kind='review_setup'")) == 1
 
 
 async def test_external_completion_freezes_roll_call_before_role_removal(db):
@@ -219,8 +219,8 @@ async def test_external_completion_freezes_roll_call_before_role_removal(db):
     await sync.event_changed(live)
     assert not member.role_ids and not await db.rows("SELECT 1 FROM interests")
     assert await sync.attendance.roster(1) == {42}
-    assert not await db.rows("SELECT 1 FROM profiles.attendance")
-    assert await db.one("SELECT 1 FROM profiles.jobs WHERE kind='roll_call'")
+    assert not await db.rows("SELECT 1 FROM attendance")
+    assert await db.one("SELECT 1 FROM jobs WHERE kind='roll_call'")
 
 
 async def test_active_event_end_time_prompts_staff_even_without_discord_finish(db):
@@ -234,9 +234,9 @@ async def test_active_event_end_time_prompts_staff_even_without_discord_finish(d
     await sync.expire()
     assert not member.role_ids
     assert await sync.attendance.roster(1) == {42}
-    jobs = await db.rows("SELECT kind FROM profiles.jobs WHERE kind!='interest_dm'")
+    jobs = await db.rows("SELECT kind FROM jobs WHERE kind!='interest_dm'")
     assert jobs == [{"kind": "roll_call"}]
-    assert (await db.one("SELECT closed_at FROM profiles.event_closures"))["closed_at"] is None
+    assert (await db.one("SELECT closed_at FROM event_closures"))["closed_at"] is None
 
 
 async def test_interest_click_while_blocked_creates_private_notice_without_role(db):
@@ -249,7 +249,7 @@ async def test_interest_click_while_blocked_creates_private_notice_without_role(
     await sync.delta(upcoming, member.id, True)
     await sync.delta(upcoming, member.id, True)
     assert not member.calls
-    notices = await db.rows("SELECT data FROM profiles.jobs WHERE kind='interest_dm'")
+    notices = await db.rows("SELECT data FROM jobs WHERE kind='interest_dm'")
     assert len(notices) == 1 and json.loads(notices[0]["data"])["blocked_until"]
 
 
@@ -388,7 +388,7 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     guild.create_scheduled_event = AsyncMock(return_value=native)
     sync = sync_for(db, guild)
     future = int(time.time()) + 1000
-    eid = await sync.bot.planner.create_event("Party", future, future + 1000, "Group", 42, 42)
+    eid = await sync.bot.planner.create_event("Party", future, future + 1000, "Ивент", 42, 42)
     tid = await sync.bot.planner.add_task(eid, "Prep", 42, None, None, 42)
     assert await sync.announce(eid, "Discord voice", 42) == 500
     await sync.event_changed(native)
@@ -414,7 +414,7 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
         native.name,
         start,
         start + 5_400,
-        "Тест",
+        "Ивент",
         42,
         42,
         description=native.description,
@@ -437,7 +437,7 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
     assert options["end_time"] == native.end_time
     assert (await planner.event(event))["ends"] == start + 5_400
 
-    second = await planner.create_event("Вторая игра", start, start + 10, "Тест", 42, 42)
+    second = await planner.create_event("Вторая игра", start, start + 10, "Ивент", 42, 42)
     guild.create_scheduled_event.return_value = NativeEvent(501)
     await sync.announce(second, "Внешняя площадка", 42)
     options = guild.create_scheduled_event.await_args.kwargs
@@ -454,7 +454,7 @@ async def test_voice_can_publish_without_end_but_external_needs_one(db):
     sync = sync_for(db, guild)
     start = int(time.time()) + 500
     event = await sync.bot.planner.create_event(
-        "Party", start, start + 1, "Group", 42, 42, open_end=True
+        "Party", start, start + 1, "Ивент", 42, 42, open_end=True
     )
     with pytest.raises(UserError, match="должно быть окончание"):
         await sync.announce(event, "Внешнее место", 42)

@@ -1,12 +1,15 @@
 from datetime import datetime
+from typing import Literal
 
 import discord
 from discord import app_commands
 
+from .access import require_owner
 from .community_commands import install_community_commands
 from .domain import TASK_STATES, UserError, audit, group_key
 from .help import HelpView
 from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
+from .settings import install_setup
 from .ui import (
     AuditView,
     CalendarLauncher,
@@ -98,16 +101,23 @@ def install_commands(bot):
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @group.command(name="добавить", description="Создать группу событий")
-    async def add_group(interaction: discord.Interaction, название: str):
+    async def add_group(
+        interaction: discord.Interaction,
+        название: str,
+        сторона: Literal["ADM", "MEM"],
+        импорт_discord: bool = False,
+    ):
         await privileged(bot, interaction)
-        entry = await bot.planner.add_group(название)
+        entry = await bot.planner.add_group(
+            название, сторона, actor=interaction.user.id, native_import=импорт_discord
+        )
         await saved(interaction, f"Группа **{escaped(entry['name'])}** доступна.")
 
     @group.command(name="переименовать", description="Изменить название группы")
     async def rename_group(interaction: discord.Interaction, группа: str, название: str):
         await privileged(bot, interaction)
         entry = await bot.planner.group(группа)
-        name = await bot.planner.rename_group(entry["id"], название)
+        name = await bot.planner.rename_group(entry["id"], название, actor=interaction.user.id)
         await saved(interaction, f"Группа переименована в **{escaped(name)}**.")
 
     @group.command(name="удалить", description="Удалить группу. Её события остаются в списке")
@@ -115,7 +125,7 @@ def install_commands(bot):
         await privileged(bot, interaction)
         confirmation_required(подтвердить)
         entry = await bot.planner.group(группа)
-        await bot.planner.delete_group(entry["id"])
+        await bot.planner.delete_group(entry["id"], actor=interaction.user.id)
         await saved(interaction, f"Группа **{escaped(entry['name'])}** удалена.")
 
     @group.command(name="перенести", description="Перенести событие между двумя группами")
@@ -171,15 +181,15 @@ def install_commands(bot):
         конец="Например 22:00 или 21.4 01:00. Пусто — без окончания",
         описание="Описание из календаря перейдёт в Discord при публикации",
         дедлайн="Срок выполнения, например 21.4 или 21.4 19:00",
-        группа="Первая группа события. Оставь пустым, чтобы выбрать группы позже.",
+        группа="Выбери существующую группу события.",
     )
     async def add_event(
         interaction: discord.Interaction,
         название: str,
+        группа: str,
         дата: str | None = None,
         время: str | None = None,
         конец: str | None = None,
-        группа: str | None = None,
         описание: str | None = None,
         дедлайн: str | None = None,
     ):
@@ -188,6 +198,8 @@ def install_commands(bot):
         day, clock = (
             value.strip() if value and value.strip() != "-" else "" for value in (дата, время)
         )
+        if day and not clock:
+            clock = getattr(bot.config, "default_time", None) or ""
         if bool(day) != bool(clock):
             raise UserError(
                 "Для начала нужны и дата, и время. Если нужен только срок, укажи дедлайн."
@@ -244,7 +256,11 @@ def install_commands(bot):
         entry = await bot.planner.event(событие)
         if not entry:
             raise UserError("Событие не найдено или архивировано.")
-        voice_id = канал.id if канал else None
+        voice_id = (
+            канал.id
+            if канал
+            else (None if место else getattr(bot.config, "voice_channel_id", None))
+        )
         bot.roles.publication_options(entry, место, interaction.user.id, voice_id)
         post = await post_preferences(
             bot.db,
@@ -303,6 +319,7 @@ def install_commands(bot):
 
     @event.command(name="восстановить", description="Вернуть архивированное событие в календарь")
     async def restore(interaction: discord.Interaction, событие: int):
+        require_owner(bot, interaction)
         await privileged(bot, interaction)
         async with bot.db.transaction() as conn:
             rows = await conn.execute_fetchall(
@@ -463,11 +480,11 @@ def install_commands(bot):
             "SELECT count(*) AS total FROM event_announcements "
             "WHERE status IN ('sending','uncertain')"
         )
-        community = await bot.db.one("SELECT * FROM profiles.settings WHERE id=1")
+        community = await bot.db.one("SELECT * FROM settings WHERE id=1")
         delivery = await bot.db.one(
             "SELECT count(*) FILTER(WHERE status='queued') AS queued, "
             "count(*) FILTER(WHERE status='uncertain') AS uncertain "
-            "FROM profiles.jobs"
+            "FROM jobs"
         )
         setup = (
             f"Роль <@&{community['restriction_role']}> · Отзывы <#{community['feedback_channel']}>"
@@ -499,7 +516,6 @@ def install_commands(bot):
             ephemeral=True,
         )
 
-    @app_commands.default_permissions()
     async def help_command(interaction: discord.Interaction):
         view = HelpView(bot, interaction.user.id)
         embed = view.render(interaction)
@@ -515,6 +531,23 @@ def install_commands(bot):
     for command_group in (calendar, event, task, journal, service, group, remind):
         bot.tree.add_command(command_group)
 
+    org = app_commands.Group(
+        name="орг", description="Работа организатора", default_permissions=disabled
+    )
+    org.command(name="события", description="Открыть события и задачи события")(event_list.callback)
+    org.command(name="группы", description="Открыть группы событий")(show_group.callback)
+    org.command(name="задачи", description="Посмотреть задачи по ответственному")(
+        personal_tasks.callback
+    )
+    org.command(name="календарь", description="Открыть календарь организатора")(show.callback)
+
+    @org.command(name="помощь", description="Справка организатора и участника")
+    async def org_help(interaction: discord.Interaction):
+        require_organizer(bot, interaction)
+        await help_command(interaction)
+
+    install_setup(bot, org)
+    bot.tree.add_command(org)
     install_community_commands(bot, event, service)
 
     @bot.tree.error

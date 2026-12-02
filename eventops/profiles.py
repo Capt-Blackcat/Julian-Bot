@@ -46,10 +46,10 @@ def checked_emoji(emoji, guild):
 
 STAT_EVENTS = """
 WITH activity(event_id,kind) AS (
-    SELECT event_id,'player' FROM profiles.attendance WHERE user_id=:user AND status='present'
-    UNION SELECT event_id,kind FROM profiles.event_credits WHERE user_id=:user
+    SELECT event_id,'player' FROM attendance WHERE user_id=:user AND status='present'
+    UNION SELECT event_id,kind FROM event_credits WHERE user_id=:user
     UNION SELECT a.event_id,'organizer' FROM event_assignees a JOIN events linked
-        ON linked.id=a.event_id LEFT JOIN profiles.event_closures c ON c.event_id=a.event_id
+        ON linked.id=a.event_id LEFT JOIN event_closures c ON c.event_id=a.event_id
     WHERE a.user_id=:user AND (linked.discord_id IS NULL OR c.closed_at IS NOT NULL OR EXISTS (
         SELECT 1 FROM audit log WHERE log.event_id=a.event_id
         AND log.action IN ('discord.import','discord.update')
@@ -61,18 +61,19 @@ WITH activity(event_id,kind) AS (
         SELECT 1 FROM event_groups eg JOIN groups g ON g.id=eg.group_id
         WHERE eg.event_id=a.event_id AND g.archived=0
     ) AND NOT EXISTS (
-        SELECT 1 FROM profiles.stat_corrections c
+        SELECT 1 FROM stat_corrections c
         WHERE c.user_id=:user AND c.event_id=a.event_id AND c.kind=a.kind AND c.included=0
     )
     UNION
-    SELECT event_id,kind FROM profiles.stat_corrections WHERE user_id=:user AND included=1
+    SELECT event_id,kind FROM stat_corrections WHERE user_id=:user AND included=1
 )
 SELECT e.id,e.title,e.starts,en.kind,
   (SELECT json_group_array(json_object('id',g.id,'name',g.name))
     FROM event_groups eg JOIN groups g ON g.id=eg.group_id
     WHERE eg.event_id=e.id AND g.archived=0) AS groups
 FROM entries en JOIN events e ON e.id=en.event_id
-WHERE e.state='done' AND e.archived=0
+WHERE e.state='done' AND e.archived=0 AND EXISTS (SELECT 1 FROM event_groups m
+ JOIN groups g ON g.id=m.group_id WHERE m.event_id=e.id AND g.side='MEM' AND g.archived=0)
 ORDER BY e.starts DESC,e.id DESC,en.kind
 """
 
@@ -84,7 +85,7 @@ class Profiles:
     async def snapshot(self, user_id):
         activities = await self.db.rows(STAT_EVENTS, {"user": user_id})
         preference = await self.db.one(
-            "SELECT group_ids FROM profiles.preferences WHERE user_id=?", (user_id,)
+            "SELECT group_ids FROM preferences WHERE user_id=?", (user_id,)
         )
         chosen = set(json.loads(preference["group_ids"])) if preference else None
         events = {}
@@ -107,17 +108,17 @@ class Profiles:
             for event in events.values():
                 event["groups"] = [g for g in event["groups"] if g["id"] in chosen]
         characters = await self.db.rows(
-            "SELECT name,emoji,story FROM profiles.characters WHERE user_id=? ORDER BY id",
+            "SELECT name,emoji,story FROM characters WHERE user_id=? ORDER BY id",
             (user_id,),
         )
         achievements = await self.db.rows(
-            "SELECT a.name,a.emoji,g.actor_id,g.granted_at FROM profiles.achievement_grants g "
-            "JOIN profiles.achievements a ON a.id=g.achievement_id "
+            "SELECT a.name,a.emoji,g.actor_id,g.granted_at FROM achievement_grants g "
+            "JOIN achievements a ON a.id=g.achievement_id "
             "WHERE g.user_id=? ORDER BY g.granted_at DESC,a.id DESC",
             (user_id,),
         )
         kudos = await self.db.rows(
-            "SELECT author_id,message,day FROM profiles.kudos WHERE user_id=? "
+            "SELECT author_id,message,day FROM kudos WHERE user_id=? "
             "ORDER BY created DESC,author_id",
             (user_id,),
         )
@@ -136,18 +137,18 @@ class Profiles:
     async def groups(self, user_id, page_ids, picked, *, all_groups):
         async with self.db.transaction() as conn:
             existing = await fetch_one(
-                conn, "SELECT group_ids FROM profiles.preferences WHERE user_id=?", (user_id,)
+                conn, "SELECT group_ids FROM preferences WHERE user_id=?", (user_id,)
             )
             before = set(json.loads(existing["group_ids"])) if existing else set(all_groups)
             after = (before - set(page_ids)) | set(picked)
             await conn.execute(
-                "INSERT INTO profiles.preferences(user_id,group_ids) VALUES(?,?) "
+                "INSERT INTO preferences(user_id,group_ids) VALUES(?,?) "
                 "ON CONFLICT(user_id) DO UPDATE SET group_ids=excluded.group_ids",
                 (user_id, json.dumps(sorted(after))),
             )
 
     async def show_all_groups(self, user_id):
-        await self.db.write("DELETE FROM profiles.preferences WHERE user_id=?", (user_id,))
+        await self.db.write("DELETE FROM preferences WHERE user_id=?", (user_id,))
 
     async def character(self, user_id, name, emoji, story):
         name = clean_entry(name, NAME_LIMIT, "Имя персонажа")
@@ -155,19 +156,19 @@ class Profiles:
         async with self.db.transaction() as conn:
             count = await fetch_one(
                 conn,
-                "SELECT count(*) AS total FROM profiles.characters WHERE user_id=?",
+                "SELECT count(*) AS total FROM characters WHERE user_id=?",
                 (user_id,),
             )
             key = group_key(name)
             existing = await fetch_one(
                 conn,
-                "SELECT 1 FROM profiles.characters WHERE user_id=? AND name_key=?",
+                "SELECT 1 FROM characters WHERE user_id=? AND name_key=?",
                 (user_id, key),
             )
             if count["total"] >= 12 and not existing:
                 raise UserError("В анкете помещается 12 персонажей.")
             await conn.execute(
-                "INSERT INTO profiles.characters(user_id,name,name_key,emoji,story) "
+                "INSERT INTO characters(user_id,name,name_key,emoji,story) "
                 "VALUES(?,?,?,?,?) "
                 "ON CONFLICT(user_id,name_key) DO UPDATE SET name=excluded.name,"
                 "emoji=excluded.emoji,story=excluded.story",
@@ -177,7 +178,7 @@ class Profiles:
     async def remove_character(self, user_id, name):
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "DELETE FROM profiles.characters WHERE user_id=? AND name_key=?",
+                "DELETE FROM characters WHERE user_id=? AND name_key=?",
                 (user_id, group_key(name)),
             )
             if not cur.rowcount:
@@ -195,13 +196,13 @@ class Profiles:
                 raise UserError("Нужно завершённое событие в группе.")
             if present:
                 await conn.execute(
-                    "INSERT OR IGNORE INTO profiles.event_credits(event_id,user_id,kind,actor_id) "
+                    "INSERT OR IGNORE INTO event_credits(event_id,user_id,kind,actor_id) "
                     "VALUES(?,?,?,?)",
                     (event_id, user_id, kind, actor),
                 )
             else:
                 await conn.execute(
-                    "DELETE FROM profiles.event_credits WHERE event_id=? AND user_id=? AND kind=?",
+                    "DELETE FROM event_credits WHERE event_id=? AND user_id=? AND kind=?",
                     (event_id, user_id, kind),
                 )
 
@@ -214,7 +215,7 @@ class Profiles:
             if event["state"] != "done":
                 raise UserError("Для ручной правки нужно завершённое событие.")
             await conn.execute(
-                "INSERT INTO profiles.stat_corrections"
+                "INSERT INTO stat_corrections"
                 "(event_id,user_id,kind,included,actor_id,reason) "
                 "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,user_id,kind) DO UPDATE "
                 "SET included=excluded.included,actor_id=excluded.actor_id,reason=excluded.reason",
@@ -225,7 +226,7 @@ class Profiles:
         name = clean_entry(name, ACHIEVEMENT_LIMIT, "Название")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT OR IGNORE INTO profiles.achievements(name,name_key,emoji,created_by) "
+                "INSERT OR IGNORE INTO achievements(name,name_key,emoji,created_by) "
                 "VALUES(?,?,?,?)",
                 (name, group_key(name), emoji, actor),
             )
@@ -236,12 +237,12 @@ class Profiles:
     async def grant(self, name, user_id, actor):
         async with self.db.transaction() as conn:
             row = await fetch_one(
-                conn, "SELECT * FROM profiles.achievements WHERE name_key=?", (group_key(name),)
+                conn, "SELECT * FROM achievements WHERE name_key=?", (group_key(name),)
             )
             if not row:
                 raise UserError("Сначала создай достижение через /ачивка создать.")
             cur = await conn.execute(
-                "INSERT OR IGNORE INTO profiles.achievement_grants(achievement_id,user_id,"
+                "INSERT OR IGNORE INTO achievement_grants(achievement_id,user_id,"
                 "actor_id,granted_at) VALUES(?,?,?,?)",
                 (row["id"], user_id, actor, int(time.time())),
             )
@@ -266,7 +267,7 @@ class Profiles:
         day = datetime.fromtimestamp(now, self.timezone).date().isoformat()
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT OR IGNORE INTO profiles.kudos(user_id,author_id,day,message,created) "
+                "INSERT OR IGNORE INTO kudos(user_id,author_id,day,message,created) "
                 "VALUES(?,?,?,?,?)",
                 (user_id, author, day, message, now),
             )
@@ -283,7 +284,7 @@ class Profiles:
         async with self.db.transaction() as conn:
             pending = await fetch_one(
                 conn,
-                "SELECT 1 FROM profiles.requests WHERE requester=? AND owner=? "
+                "SELECT 1 FROM requests WHERE requester=? AND owner=? "
                 "AND expires>? AND state='pending' LIMIT 1",
                 (requester, owner, now),
             )
@@ -291,13 +292,13 @@ class Profiles:
                 raise UserError("По этому участнику уже есть открытый запрос.")
             recent = await fetch_one(
                 conn,
-                "SELECT count(*) AS n FROM profiles.requests WHERE requester=? AND expires>?",
+                "SELECT count(*) AS n FROM requests WHERE requester=? AND expires>?",
                 (requester, now + DAY - 3600),
             )
             if recent["n"] >= 5:
                 raise UserError("Лимит — пять запросов за час.")
             cur = await conn.execute(
-                "INSERT INTO profiles.requests(requester,owner,channel_id,expires) VALUES(?,?,?,?)",
+                "INSERT INTO requests(requester,owner,channel_id,expires) VALUES(?,?,?,?)",
                 (requester, owner, channel_id, now + DAY),
             )
             request_id = cur.lastrowid
@@ -315,7 +316,7 @@ class Profiles:
             if key in ("score", "strikes", "blocked_until")
         }
         return await self.db.write(
-            "INSERT INTO profiles.public_cards(user_id,snapshot,created) VALUES(?,?,?)",
+            "INSERT INTO public_cards(user_id,snapshot,created) VALUES(?,?,?)",
             (snapshot["user_id"], json.dumps(public, ensure_ascii=False), int(time.time())),
         )
 
@@ -324,14 +325,13 @@ class Profiles:
         async with self.db.transaction() as conn:
             row = await fetch_one(
                 conn,
-                "SELECT * FROM profiles.requests WHERE id=? AND owner=? AND state='pending' "
-                "AND expires>?",
+                "SELECT * FROM requests WHERE id=? AND owner=? AND state='pending' AND expires>?",
                 (request_id, owner, now),
             )
             if not row:
                 raise UserError("Этот запрос уже закрыт или устарел.")
             await conn.execute(
-                "UPDATE profiles.requests SET state=? WHERE id=?",
+                "UPDATE requests SET state=? WHERE id=?",
                 ("approved" if consent else "declined", request_id),
             )
             await enqueue(

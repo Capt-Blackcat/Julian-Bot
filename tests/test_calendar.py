@@ -34,39 +34,37 @@ async def test_fresh_database_does_not_open_legacy_schema(tmp_path):
         await fresh.close()
 
 
-async def test_v4_event_records_are_editable_after_upgrade(tmp_path):
-    path = tmp_path / "v4.db"
+@pytest.mark.parametrize("version", [0, 4, 5, 6, 7, 8, 9, 10, 30101])
+async def test_existing_unrelated_or_legacy_file_is_preserved(tmp_path, version):
+    path = tmp_path / "existing.db"
     with closing(sqlite3.connect(path)) as old, old:
         old.executescript(
-            """CREATE TABLE events(
-                id INTEGER PRIMARY KEY, title TEXT NOT NULL, group_name TEXT NOT NULL,
-                starts INTEGER NOT NULL, ends INTEGER NOT NULL, state TEXT NOT NULL,
-                owner_id INTEGER, discord_id INTEGER UNIQUE,
-                open_end INTEGER NOT NULL, archived INTEGER NOT NULL
-            );
-            INSERT INTO events VALUES(5,'Old','Общее',100,200,'planning',NULL,NULL,0,0);
-            PRAGMA user_version=4;"""
+            f"CREATE TABLE sample(id); INSERT INTO sample VALUES(42); "
+            f"PRAGMA user_version={version};"
         )
-    from eventops.domain import Planner
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="DATABASE_PATH"):
+        await Database(path).open()
+    assert path.read_bytes() == original
 
-    database = Database(path)
-    await database.open()
+
+async def test_database_survives_restart_and_rejects_another_guild(tmp_path):
+    path = tmp_path / "julian.db"
+    db = Database(path, guild_id=20)
+    await db.open()
+    await db.write(
+        "INSERT INTO characters(user_id,name,name_key,emoji,story) VALUES(1,'A','a','','')"
+    )
+    await db.close()
+    with pytest.raises(RuntimeError, match="другому серверу"):
+        await Database(path, guild_id=21).open()
+    await db.open()
     try:
-        planner = Planner(database)
-        event = await planner.event(5)
-        assert event["title"] == "Old" and event["description"] == ""
-        await planner.edit_event(5, 42, description="Добавили описание")
-        assert (await database.one("PRAGMA user_version"))["user_version"] == 10
+        assert (await db.one("SELECT name FROM characters"))["name"] == "A"
+        assert not await db.rows("PRAGMA foreign_key_check")
+        assert not await db.rows("SELECT * FROM groups")
     finally:
-        await database.close()
-    await database.open()
-    try:
-        assert (await planner.event(5))["description"] == "Добавили описание"
-        migrated = await planner.group("общее")
-        assert [row["id"] for row in await planner.all_events(group_id=migrated["id"])] == [5]
-        assert {row["name"] for row in await planner.groups()} == {"Дискорд", "Ивент", "Общее"}
-    finally:
-        await database.close()
+        await db.close()
 
 
 async def test_month_search_and_assignments(db, planner):
@@ -75,7 +73,7 @@ async def test_month_search_and_assignments(db, planner):
     day = local_date("19.11", tz)
     assert (day.day, day.month, day.year) == (19, 11, now.year)
     start = int(now.replace(day=1, hour=19, minute=0).timestamp())
-    eid = await planner.create_event("Zomboid", start, start + 1, "Игры", 42, 42, open_end=True)
+    eid = await planner.create_event("Zomboid", start, start + 1, "Ивент", 42, 42, open_end=True)
     tid = await planner.add_task(eid, "Проверить сервер", [44, 43], None, None, 42, deadline=start)
     bot = SimpleNamespace(db=db, planner=planner, config=SimpleNamespace(timezone=tz))
     month = await MonthView(bot, 42).render()

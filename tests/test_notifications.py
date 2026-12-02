@@ -51,7 +51,9 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
 ):
     notifier, channels = notifications
     due = NOW + 1440 * 60
-    event = await planner.create_event("Внутреннее событие", due, None, None, 43, 42, deadline=due)
+    event = await planner.create_event(
+        "Внутреннее событие", due, None, "Ивент", 43, 42, deadline=due
+    )
     task_id = await planner.add_task(event, "Задача @everyone", 43, None, None, 42, deadline=due)
     off = await planner.add_task(event, "Без пинга", 43, None, None, 42, deadline=due)
     await planner.set_task_reminders(off, 42, False)
@@ -98,7 +100,7 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
 
 async def test_notifications_claim_once_and_retry_known_denials(notifications, db, planner):
     notifier, channels = notifications
-    event = await planner.create_event("Игра", NOW + 3600, None, None, 42, 42)
+    event = await planner.create_event("Игра", NOW + 3600, None, "Ивент", 42, 42)
     await db.write("UPDATE events SET discord_id=500 WHERE id=?", (event,))
     await db.write(
         "INSERT INTO event_announcements(native_id,event_id,channel_id,role_id) VALUES(500,?,11,7)",

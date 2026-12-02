@@ -53,13 +53,12 @@ def calculate_reputation(history, now, *, reset=None):
 
 async def replay(conn, user_id, now):
     history = await conn.execute_fetchall(
-        "SELECT status,happened_at FROM profiles.attendance WHERE user_id=? "
-        "ORDER BY happened_at,event_id",
+        "SELECT status,happened_at FROM attendance WHERE user_id=? ORDER BY happened_at,event_id",
         (user_id,),
     )
     reset = await fetch_one(
         conn,
-        "SELECT created,manual_until FROM profiles.reputation_actions "
+        "SELECT created,manual_until FROM reputation_actions "
         "WHERE user_id=? AND action='reset' ORDER BY id DESC LIMIT 1",
         (user_id,),
     )
@@ -69,7 +68,7 @@ async def replay(conn, user_id, now):
 async def recompute(conn, user_id, now):
     state = await replay(conn, user_id, now)
     await conn.execute(
-        "INSERT INTO profiles.reputation(user_id,score,strikes,blocked_until,next_check) "
+        "INSERT INTO reputation(user_id,score,strikes,blocked_until,next_check) "
         "VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET score=excluded.score,"
         "strikes=excluded.strikes,blocked_until=excluded.blocked_until,"
         "next_check=excluded.next_check",
@@ -97,22 +96,22 @@ def reputation_text(row):
 
 async def freeze_roster(conn, event_id, native_id, now, *, candidates=None):
     cur = await conn.execute(
-        "INSERT OR IGNORE INTO profiles.event_closures(event_id,frozen_at) VALUES(?,?)",
+        "INSERT OR IGNORE INTO event_closures(event_id,frozen_at) VALUES(?,?)",
         (event_id, now),
     )
     if cur.rowcount == 0:
         return
     if candidates is None:
         await conn.execute(
-            "INSERT INTO profiles.roster(event_id,user_id) "
+            "INSERT INTO roster(event_id,user_id) "
             "SELECT ?,i.user_id FROM interests i "
-            "LEFT JOIN profiles.reputation r ON r.user_id=i.user_id "
+            "LEFT JOIN reputation r ON r.user_id=i.user_id "
             "WHERE i.event_id=? AND (r.blocked_until IS NULL OR r.blocked_until<=?)",
             (event_id, native_id, now),
         )
     else:
         await conn.executemany(
-            "INSERT INTO profiles.roster(event_id,user_id) VALUES(?,?)",
+            "INSERT INTO roster(event_id,user_id) VALUES(?,?)",
             [(event_id, user_id) for user_id in sorted(set(candidates))],
         )
 
@@ -123,7 +122,7 @@ async def ask_attendance(conn, event_id):
 
 async def mark_finished(conn, event_id, now, *, ask, feedback):
     cur = await conn.execute(
-        "UPDATE profiles.event_closures SET closed_at=? WHERE event_id=? AND closed_at IS NULL",
+        "UPDATE event_closures SET closed_at=? WHERE event_id=? AND closed_at IS NULL",
         (now, event_id),
     )
     if cur.rowcount:
@@ -136,19 +135,19 @@ async def mark_finished(conn, event_id, now, *, ask, feedback):
 async def change_mark(conn, event_id, user_id, status, actor, reason, happened, now):
     old = await fetch_one(
         conn,
-        "SELECT status,reason FROM profiles.attendance WHERE event_id=? AND user_id=?",
+        "SELECT status,reason FROM attendance WHERE event_id=? AND user_id=?",
         (event_id, user_id),
     )
     if old == {"status": status, "reason": reason}:
         return
     await conn.execute(
-        "INSERT INTO profiles.attendance(event_id,user_id,status,happened_at,actor_id,reason) "
+        "INSERT INTO attendance(event_id,user_id,status,happened_at,actor_id,reason) "
         "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,user_id) DO UPDATE SET "
         "status=excluded.status,actor_id=excluded.actor_id,reason=excluded.reason",
         (event_id, user_id, status, happened, actor, reason),
     )
     cur = await conn.execute(
-        "INSERT INTO profiles.reputation_actions(user_id,actor_id,event_id,action,reason,created) "
+        "INSERT INTO reputation_actions(user_id,actor_id,event_id,action,reason,created) "
         "VALUES(?,?,?,?,?,?)",
         (user_id, actor, event_id, status, reason, now),
     )
@@ -173,7 +172,7 @@ class Attendance:
 
     async def reputation(self, user_id, *, now=None):
         now = int(time.time()) if now is None else now
-        row = await self.db.one("SELECT * FROM profiles.reputation WHERE user_id=?", (user_id,))
+        row = await self.db.one("SELECT * FROM reputation WHERE user_id=?", (user_id,))
         if row and row["next_check"] is not None and row["next_check"] <= now:
             async with self.db.lock:
                 return asdict(await replay(self.db.conn, user_id, now))
@@ -181,7 +180,7 @@ class Attendance:
 
     async def roster(self, event_id):
         rows = await self.db.rows(
-            "SELECT user_id FROM profiles.roster WHERE event_id=? ORDER BY user_id", (event_id,)
+            "SELECT user_id FROM roster WHERE event_id=? ORDER BY user_id", (event_id,)
         )
         return {row["user_id"] for row in rows}
 
@@ -200,13 +199,13 @@ class Attendance:
             stored = set(
                 row["user_id"]
                 for row in await conn.execute_fetchall(
-                    "SELECT user_id FROM profiles.roster WHERE event_id=?", (event_id,)
+                    "SELECT user_id FROM roster WHERE event_id=?", (event_id,)
                 )
             )
             if stored != candidates:
                 raise UserError("Список записи изменился. Открой сверку заново.")
             closed = await fetch_one(
-                conn, "SELECT * FROM profiles.event_closures WHERE event_id=?", (event_id,)
+                conn, "SELECT * FROM event_closures WHERE event_id=?", (event_id,)
             )
             if closed["recorded_at"] is not None:
                 raise UserError("Явка уже записана. Правки доступны в «Списке плохих детей».")
@@ -225,7 +224,7 @@ class Attendance:
                     now,
                 )
             await conn.execute(
-                "UPDATE profiles.event_closures SET recorded_at=?,recorded_by=? WHERE event_id=?",
+                "UPDATE event_closures SET recorded_at=?,recorded_by=? WHERE event_id=?",
                 (now, actor, event_id),
             )
             if closed["feedback_thread"]:
@@ -242,13 +241,13 @@ class Attendance:
         now = int(time.time()) if now is None else now
         async with self.db.transaction() as conn:
             closed = await fetch_one(
-                conn, "SELECT * FROM profiles.event_closures WHERE event_id=?", (event_id,)
+                conn, "SELECT * FROM event_closures WHERE event_id=?", (event_id,)
             )
             if not closed or closed["recorded_at"] is None:
                 raise UserError("Сначала запиши явку по событию.")
             row = await fetch_one(
                 conn,
-                "SELECT 1 FROM profiles.attendance WHERE event_id=? AND user_id=?",
+                "SELECT 1 FROM attendance WHERE event_id=? AND user_id=?",
                 (event_id, user_id),
             )
             if not row:
@@ -264,7 +263,7 @@ class Attendance:
         now = int(time.time()) if now is None else now
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO profiles.reputation_actions"
+                "INSERT INTO reputation_actions"
                 "(user_id,actor_id,action,reason,created,manual_until) VALUES(?,?,'reset',?,?,?)",
                 (user_id, actor, reason, now, now + days * DAY if days else None),
             )
@@ -283,7 +282,7 @@ class Attendance:
     async def refresh_expired(self, now):
         async with self.db.transaction() as conn:
             due = await conn.execute_fetchall(
-                "SELECT user_id,blocked_until FROM profiles.reputation WHERE next_check<=?", (now,)
+                "SELECT user_id,blocked_until FROM reputation WHERE next_check<=?", (now,)
             )
             released = False
             for row in due:
@@ -302,7 +301,7 @@ class Attendance:
     async def interested_notice(self, native_id, user_id, granted):
         if not granted:
             current = await self.db.one(
-                "SELECT strikes,blocked_until FROM profiles.reputation WHERE user_id=?", (user_id,)
+                "SELECT strikes,blocked_until FROM reputation WHERE user_id=?", (user_id,)
             )
             if not current or not (current["strikes"] or current["blocked_until"]):
                 return

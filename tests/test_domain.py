@@ -33,7 +33,7 @@ async def test_group_is_private_filter(planner, eid):
 @pytest.mark.parametrize("title", ["", " ", "x" * 121])
 async def test_event_name_validation(planner, title):
     with pytest.raises(UserError):
-        await planner.create_event(title, 1, 2, "Group", 1, 1)
+        await planner.create_event(title, 1, 2, "Ивент", 1, 1)
 
 
 async def test_dates_and_invalid_edit_rollback(planner, eid, db):
@@ -97,7 +97,7 @@ async def test_subtask_cannot_depend_on_parent(planner, eid):
 
 
 async def test_cross_event_parent_and_dependency_rejected(planner, eid):
-    other = await planner.create_event("Other", 1, 2, "X", None, 42)
+    other = await planner.create_event("Other", 1, 2, "Ивент", None, 42)
     tid = await planner.add_task(other, "Other task", None, None, None, 42)
     for parent, dependency in [(tid, None), (None, tid)]:
         with pytest.raises(UserError):
@@ -161,7 +161,7 @@ async def test_concurrent_mutations_are_atomic(planner, eid, db):
 async def test_native_import_deduplicates_preserves_group_and_archive(planner, db):
     native = dict(id=900, title="Native", starts=100, ends=200, status="scheduled")
     event = await planner.sync_native(native)
-    group = await planner.add_group("Game night")
+    group = await planner.add_group("Game night", "MEM", actor=42)
     await planner.change_event_groups(event, 42, add=(group["id"],))
     await planner.archive_event(event, 42)
     await planner.sync_native(native | {"title": "Renamed", "status": "active"})

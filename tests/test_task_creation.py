@@ -44,6 +44,7 @@ def task_ui(db, planner, eid):
         guild_id=1,
         guild=SimpleNamespace(
             id=1,
+            owner_id=99,
             unavailable=False,
             me=object(),
             get_member={42: organizer, 43: assignee}.get,
@@ -504,7 +505,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
 
     async def create(**options):
         assert options["location"] == "Сайт" and "channel" not in options
-        assert options["image"] == b"image"
+        assert options["image"] == b"GIF89atest"
         return SimpleNamespace(
             id=456,
             name=options["name"],
@@ -520,7 +521,9 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     install_commands(bot)
     group = bot.tree.get_command("событие")
     command = group.get_command("анонсировать")
-    cover = Mock(spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"image"))
+    cover = Mock(
+        spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"GIF89atest")
+    )
     options = dict(
         событие=view.event_id, место="Сайт", обложка=cover, пост_канал=channel, пост_роль=role
     )
@@ -595,7 +598,9 @@ async def test_internal_event_without_schedule_accepts_deadline_later(task_ui, p
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
     events = bot.tree.get_command("событие")
-    await events.get_command("добавить").callback(interaction, название="Джулиан", **schedule)
+    await events.get_command("добавить").callback(
+        interaction, название="Джулиан", группа="Ивент", **schedule
+    )
     card = interaction.followup.send.await_args.kwargs["view"]
     event = await planner.event(card.event_id)
     assert event["starts"] is event["ends"] is event["deadline"] is None
@@ -637,6 +642,7 @@ async def test_event_creation_with_schedule_and_groups(task_ui, planner):
     await create.callback(
         interaction,
         название="Новый ивент",
+        группа="Ивент",
         дата="2030-04-20",
         время="19:00",
         конец="2030-04-21 01:00",
@@ -645,7 +651,7 @@ async def test_event_creation_with_schedule_and_groups(task_ui, planner):
     event = next(event for event in await planner.all_events() if event["title"] == "Новый ивент")
     assert event["ends"] - event["starts"] == 6 * 3600 and event["description"] == "Ура!"
 
-    assert event["group_names"] == "[]"
+    assert json.loads(event["group_names"]) == ["Ивент"]
     assert group.get_command("настройки") is None
     await client.close()
 
@@ -738,8 +744,10 @@ async def test_groups_select_changes_across_pages_and_move_keeps_other_membershi
     install_commands(bot)
     group = bot.tree.get_command("группа")
     for number in range(8):
-        await planner.add_group(f"A {number}")
-    await group.get_command("добавить").callback(interaction, название="  Наша группа  ")
+        await planner.add_group(f"A {number}", "MEM", actor=42)
+    await group.get_command("добавить").callback(
+        interaction, название="  Наша группа  ", сторона="MEM"
+    )
     custom = await planner.group("наша ГРУППА")
     first = await planner.group("A 0")
     discord_group = await planner.group("Дискорд")
@@ -797,8 +805,12 @@ async def test_create_in_group_then_rename_and_remove_its_membership(task_ui, pl
     remove = group.get_command("удалить")
     with pytest.raises(UserError, match="подтвердить"):
         await remove.callback(interaction, группа="Дискорд проекты", подтвердить=False)
+    with pytest.raises(UserError, match="последняя группа"):
+        await remove.callback(interaction, группа="Дискорд проекты", подтвердить=True)
+    alternate = await planner.group("Ивент")
+    await planner.change_event_groups(event_id, 42, add=[alternate["id"]])
     await remove.callback(interaction, группа="Дискорд проекты", подтвердить=True)
-    assert json.loads((await planner.event(event_id))["group_names"]) == []
+    assert json.loads((await planner.event(event_id))["group_names"]) == ["Ивент"]
     assert (await events.render()).title == "Группа удалена"
     assert "Дискорд" not in {item["name"] for item in await planner.groups()}
     await client.close()
@@ -840,6 +852,9 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     assert (await planner.event(event_id))["state"] == "canceled"
     await events.get_command("удалить").callback(interaction, событие=event_id, подтвердить=True)
     assert await planner.event(event_id) is None
+    with pytest.raises(UserError, match="владельцу"):
+        await events.get_command("восстановить").callback(interaction, событие=event_id)
+    interaction.guild.owner_id = interaction.user.id
     await events.get_command("восстановить").callback(interaction, событие=event_id)
     assert await planner.event(event_id) is not None
     channel.send.assert_not_awaited()

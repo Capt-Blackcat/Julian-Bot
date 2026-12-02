@@ -5,6 +5,7 @@ from datetime import date, datetime, time, timedelta
 
 import discord
 
+from .access import organizer, staff_channel
 from .domain import (
     EVENT_DESCRIPTION_LIMIT,
     EVENT_STATES,
@@ -93,16 +94,6 @@ def selected_channel(select):
         return None
     value = select.values[0]
     return int(getattr(value, "id", value))
-
-
-def organizer(bot, interaction):
-    member = interaction.user
-    return (
-        interaction.guild_id == bot.config.guild_id
-        and bot.config.organizer_role_id != interaction.guild_id
-        and isinstance(member, discord.Member)
-        and any(r.id == bot.config.organizer_role_id for r in member.roles)
-    )
 
 
 def require_organizer(bot, interaction, *, user_id=None):
@@ -569,7 +560,14 @@ class JournalEntryModal(discord.ui.Modal):
             )
             notice.add_field(name="Записал", value=interaction.user.mention)
             try:
-                target = await post_notice(interaction, channel_id, tags, notice)
+                target = await post_notice(
+                    interaction,
+                    channel_id,
+                    tags,
+                    notice,
+                    side=event["side"],
+                    organizer_role=bot.config.organizer_role_id,
+                )
             except UserError as exc:
                 if not self.problem and getattr(exc.__cause__, "status", 0) < 500:
                     await bot.planner.note_delivery(note_id, False)
@@ -1050,14 +1048,13 @@ class PublishConfirmation(SafeView):
         await interaction.response.defer()
         try:
             channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
-            image = None
+            from .settings import read_cover
+
             if self.cover is not None:
-                if not 0 < self.cover.size <= EVENT_COVER_LIMIT:
-                    raise UserError("Обложка должна быть файлом до 8 МиБ.")
-                try:
-                    image = await self.cover.read()
-                except discord.HTTPException as exc:
-                    raise UserError("Обложка не загрузилась. Прикрепи файл ещё раз.") from exc
+                image = await read_cover(self.cover)
+            else:
+                row = await self.bot.db.one("SELECT cover FROM instance WHERE id=1")
+                image = row["cover"]
             expected = {
                 key: self.event[key]
                 for key in (
@@ -1377,11 +1374,13 @@ def add_all_events_button(view, *, row):
     view.add_item(button)
 
 
-async def post_notice(interaction, channel_id, user_ids, notice):
+async def post_notice(interaction, channel_id, user_ids, notice, *, side, organizer_role):
     guild = interaction.guild
     channel = guild.get_channel(channel_id) if channel_id else None
     if not isinstance(channel, discord.TextChannel) or channel.type not in TEXT_CHANNEL_TYPES:
         raise UserError("Нужен текстовый канал. Выбери его и попробуй ещё раз.")
+    if side == "ADM" and not staff_channel(guild, channel, organizer_role):
+        raise UserError("Для события ADM выбери закрытый канал организаторов.")
     permissions = channel.permissions_for(interaction.user)
     if not permissions.view_channel or not permissions.send_messages:
         raise UserError("У тебя нет права писать в этот канал.")
@@ -1433,7 +1432,14 @@ async def ping_assignees(bot, interaction, task_id, channel_id):
     content = f"{user_tags(people)}, {notice}"
     if len(content.encode("utf-16-le")) > 4000:
         notice = discord.Embed(description=notice)
-    return await post_notice(interaction, channel_id, people, notice)
+    return await post_notice(
+        interaction,
+        channel_id,
+        people,
+        notice,
+        side=task["side"],
+        organizer_role=bot.config.organizer_role_id,
+    )
 
 
 class TaskLinksModal(discord.ui.Modal):
@@ -1785,7 +1791,8 @@ class GroupsView(ResultsView):
         embed = discord.Embed(
             title="Группы",
             description="\n".join(
-                f"**{escaped(row['name'])}** · событий {row['event_count']}" for row in shown
+                f"**{escaped(row['name'])}** · {row['side']} · событий {row['event_count']}"
+                for row in shown
             ),
             color=0xA878FF,
         )
@@ -1824,7 +1831,10 @@ class EventGroupsView(ResultsView):
         self.changes = {}
 
     async def render(self):
-        catalogue = await self.bot.planner.groups()
+        event = await self.bot.planner.event(self.card.event_id)
+        if not event:
+            raise UserError("Событие удалено.")
+        catalogue = await self.bot.planner.groups(side=event["side"])
         current = await self.bot.planner.event_group_ids(self.card.event_id)
         selected = {
             row["id"] for row in catalogue if self.changes.get(row["id"], row["id"] in current)

@@ -232,7 +232,7 @@ class ReputationView(CommunityView):
         self.clear_items()
         guild = self.bot.get_guild(self.bot.config.guild_id)
         rows = await self.bot.db.rows(
-            "SELECT * FROM profiles.reputation WHERE strikes>0 OR blocked_until IS NOT NULL "
+            "SELECT * FROM reputation WHERE strikes>0 OR blocked_until IS NOT NULL "
             "ORDER BY blocked_until DESC,strikes DESC,user_id"
         )
         self.page = min(self.page, max(0, (len(rows) - 1) // PAGE))
@@ -283,7 +283,7 @@ class ReputationView(CommunityView):
             inline=False,
         )
         marks = await self.bot.db.rows(
-            "SELECT a.event_id,a.status,e.title FROM profiles.attendance a "
+            "SELECT a.event_id,a.status,e.title FROM attendance a "
             "JOIN events e ON e.id=a.event_id WHERE a.user_id=? "
             "ORDER BY a.happened_at DESC,a.event_id DESC LIMIT 25",
             (self.selected,),
@@ -542,9 +542,7 @@ class FeedbackForm(Form, title="Отзыв об ивенте"):
 
 
 async def card_snapshot(community, card_id):
-    row = await community.db.one(
-        "SELECT snapshot FROM profiles.public_cards WHERE id=?", (card_id,)
-    )
+    row = await community.db.one("SELECT snapshot FROM public_cards WHERE id=?", (card_id,))
     if not row:
         raise UserError("Эта карточка уже недоступна.")
     snapshot = json.loads(row["snapshot"])
@@ -609,8 +607,7 @@ class CommunityButton(
         if self.action not in ("profile_yes", "profile_no", "profile_preview"):
             raise UserError("Кнопка устарела.")
         row = await bot.db.one(
-            "SELECT * FROM profiles.requests WHERE id=? AND owner=? AND state='pending' "
-            "AND expires>?",
+            "SELECT * FROM requests WHERE id=? AND owner=? AND state='pending' AND expires>?",
             (self.subject, member.id, int(time.time())),
         )
         if not row:

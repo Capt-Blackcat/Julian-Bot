@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 
+from .access import require_home, require_owner
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
@@ -20,17 +21,6 @@ from .profiles import (
     STORY_LIMIT,
     checked_emoji,
 )
-
-
-def require_home(bot, interaction):
-    if not interaction.guild or interaction.guild_id != bot.config.guild_id:
-        raise UserError("Команда доступна на сервере Julian.")
-
-
-def require_owner(bot, interaction):
-    require_home(bot, interaction)
-    if interaction.user.id != interaction.guild.owner_id:
-        raise UserError("Эта команда доступна только владельцу сервера Discord.")
 
 
 def require_human(member):
@@ -311,7 +301,7 @@ def install_community_commands(bot, event, service):
         except UserError:
             return []
         rows = await bot.db.rows(
-            "SELECT name,emoji FROM profiles.achievements "
+            "SELECT name,emoji FROM achievements "
             "WHERE instr(name_key,?)>0 ORDER BY name_key LIMIT 25",
             (current.casefold().strip(),),
         )

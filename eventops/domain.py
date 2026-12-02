@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, time, timedelta
 from unicodedata import normalize
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 EVENT_STATES = {
@@ -24,10 +25,14 @@ TASK_DESCRIPTION_LIMIT = 1500
 EVENT_TITLE_LIMIT = 120
 EVENT_DESCRIPTION_LIMIT = 1000
 NATIVE_EVENT_FIELDS = ("title", "description", "starts", "ends")
-DEFAULT_GROUPS = ("Дискорд", "Ивент")
+EVENT_SIDE = (
+    "(SELECT g.side FROM event_groups eg JOIN groups g ON g.id=eg.group_id "
+    "WHERE eg.event_id=e.id AND g.archived=0 LIMIT 1)"
+)
 
-EVENT_FIELDS = """
-e.*, (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
+EVENT_FIELDS = f"""
+e.*, {EVENT_SIDE} AS side,
+(SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
 (SELECT json_group_array(name) FROM (
  SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
  WHERE m.event_id=e.id ORDER BY g.name_key
@@ -56,16 +61,6 @@ def clean(value: str, limit: int, label: str) -> str:
 
 def group_key(name):
     return normalize("NFC", " ".join(name.split()).casefold())
-
-
-async def register_group(conn, name):
-    key = group_key(name)
-    await conn.execute(
-        "INSERT INTO groups(name,name_key) VALUES(?,?) ON CONFLICT(name_key) DO UPDATE "
-        "SET name=excluded.name,archived=0 WHERE groups.archived=1",
-        (name, key),
-    )
-    return await fetch_one(conn, "SELECT id,name FROM groups WHERE name_key=?", (key,))
 
 
 def clean_entry(value, limit, label, *, optional=False):
@@ -138,10 +133,50 @@ def changed_event_details(event, changes):
     return {key: value for key, value in details.items() if value != event[key]}
 
 
+async def record_change(conn, actor, category, operation, kind, object_id, detail):
+    await conn.execute(
+        "INSERT INTO changes(correlation,guild_id,actor_id,category,operation,object_type,"
+        "object_id,revision,detail) SELECT ?,i.guild_id,?,?,?,?,?,"
+        "(SELECT COALESCE(max(revision),0)+1 FROM changes WHERE object_type=? AND object_id=?),? "
+        "FROM instance i WHERE i.id=1",
+        (
+            uuid4().hex,
+            actor,
+            category,
+            operation,
+            kind,
+            object_id,
+            kind,
+            object_id,
+            json.dumps(detail, ensure_ascii=False),
+        ),
+    )
+
+
 async def audit(conn, event_id, actor, action, detail, *, task_id=None):
     cursor = await conn.execute(
         "INSERT INTO audit(event_id,actor_id,action,detail,task_id) VALUES(?,?,?,?,?)",
         (event_id, actor, action, json.dumps(detail, ensure_ascii=False), task_id),
+    )
+    verb = action.rsplit(".", 1)[-1]
+    category = {
+        "create": "create",
+        "import": "create",
+        "archive": "delete",
+        "remove": "delete",
+        "cancel": "finish",
+        "complete": "finish",
+        "restore": "restore",
+        "announce": "publish",
+        "block": "status",
+        "status": "status",
+    }.get(verb, "edit")
+    if "state" in detail and verb == "edit":
+        category = "status"
+    elif "assignees" in detail and verb == "edit":
+        category = "assign"
+    await record_change(
+        conn, actor, category, action, "task" if task_id else "event", task_id or event_id, detail
     )
     return cursor.lastrowid
 
@@ -153,7 +188,11 @@ async def fetch_one(conn, sql, args):
 
 
 async def require_event(conn, event_id):
-    row = await fetch_one(conn, "SELECT * FROM events WHERE id=? AND archived=0", (event_id,))
+    row = await fetch_one(
+        conn,
+        f"SELECT e.*, {EVENT_SIDE} AS side FROM events e WHERE id=? AND archived=0",
+        (event_id,),
+    )
     if not row:
         raise UserError("Событие не найдено или архивировано.")
     return row
@@ -308,21 +347,25 @@ class Planner:
                 ),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
-            groups = []
-            if group_id is not None or group is not None:
-                if group_id is not None:
-                    entry = await fetch_one(
-                        conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
-                    )
-                    if not entry:
-                        raise UserError("Группа удалена. Открой список групп заново.")
-                else:
-                    entry = await register_group(conn, group)
-                await conn.execute(
-                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
-                    (cur.lastrowid, entry["id"]),
+            if group_id is not None:
+                entry = await fetch_one(
+                    conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
                 )
-                groups.append(entry["name"])
+            elif group:
+                entry = await fetch_one(
+                    conn,
+                    "SELECT id,name FROM groups WHERE name_key=? AND archived=0",
+                    (group_key(group),),
+                )
+            else:
+                entry = None
+            if not entry:
+                raise UserError("Выбери существующую группу события.")
+            await conn.execute(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                (cur.lastrowid, entry["id"]),
+            )
+            groups = [entry["name"]]
             await audit(
                 conn,
                 cur.lastrowid,
@@ -409,17 +452,40 @@ class Planner:
                 )
                 await audit(conn, event_id, actor, "event.edit", detail)
 
-    async def add_group(self, name):
+    async def add_group(self, name, side, *, actor, native_import=False):
         name = clean(name, 60, "Группа")
+        if side not in ("ADM", "MEM") or (native_import and side != "MEM"):
+            raise UserError("Выбери сторону ADM или MEM. Для импорта из Discord нужна группа MEM.")
         async with self.db.transaction() as conn:
-            return await register_group(conn, name)
+            key = group_key(name)
+            if await fetch_one(
+                conn, "SELECT id FROM groups WHERE name_key=? AND archived=0", (key,)
+            ):
+                raise UserError("Группа с таким названием уже есть.")
+            cursor = await conn.execute(
+                "INSERT INTO groups(name,name_key,side) VALUES(?,?,?)", (name, key, side)
+            )
+            group_id = cursor.lastrowid
+            if native_import:
+                await conn.execute("UPDATE instance SET native_group_id=? WHERE id=1", (group_id,))
+            await record_change(
+                conn,
+                actor,
+                "create",
+                "group.create",
+                "group",
+                group_id,
+                {"name": name, "side": side, "native_import": native_import},
+            )
+            return {"id": group_id, "name": name, "side": side}
 
-    async def groups(self):
+    async def groups(self, *, side=None):
         return await self.db.rows(
-            "SELECT g.id,g.name,count(e.id) AS event_count FROM groups g "
+            "SELECT g.id,g.name,g.side,count(e.id) AS event_count FROM groups g "
             "LEFT JOIN event_groups m ON m.group_id=g.id "
             "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 "
-            "WHERE g.archived=0 GROUP BY g.id ORDER BY g.name_key"
+            "WHERE g.archived=0 AND (? IS NULL OR g.side=?) GROUP BY g.id ORDER BY g.name_key",
+            (side, side),
         )
 
     async def group(self, name):
@@ -435,35 +501,58 @@ class Planner:
             "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
         )
 
-    async def rename_group(self, group_id, name):
+    async def rename_group(self, group_id, name, *, actor):
         name = clean(name, 60, "Группа")
         key = group_key(name)
         async with self.db.transaction() as conn:
             current = await fetch_one(
-                conn, "SELECT id FROM groups WHERE id=? AND archived=0", (group_id,)
+                conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
             )
             if not current:
                 raise UserError("Группа удалена.")
-            taken = await fetch_one(
-                conn, "SELECT id,archived FROM groups WHERE name_key=? AND id!=?", (key, group_id)
-            )
-            if taken:
-                if not taken["archived"]:
-                    raise UserError("Группа с таким названием уже есть.")
-                await conn.execute("DELETE FROM groups WHERE id=?", (taken["id"],))
+            if await fetch_one(
+                conn,
+                "SELECT id FROM groups WHERE name_key=? AND id!=? AND archived=0",
+                (key, group_id),
+            ):
+                raise UserError("Группа с таким названием уже есть.")
             await conn.execute(
                 "UPDATE groups SET name=?,name_key=? WHERE id=?", (name, key, group_id)
             )
+            await record_change(
+                conn,
+                actor,
+                "edit",
+                "group.rename",
+                "group",
+                group_id,
+                {"name": {"was": current["name"], "now": name}},
+            )
         return name
 
-    async def delete_group(self, group_id):
+    async def delete_group(self, group_id, *, actor):
         async with self.db.transaction() as conn:
+            orphan = await fetch_one(
+                conn,
+                "SELECT m.event_id FROM event_groups m WHERE m.group_id=? AND NOT EXISTS ("
+                "SELECT 1 FROM event_groups other WHERE other.event_id=m.event_id "
+                "AND other.group_id!=?) LIMIT 1",
+                (group_id, group_id),
+            )
+            if orphan:
+                raise UserError(
+                    f"Это последняя группа события #{orphan['event_id']}. Сначала перенеси его."
+                )
             row = await conn.execute(
                 "UPDATE groups SET archived=1 WHERE id=? AND archived=0", (group_id,)
             )
             if not row.rowcount:
                 raise UserError("Группа удалена.")
             await conn.execute("DELETE FROM event_groups WHERE group_id=?", (group_id,))
+            await conn.execute(
+                "UPDATE instance SET native_group_id=NULL WHERE native_group_id=?", (group_id,)
+            )
+            await record_change(conn, actor, "delete", "group.delete", "group", group_id, {})
 
     async def event_group_ids(self, event_id):
         rows = await self.db.rows("SELECT group_id FROM event_groups WHERE event_id=?", (event_id,))
@@ -471,11 +560,11 @@ class Planner:
 
     async def change_event_groups(self, event_id, actor, *, add=(), remove=(), moving=False):
         async with self.db.transaction() as conn:
-            await require_event(conn, event_id)
+            event = await require_event(conn, event_id)
             catalogue = {
                 row["id"]: row["name"]
                 for row in await conn.execute_fetchall(
-                    "SELECT id,name FROM groups WHERE archived=0"
+                    "SELECT id,name FROM groups WHERE archived=0 AND side=?", (event["side"],)
                 )
             }
             current = {
@@ -490,6 +579,8 @@ class Planner:
             if moving and not removals <= current:
                 raise UserError("Событие не состоит в исходной группе.")
             updated = (current - removals) | additions
+            if not updated:
+                raise UserError("Событию нужна хотя бы одна группа.")
             if current == updated:
                 return
             await conn.executemany(
@@ -543,7 +634,7 @@ class Planner:
         )
         args = [ends, starts]
         if not private:
-            sql += " AND state IN ('planning','ready','live')"
+            sql += f" AND {EVENT_SIDE}='MEM' AND state IN ('planning','ready','live')"
         if group and private:
             sql += (
                 " AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id "
@@ -840,7 +931,8 @@ class Planner:
 
     async def task(self, task_id):
         return await self.db.one(
-            f"SELECT {TASK_FIELDS},e.title AS event_title,p.title AS parent_title,"
+            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.title AS event_title,"
+            "p.title AS parent_title,"
             "d.title AS dependency_title FROM tasks AS t "
             "JOIN events AS e ON e.id=t.event_id LEFT JOIN tasks AS p ON p.id=t.parent_id "
             "LEFT JOIN tasks AS d ON d.id=t.depends_on "
@@ -909,18 +1001,22 @@ class Planner:
                         native if actor is None else changes,
                     )
                 return old["id"]
+            group = await fetch_one(
+                conn,
+                "SELECT g.id FROM instance i JOIN groups g ON g.id=i.native_group_id "
+                "WHERE i.id=1 AND g.archived=0 AND g.side='MEM'",
+                (),
+            )
+            if not group:
+                return None
             cur = await conn.execute(
                 "INSERT INTO events(title,description,starts,ends,state,open_end,discord_id) "
                 "VALUES(?,?,?,?,?,?,?)",
                 (*values.values(), native["id"]),
             )
-            group = await fetch_one(
-                conn, "SELECT id FROM groups WHERE name_key=? AND archived=0", (group_key("Ивент"),)
+            await conn.execute(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
+                (cur.lastrowid, group["id"]),
             )
-            if group:
-                await conn.execute(
-                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
-                    (cur.lastrowid, group["id"]),
-                )
             await audit(conn, cur.lastrowid, None, "discord.import", native)
             return cur.lastrowid

@@ -12,6 +12,7 @@ from .db import Database
 from .domain import Planner
 from .notifications import Notifier
 from .roles import RoleSync
+from .settings import load_settings
 from .ui import PublicPanel
 
 log = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ class EventBot(discord.Client):
         intents.guild_scheduled_events = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.config = config
-        self.db = Database(config.database_path, config.statistics_path)
+        self.db = Database(config.database_path, guild_id=config.guild_id)
         self.planner = Planner(self.db)
         self.roles = RoleSync(self)
         self.community = Community(self)
@@ -36,6 +37,7 @@ class EventBot(discord.Client):
 
     async def setup_hook(self):
         await self.db.open()
+        await load_settings(self)
         self.add_view(PublicPanel(self))
         self.add_dynamic_items(CommunityButton)
         guild = discord.Object(id=self.config.guild_id)
@@ -98,6 +100,8 @@ class EventBot(discord.Client):
     async def worker(self):
         try:
             now = time.monotonic()
+            if not self.config.event_role_id:
+                return
             if self.roles.requested or now - self.last_reconcile >= self.config.reconcile_seconds:
                 await self.roles.reconcile()
                 self.last_reconcile = time.monotonic()

@@ -15,7 +15,8 @@ class Config:
     timezone: ZoneInfo
     database_path: Path
     reconcile_seconds: int = 600
-    statistics_path: Path | None = None
+    default_time: str | None = None
+    voice_channel_id: int | None = None
 
     @classmethod
     def from_env(cls):
@@ -26,10 +27,13 @@ class Config:
         ids = {}
         for key in ("GUILD_ID", "EVENT_ROLE_ID", "ORGANIZER_ROLE_ID"):
             value = os.getenv(key, "")
+            if key != "GUILD_ID" and (not value or value.isdecimal() and int(value) == 0):
+                ids[key] = 0
+                continue
             if not value.isdecimal() or int(value) <= 0:
                 raise ValueError(f"Заполни {key}: положительный Discord ID")
             ids[key] = int(value)
-        if ids["EVENT_ROLE_ID"] == ids["ORGANIZER_ROLE_ID"]:
+        if ids["EVENT_ROLE_ID"] and ids["EVENT_ROLE_ID"] == ids["ORGANIZER_ROLE_ID"]:
             raise ValueError("Роль участников и роль организаторов должны различаться")
         seconds = int(os.getenv("RECONCILE_SECONDS", "600"))
         if seconds < 60:
@@ -39,8 +43,7 @@ class Config:
             ids["GUILD_ID"],
             ids["EVENT_ROLE_ID"],
             ids["ORGANIZER_ROLE_ID"],
-            ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow")),
-            Path(os.getenv("DATABASE_PATH", "data/julian-1.5.sqlite3")),
+            ZoneInfo(os.getenv("TIMEZONE", "UTC")),
+            Path(os.getenv("DATABASE_PATH", "data/julian-iii.sqlite3")),
             seconds,
-            Path(value) if (value := os.getenv("STATISTICS_DATABASE_PATH")) else None,
         )

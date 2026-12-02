@@ -7,7 +7,8 @@ from hashlib import blake2s
 
 import discord
 
-from .domain import UserError, assignee_ids
+from .access import staff_channel
+from .domain import EVENT_SIDE, UserError, assignee_ids
 
 log = logging.getLogger(__name__)
 TEXT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
@@ -27,18 +28,18 @@ UPCOMING = {
         WHERE e.archived=0 AND e.state IN ('draft','planning','ready') AND r.status='scheduled'
           AND e.starts>? AND e.starts<=?
     """,
-    "internal": """
-        SELECT id AS subject_id,title,starts AS due FROM events
+    "internal": f"""
+        SELECT {EVENT_SIDE} AS side,id AS subject_id,title,starts AS due FROM events e
         WHERE archived=0 AND discord_id IS NULL AND state IN ('draft','planning','ready')
           AND starts>? AND starts<=?
     """,
-    "event_deadline": """
-        SELECT id AS subject_id,title,deadline AS due FROM events
+    "event_deadline": f"""
+        SELECT {EVENT_SIDE} AS side,id AS subject_id,title,deadline AS due FROM events e
         WHERE archived=0 AND state NOT IN ('done','canceled')
           AND deadline>? AND deadline<=?
     """,
-    "task_deadline": """
-        SELECT t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
+    "task_deadline": f"""
+        SELECT {EVENT_SIDE} AS side,t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
                (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
         FROM tasks t JOIN events e ON e.id=t.event_id
         WHERE t.archived=0 AND t.reminders_enabled=1 AND t.state!='done'
@@ -239,6 +240,10 @@ class Notifier:
         status, retry_at = "sent", 0
         try:
             channel, role = destination(guild, channel_id, role_id)
+            if row.get("side") == "ADM" and not staff_channel(
+                guild, channel, self.bot.config.organizer_role_id
+            ):
+                raise UserError("Для напоминаний ADM нужен закрытый канал организаторов.")
             users = []
             for user_id in sorted(user_ids):
                 member = guild.get_member(user_id)

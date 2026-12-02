@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import discord
 
+from .access import unsafe_permissions
 from .attendance import Attendance, ask_attendance, freeze_roster, mark_finished
 from .domain import (
     NATIVE_EVENT_FIELDS,
@@ -73,10 +74,7 @@ class RoleSync:
             raise RuntimeError("EVENT_ROLE_ID должен указывать на обычную роль Ивентовый")
         if not guild.me.guild_permissions.manage_roles or role >= guild.me.top_role:
             raise RuntimeError("Нужно Управлять ролями; роль бота должна быть выше Ивентовый")
-        organizer_role = guild.get_role(self.bot.config.organizer_role_id)
-        if not organizer_role or organizer_role.is_default():
-            raise RuntimeError("Роль ORGANIZER_ROLE_ID не найдена")
-        if role.permissions.administrator or role.permissions.manage_roles:
+        if role.id == self.bot.config.organizer_role_id or unsafe_permissions(role.permissions):
             raise RuntimeError("Ивентовый не должна выдавать Администратор или Управлять ролями")
         return role
 
@@ -87,7 +85,7 @@ class RoleSync:
             """SELECT 1 FROM interests i JOIN role_events e ON i.event_id=e.id
              WHERE i.user_id=? AND e.status IN ('scheduled','active')
              AND (e.ends IS NULL OR e.ends>?) AND NOT EXISTS (
-                SELECT 1 FROM profiles.reputation r WHERE r.user_id=i.user_id
+                SELECT 1 FROM reputation r WHERE r.user_id=i.user_id
                 AND r.blocked_until>?
              ) LIMIT 1""",
             (user_id, now, now),
@@ -196,7 +194,7 @@ class RoleSync:
         if not event or event["state"] == "canceled":
             raise UserError("Нужно действующее или завершённое событие.")
         closure = await self.db.one(
-            "SELECT recorded_at,closed_at FROM profiles.event_closures WHERE event_id=?",
+            "SELECT recorded_at,closed_at FROM event_closures WHERE event_id=?",
             (event_id,),
         )
         if closure and closure["recorded_at"] is not None:
@@ -220,7 +218,7 @@ class RoleSync:
         except discord.HTTPException as exc:
             raise event_request_error(exc) from exc
         blocked = await self.db.rows(
-            "SELECT user_id FROM profiles.reputation WHERE blocked_until>?", (int(time.time()),)
+            "SELECT user_id FROM reputation WHERE blocked_until>?", (int(time.time()),)
         )
         return event, people.difference(row["user_id"] for row in blocked), native
 
@@ -242,7 +240,7 @@ class RoleSync:
                 # If the API response is lost, the gateway/recovery path can still freeze this list.
                 async with self.db.transaction() as conn:
                     roster = await conn.execute_fetchall(
-                        "SELECT 1 FROM profiles.event_closures WHERE event_id=?", (event_id,)
+                        "SELECT 1 FROM event_closures WHERE event_id=?", (event_id,)
                     )
                     if not roster:
                         await conn.execute("DELETE FROM interests WHERE event_id=?", (native.id,))
@@ -341,7 +339,7 @@ class RoleSync:
                                 {"reason": "Завершено или удалено, пока бот был офлайн"},
                             )
                 blocked = await self.db.rows(
-                    "SELECT user_id FROM profiles.reputation WHERE blocked_until>?", (now,)
+                    "SELECT user_id FROM reputation WHERE blocked_until>?", (now,)
                 )
                 self.initialized = True
                 self.requested = False
@@ -440,6 +438,8 @@ class RoleSync:
                 self.requested = True
 
     def publication_options(self, event, location, actor, channel_id):
+        if event["side"] != "MEM":
+            raise UserError("Публикация в Discord доступна для событий групп MEM.")
         if channel_id is not None and location is not None:
             raise UserError("Выбери голосовой канал или внешнее место.")
         if location is not None:
@@ -588,7 +588,7 @@ class RoleSync:
             async with self.db.transaction() as conn:
                 events = await conn.execute_fetchall(
                     "SELECT p.id,e.id AS native_id FROM role_events e "
-                    "JOIN events p ON p.discord_id=e.id LEFT JOIN profiles.event_closures c "
+                    "JOIN events p ON p.discord_id=e.id LEFT JOIN event_closures c "
                     "ON c.event_id=p.id WHERE e.status='active' AND e.ends<=? "
                     "AND c.event_id IS NULL",
                     (now,),

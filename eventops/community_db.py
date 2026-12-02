@@ -14,9 +14,7 @@ CREATE INDEX IF NOT EXISTS task_assignment_dm_ready ON task_assignment_dm(id)
 """
 
 PROFILE_SCHEMA = """
-PRAGMA profiles.journal_mode=WAL;
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS profiles.settings (
+CREATE TABLE IF NOT EXISTS settings (
  id INTEGER PRIMARY KEY CHECK(id=1),
  restriction_role INTEGER NOT NULL,
  feedback_channel INTEGER NOT NULL,
@@ -24,7 +22,7 @@ CREATE TABLE IF NOT EXISTS profiles.settings (
  denied_channel INTEGER,
  forum_tag INTEGER
 );
-CREATE TABLE IF NOT EXISTS profiles.event_closures (
+CREATE TABLE IF NOT EXISTS event_closures (
  event_id INTEGER PRIMARY KEY,
  frozen_at INTEGER NOT NULL,
  closed_at INTEGER,
@@ -32,12 +30,12 @@ CREATE TABLE IF NOT EXISTS profiles.event_closures (
  recorded_by INTEGER,
  feedback_thread INTEGER
 );
-CREATE TABLE IF NOT EXISTS profiles.roster (
+CREATE TABLE IF NOT EXISTS roster (
  event_id INTEGER NOT NULL REFERENCES event_closures(event_id),
  user_id INTEGER NOT NULL,
  PRIMARY KEY(event_id,user_id)
 );
-CREATE TABLE IF NOT EXISTS profiles.attendance (
+CREATE TABLE IF NOT EXISTS attendance (
  event_id INTEGER NOT NULL REFERENCES event_closures(event_id),
  user_id INTEGER NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('present','absent','excused')),
@@ -46,8 +44,8 @@ CREATE TABLE IF NOT EXISTS profiles.attendance (
  reason TEXT NOT NULL DEFAULT '',
  PRIMARY KEY(event_id,user_id)
 );
-CREATE INDEX IF NOT EXISTS profiles.attendance_by_user ON attendance(user_id,happened_at,event_id);
-CREATE TABLE IF NOT EXISTS profiles.reputation (
+CREATE INDEX IF NOT EXISTS attendance_by_user ON attendance(user_id,happened_at,event_id);
+CREATE TABLE IF NOT EXISTS reputation (
  user_id INTEGER PRIMARY KEY,
  score INTEGER NOT NULL DEFAULT 0,
  strikes INTEGER NOT NULL DEFAULT 0,
@@ -55,9 +53,9 @@ CREATE TABLE IF NOT EXISTS profiles.reputation (
  next_check INTEGER,
  applied_role INTEGER
 );
-CREATE INDEX IF NOT EXISTS profiles.reputation_due ON reputation(next_check)
+CREATE INDEX IF NOT EXISTS reputation_due ON reputation(next_check)
  WHERE next_check IS NOT NULL;
-CREATE TABLE IF NOT EXISTS profiles.reputation_actions (
+CREATE TABLE IF NOT EXISTS reputation_actions (
  id INTEGER PRIMARY KEY,
  user_id INTEGER NOT NULL,
  actor_id INTEGER NOT NULL,
@@ -67,9 +65,9 @@ CREATE TABLE IF NOT EXISTS profiles.reputation_actions (
  created INTEGER NOT NULL,
  manual_until INTEGER
 );
-CREATE INDEX IF NOT EXISTS profiles.reputation_actions_by_user
+CREATE INDEX IF NOT EXISTS reputation_actions_by_user
  ON reputation_actions(user_id,action,id);
-CREATE TABLE IF NOT EXISTS profiles.feedback (
+CREATE TABLE IF NOT EXISTS feedback (
  id INTEGER PRIMARY KEY,
  event_id INTEGER NOT NULL REFERENCES event_closures(event_id),
  user_id INTEGER NOT NULL,
@@ -78,7 +76,7 @@ CREATE TABLE IF NOT EXISTS profiles.feedback (
  comment TEXT NOT NULL,
  UNIQUE(event_id,user_id)
 );
-CREATE TABLE IF NOT EXISTS profiles.jobs (
+CREATE TABLE IF NOT EXISTS jobs (
  id INTEGER PRIMARY KEY,
  key TEXT NOT NULL UNIQUE,
  kind TEXT NOT NULL,
@@ -88,14 +86,14 @@ CREATE TABLE IF NOT EXISTS profiles.jobs (
  status TEXT NOT NULL DEFAULT 'queued',
  retry_at INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS profiles.jobs_ready ON jobs(retry_at,id) WHERE status='queued';
-CREATE INDEX IF NOT EXISTS profiles.jobs_subject ON jobs(kind,subject_id,status);
+CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(retry_at,id) WHERE status='queued';
+CREATE INDEX IF NOT EXISTS jobs_subject ON jobs(kind,subject_id,status);
 
-CREATE TABLE IF NOT EXISTS profiles.preferences (
+CREATE TABLE IF NOT EXISTS preferences (
  user_id INTEGER PRIMARY KEY,
  group_ids TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS profiles.characters (
+CREATE TABLE IF NOT EXISTS characters (
  id INTEGER PRIMARY KEY,
  user_id INTEGER NOT NULL,
  name TEXT NOT NULL,
@@ -104,15 +102,15 @@ CREATE TABLE IF NOT EXISTS profiles.characters (
  story TEXT NOT NULL,
  UNIQUE(user_id,name_key)
 );
-CREATE TABLE IF NOT EXISTS profiles.event_credits (
+CREATE TABLE IF NOT EXISTS event_credits (
  event_id INTEGER NOT NULL,
  user_id INTEGER NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN ('organizer','mapper','actor','other')),
  actor_id INTEGER NOT NULL,
  PRIMARY KEY(event_id,user_id,kind)
 );
-CREATE INDEX IF NOT EXISTS profiles.event_credits_by_user ON event_credits(user_id,event_id);
-CREATE TABLE IF NOT EXISTS profiles.stat_corrections (
+CREATE INDEX IF NOT EXISTS event_credits_by_user ON event_credits(user_id,event_id);
+CREATE TABLE IF NOT EXISTS stat_corrections (
  event_id INTEGER NOT NULL,
  user_id INTEGER NOT NULL,
  kind TEXT NOT NULL,
@@ -121,24 +119,24 @@ CREATE TABLE IF NOT EXISTS profiles.stat_corrections (
  reason TEXT NOT NULL,
  PRIMARY KEY(event_id,user_id,kind)
 );
-CREATE INDEX IF NOT EXISTS profiles.stat_corrections_by_user ON stat_corrections(user_id,event_id);
-CREATE TABLE IF NOT EXISTS profiles.achievements (
+CREATE INDEX IF NOT EXISTS stat_corrections_by_user ON stat_corrections(user_id,event_id);
+CREATE TABLE IF NOT EXISTS achievements (
  id INTEGER PRIMARY KEY,
  name TEXT NOT NULL,
  name_key TEXT NOT NULL UNIQUE,
  emoji TEXT NOT NULL,
  created_by INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS profiles.achievement_grants (
+CREATE TABLE IF NOT EXISTS achievement_grants (
  achievement_id INTEGER NOT NULL REFERENCES achievements(id),
  user_id INTEGER NOT NULL,
  actor_id INTEGER NOT NULL,
  granted_at INTEGER NOT NULL,
  PRIMARY KEY(achievement_id,user_id)
 );
-CREATE INDEX IF NOT EXISTS profiles.achievement_grants_by_user
+CREATE INDEX IF NOT EXISTS achievement_grants_by_user
  ON achievement_grants(user_id,granted_at);
-CREATE TABLE IF NOT EXISTS profiles.kudos (
+CREATE TABLE IF NOT EXISTS kudos (
  user_id INTEGER NOT NULL,
  author_id INTEGER NOT NULL,
  day TEXT NOT NULL,
@@ -146,14 +144,14 @@ CREATE TABLE IF NOT EXISTS profiles.kudos (
  created INTEGER NOT NULL,
  PRIMARY KEY(author_id,day)
 );
-CREATE INDEX IF NOT EXISTS profiles.kudos_by_user ON kudos(user_id,created);
-CREATE TABLE IF NOT EXISTS profiles.public_cards (
+CREATE INDEX IF NOT EXISTS kudos_by_user ON kudos(user_id,created);
+CREATE TABLE IF NOT EXISTS public_cards (
  id INTEGER PRIMARY KEY,
  user_id INTEGER NOT NULL,
  snapshot TEXT NOT NULL,
  created INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS profiles.requests (
+CREATE TABLE IF NOT EXISTS requests (
  id INTEGER PRIMARY KEY,
  requester INTEGER NOT NULL,
  owner INTEGER NOT NULL,
@@ -161,16 +159,14 @@ CREATE TABLE IF NOT EXISTS profiles.requests (
  expires INTEGER NOT NULL,
  state TEXT NOT NULL DEFAULT 'pending'
 );
-CREATE INDEX IF NOT EXISTS profiles.requests_waiting
+CREATE INDEX IF NOT EXISTS requests_waiting
  ON requests(requester,owner) WHERE state='pending';
 
-PRAGMA profiles.user_version=1;
-COMMIT;
 """
 
 
 async def enqueue(conn, key, kind, subject, user=None, **data):
     await conn.execute(
-        "INSERT OR IGNORE INTO profiles.jobs(key,kind,subject_id,user_id,data) VALUES(?,?,?,?,?)",
+        "INSERT OR IGNORE INTO jobs(key,kind,subject_id,user_id,data) VALUES(?,?,?,?,?)",
         (key, kind, subject, user, json.dumps(data, ensure_ascii=False)),
     )

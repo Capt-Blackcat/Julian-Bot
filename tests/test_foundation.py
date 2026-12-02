@@ -1,0 +1,98 @@
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from eventops.bot import EventBot
+from eventops.config import Config
+from eventops.db import Database
+from eventops.domain import Planner, UserError
+from eventops.settings import SetupConfirmation, load_settings, read_cover
+
+
+async def test_empty_install_side_boundaries_and_atomic_audit(tmp_path):
+    db = Database(tmp_path / "empty.db", guild_id=7)
+    await db.open()
+    try:
+        planner = Planner(db)
+        assert not await planner.groups()
+        assert not await planner.all_events()
+        native = dict(id=19, title="Discord", starts=100, ends=200, status="scheduled")
+        assert await planner.sync_native(native) is None
+        with pytest.raises(UserError, match="группу"):
+            await planner.create_event("План", 100, 200, None, 1, 1)
+        adm = await planner.add_group("Команда", "ADM", actor=1)
+        mem = await planner.add_group("Игроки", "MEM", actor=1, native_import=True)
+        eid = await planner.create_event("Закрытая подготовка", 100, 200, adm["name"], 1, 1)
+        assert not await planner.list_events(0, 300, private=False)
+        assert [x["id"] for x in await planner.list_events(0, 300, private=True)] == [eid]
+        for removed in ([], [adm["id"]]):
+            with pytest.raises(UserError):
+                await planner.change_event_groups(eid, 1, add=[mem["id"]], remove=removed)
+        with pytest.raises(UserError):
+            await planner.change_event_groups(eid, 1, remove=[adm["id"]])
+        assert await planner.event_group_ids(eid) == {adm["id"]}
+        assert (await planner.event(await planner.sync_native(native)))["side"] == "MEM"
+        await asyncio.gather(
+            planner.edit_event(eid, 1, title="План 2"), planner.edit_event(eid, 2, title="План 3")
+        )
+        rows = await db.rows(
+            "SELECT * FROM changes WHERE object_type='event' AND object_id=? ORDER BY id", (eid,)
+        )
+        assert [r["revision"] for r in rows] == [1, 2, 3]
+        assert {r["guild_id"] for r in rows} == {7}
+        assert len({r["correlation"] for r in rows}) == 3
+    finally:
+        await db.close()
+
+
+async def test_setup_checks_owner_revision_and_restart(tmp_path):
+    path = Path(tmp_path) / "julian.db"
+    cfg = Config("fake", 7, 0, 0, ZoneInfo("UTC"), path)
+    bot = EventBot(cfg)
+    await bot.db.open()
+    try:
+        await load_settings(bot)
+        guild = SimpleNamespace(id=7, owner_id=42)
+        interaction = SimpleNamespace(
+            guild=guild,
+            guild_id=7,
+            user=SimpleNamespace(id=43),
+            response=SimpleNamespace(defer=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+        view = SetupConfirmation(bot, 42, 0, {"timezone": "Europe/Berlin", "default_time": "9:05"})
+        apply = view.children[0].callback
+        with pytest.raises(UserError, match="владельцу"):
+            await apply(interaction)
+        interaction.user.id = 42
+        await apply(interaction)
+        assert bot.config.default_time == "09:05"
+        with pytest.raises(UserError, match="изменились"):
+            await apply(interaction)
+        guild.owner_id = 43
+        with pytest.raises(UserError, match="владельцу"):
+            await apply(interaction)
+    finally:
+        await bot.close()
+    restarted = EventBot(cfg)
+    await restarted.db.open()
+    try:
+        await load_settings(restarted)
+        assert str(restarted.config.timezone) == "Europe/Berlin"
+        assert restarted.config.default_time == "09:05"
+        assert len(await restarted.db.rows("SELECT * FROM changes WHERE category='settings'")) == 1
+    finally:
+        await restarted.close()
+
+
+async def test_cover_checks_data_and_size():
+    png = bytes.fromhex("89504e470d0a1a0a") + b"example"
+    assert await read_cover(SimpleNamespace(size=len(png), read=AsyncMock(return_value=png))) == png
+    with pytest.raises(UserError):
+        await read_cover(SimpleNamespace(size=4, read=AsyncMock(return_value=b"text")))
+    with pytest.raises(UserError):
+        await read_cover(SimpleNamespace(size=9 * 1024 * 1024))

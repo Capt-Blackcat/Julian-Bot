@@ -4,6 +4,8 @@ import time
 
 import discord
 
+from .access import staff
+from .access import staff_channel as private_log
 from .attendance import reputation_text
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
@@ -21,10 +23,6 @@ class DeliveryDelay(Exception):
     """A preflight failure. No Discord operation has been attempted."""
 
 
-def staff(guild, member, organizer_role_id):
-    return member.id == guild.owner_id or any(role.id == organizer_role_id for role in member.roles)
-
-
 def postable_channel(channel, member, *, sending=False):
     if not isinstance(channel, discord.TextChannel | discord.Thread):
         return False
@@ -36,33 +34,6 @@ def postable_channel(channel, member, *, sending=False):
             return perms.send_messages_in_threads
         return perms.send_messages
     return channel.type != discord.ChannelType.private_thread
-
-
-def private_log(guild, channel, organizer_role_id):
-    if not isinstance(channel, discord.TextChannel):
-        return False
-    if channel.permissions_for(guild.default_role).view_channel:
-        return False
-    for target, overwrite in channel.overwrites.items():
-        if overwrite.view_channel is not True:
-            continue
-        if isinstance(target, discord.Role):
-            if not (
-                target.id == organizer_role_id
-                or target.permissions.administrator
-                or target.is_bot_managed()
-                and target.tags.bot_id == guild.me.id
-            ):
-                return False
-        elif isinstance(target, discord.Member):
-            if target.id != guild.me.id and not (
-                target.guild_permissions.administrator or staff(guild, target, organizer_role_id)
-            ):
-                return False
-        elif target.id != organizer_role_id and target.id != guild.me.id:
-            return False
-    perms = channel.permissions_for(guild.me)
-    return perms.view_channel and perms.send_messages and perms.embed_links
 
 
 def forum_tag(channel, value):
@@ -117,7 +88,7 @@ class Community:
         self.profiles = Profiles(self.db, self.attendance, bot.config.timezone)
 
     async def settings(self):
-        return await self.db.one("SELECT * FROM profiles.settings WHERE id=1")
+        return await self.db.one("SELECT * FROM settings WHERE id=1")
 
     def restriction_role(self, guild, role_id):
         role = guild.get_role(role_id)
@@ -158,7 +129,7 @@ class Community:
         if not (perms.view_channel and can_create and perms.send_messages_in_threads):
             raise UserError("Дай Julian доступ к каналу и право создавать ветки и писать в них.")
         await self.db.write(
-            "INSERT INTO profiles.settings(id,restriction_role,feedback_channel,feedback_log,"
+            "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log,"
             "denied_channel,forum_tag) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
             "restriction_role=excluded.restriction_role,feedback_channel=excluded.feedback_channel,"
             "feedback_log=excluded.feedback_log,denied_channel=excluded.denied_channel,"
@@ -172,7 +143,7 @@ class Community:
             ),
         )
         await self.db.write(
-            "UPDATE profiles.jobs SET retry_at=0 WHERE status='queued' "
+            "UPDATE jobs SET retry_at=0 WHERE status='queued' "
             "AND kind IN ('review_setup','review_dm','review_log','review_post')"
         )
 
@@ -197,7 +168,7 @@ class Community:
             except UserError as exc:
                 log.warning("Restriction role unavailable: %s", exc)
         rows = await self.db.rows(
-            "SELECT user_id,blocked_until,applied_role FROM profiles.reputation "
+            "SELECT user_id,blocked_until,applied_role FROM reputation "
             "WHERE blocked_until>? OR applied_role IS NOT NULL",
             (now,),
         )
@@ -218,13 +189,13 @@ class Community:
                 if wanted and wanted not in held:
                     # Record intent first so a crash after the API call can't orphan the role.
                     await self.db.write(
-                        "UPDATE profiles.reputation SET applied_role=? WHERE user_id=?",
+                        "UPDATE reputation SET applied_role=? WHERE user_id=?",
                         (wanted, member.id),
                     )
                     await member.add_roles(role, reason="Julian: ограничение за неявки")
                 elif assigned != wanted:
                     await self.db.write(
-                        "UPDATE profiles.reputation SET applied_role=? WHERE user_id=?",
+                        "UPDATE reputation SET applied_role=? WHERE user_id=?",
                         (wanted, member.id),
                     )
             except discord.HTTPException as exc:
@@ -237,15 +208,15 @@ class Community:
         async with self.db.transaction() as conn:
             valid = await fetch_one(
                 conn,
-                "SELECT c.feedback_thread FROM profiles.event_closures c "
-                "WHERE c.event_id=? AND EXISTS(SELECT 1 FROM profiles.attendance a "
+                "SELECT c.feedback_thread FROM event_closures c "
+                "WHERE c.event_id=? AND EXISTS(SELECT 1 FROM attendance a "
                 "WHERE a.event_id=c.event_id AND a.user_id=? AND a.status='present')",
                 (event_id, user_id),
             )
             if not valid or not valid["feedback_thread"]:
                 raise UserError("Форма доступна только участникам этого события.")
             cur = await conn.execute(
-                "INSERT OR IGNORE INTO profiles.feedback"
+                "INSERT OR IGNORE INTO feedback"
                 "(event_id,user_id,anonymous,ratings,comment) VALUES(?,?,?,?,?)",
                 (event_id, user_id, int(anonymous), json.dumps(ratings), comment),
             )
@@ -255,18 +226,18 @@ class Community:
 
     async def review_info(self, event_id):
         return await self.db.one(
-            "SELECT c.*,(SELECT count(*) FROM profiles.feedback f "
+            "SELECT c.*,(SELECT count(*) FROM feedback f "
             "WHERE f.event_id=c.event_id) AS count, "
-            "(SELECT count(*) FROM profiles.feedback f JOIN profiles.jobs p "
+            "(SELECT count(*) FROM feedback f JOIN jobs p "
             "ON p.key='review-post:' || f.id WHERE f.event_id=c.event_id "
             "AND p.status='sent') AS posted, "
-            "(SELECT count(*) FROM profiles.jobs j WHERE j.subject_id=c.event_id "
+            "(SELECT count(*) FROM jobs j WHERE j.subject_id=c.event_id "
             "AND j.kind='review_dm' AND j.status='sent') AS invited, "
-            "(SELECT count(*) FROM profiles.jobs j WHERE j.subject_id=c.event_id "
+            "(SELECT count(*) FROM jobs j WHERE j.subject_id=c.event_id "
             "AND j.kind='review_dm' AND j.status='closed_dm') AS closed_dm, "
-            "(SELECT status FROM profiles.jobs j WHERE j.key='review-setup:' || c.event_id) "
+            "(SELECT status FROM jobs j WHERE j.key='review-setup:' || c.event_id) "
             "AS status "
-            "FROM profiles.event_closures c WHERE c.event_id=?",
+            "FROM event_closures c WHERE c.event_id=?",
             (event_id,),
         )
 
@@ -296,11 +267,17 @@ class Community:
                             else "Пока нет"
                         )
                         assigner = f"<@{actor}>" if actor else "Julian"
+                        visible_event = task["side"] == "MEM" or staff(
+                            guild, member, self.bot.config.organizer_role_id
+                        )
+                        event_name = (
+                            escaped(task["event_title"]) if visible_event else "Закрытое событие"
+                        )
                         await member.send(
                             embed=discord.Embed(
                                 title=f"Тебе назначили задачу #{task['id']} · {task['title']}",
                                 description=(
-                                    f"**Событие** · {escaped(task['event_title'])}\n"
+                                    f"**Событие** · {event_name}\n"
                                     f"**Кто назначил** · {assigner}\n**Дедлайн** · {due}"
                                 ),
                                 color=0xA878FF,
@@ -329,13 +306,13 @@ class Community:
         await self.sync_restriction_roles(guild, now)
         await self.process_tasks(guild)
         jobs = await self.db.rows(
-            "SELECT * FROM profiles.jobs WHERE status='queued' AND retry_at<=? ORDER BY id LIMIT ?",
+            "SELECT * FROM jobs WHERE status='queued' AND retry_at<=? ORDER BY id LIMIT ?",
             (now, JOB_BATCH),
         )
         for job in jobs:
             async with self.db.transaction() as conn:
                 cur = await conn.execute(
-                    "UPDATE profiles.jobs SET status='sending' WHERE id=? AND status='queued'",
+                    "UPDATE jobs SET status='sending' WHERE id=? AND status='queued'",
                     (job["id"],),
                 )
                 if not cur.rowcount:
@@ -357,7 +334,7 @@ class Community:
                 status = "uncertain"
                 log.exception("Delivery %s failed (%s)", job["id"], job["kind"])
             await self.db.write(
-                "UPDATE profiles.jobs SET status=?,retry_at=? WHERE id=?",
+                "UPDATE jobs SET status=?,retry_at=? WHERE id=?",
                 (status, retry_at, job["id"]),
             )
 
@@ -408,7 +385,7 @@ class Community:
         if not closure or not closure["closed_at"] or closure["feedback_thread"]:
             return "skipped"
         event = await self.bot.planner.event(event_id)
-        if not event or event["state"] != "done":
+        if not event or event["state"] != "done" or event["side"] != "MEM":
             return "skipped"
         settings = await self.settings()
         if not settings:
@@ -439,21 +416,21 @@ class Community:
             raise DeliveryDelay
         async with self.db.transaction() as conn:
             await conn.execute(
-                "UPDATE profiles.event_closures SET feedback_thread=? WHERE event_id=?",
+                "UPDATE event_closures SET feedback_thread=? WHERE event_id=?",
                 (thread.id, event_id),
             )
             await conn.execute(
-                "INSERT OR IGNORE INTO profiles.jobs(key,kind,subject_id,user_id,data) "
+                "INSERT OR IGNORE INTO jobs(key,kind,subject_id,user_id,data) "
                 "SELECT 'review-dm:' || event_id || ':' || user_id,"
                 "'review_dm',event_id,user_id,'{}' "
-                "FROM profiles.attendance WHERE event_id=? AND status='present'",
+                "FROM attendance WHERE event_id=? AND status='present'",
                 (event_id,),
             )
 
     async def post_feedback(self, guild, feedback_id, *, internal):
         entry = await self.db.one(
-            "SELECT f.*,e.title,c.feedback_thread FROM profiles.feedback f "
-            "JOIN profiles.event_closures c ON c.event_id=f.event_id "
+            "SELECT f.*,e.title,c.feedback_thread FROM feedback f "
+            "JOIN event_closures c ON c.event_id=f.event_id "
             "JOIN events e ON e.id=f.event_id WHERE f.id=?",
             (feedback_id,),
         )
@@ -524,8 +501,7 @@ class Community:
             title = event["title"]
             if kind == "review_dm":
                 if not await self.db.one(
-                    "SELECT 1 FROM profiles.attendance WHERE event_id=? AND user_id=? "
-                    "AND status='present'",
+                    "SELECT 1 FROM attendance WHERE event_id=? AND user_id=? AND status='present'",
                     (subject, member.id),
                 ):
                     return "skipped"
@@ -586,7 +562,7 @@ class Community:
             blurb += "\n" + reputation_text(await self.attendance.reputation(member.id))
         elif kind == "request":
             row = await self.db.one(
-                "SELECT * FROM profiles.requests WHERE id=? AND state='pending' AND expires>?",
+                "SELECT * FROM requests WHERE id=? AND state='pending' AND expires>?",
                 (subject, int(time.time())),
             )
             if not row:

@@ -9,3 +9,12 @@ tests
 *.egg-info
 dist
 build
+
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*-wal
+*-shm
+*.zip
+*.log
