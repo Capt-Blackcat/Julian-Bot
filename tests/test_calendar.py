@@ -73,7 +73,9 @@ async def test_month_search_and_assignments(db, planner):
     day = local_date("19.11", tz)
     assert (day.day, day.month, day.year) == (19, 11, now.year)
     start = int(now.replace(day=1, hour=19, minute=0).timestamp())
-    eid = await planner.create_event("Zomboid", start, start + 1, "Ивент", 42, 42, open_end=True)
+    eid = await planner.create_event(
+        "Zomboid", start, start + 1, "Ивент", 42, 42, open_end=True, description="Описание"
+    )
     tid = await planner.add_task(eid, "Проверить сервер", [44, 43], None, None, 42, deadline=start)
     bot = SimpleNamespace(db=db, planner=planner, config=SimpleNamespace(timezone=tz))
     month = await MonthView(bot, 42).render()

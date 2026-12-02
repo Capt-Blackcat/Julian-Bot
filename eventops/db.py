@@ -5,6 +5,7 @@ from pathlib import Path
 import aiosqlite
 
 from .community_db import PROFILE_SCHEMA, TASK_DM_SCHEMA
+from .migrations import MIGRATIONS, migrate
 
 GROUP_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS groups (
@@ -22,7 +23,7 @@ GROUP_SCHEMA = (
     "CREATE UNIQUE INDEX IF NOT EXISTS group_names_active ON groups(name_key) WHERE archived=0",
     "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
-SCHEMA_VERSION = 30101
+FOUNDATION_VERSION = 30101
 APPLICATION_ID = 0x4A554C33  # JUL3
 
 EVENT_COLUMNS = """
@@ -173,7 +174,7 @@ CREATE TABLE changes (
 );
 CREATE INDEX changes_filter ON changes(guild_id,category,created,id);
 PRAGMA application_id={APPLICATION_ID};
-PRAGMA user_version={SCHEMA_VERSION};
+PRAGMA user_version={FOUNDATION_VERSION};
 COMMIT;
 """
 
@@ -197,7 +198,7 @@ class Database:
             )
             if version == 0 and not contents and not identity:
                 await self.conn.executescript(SCHEMA)
-            elif version != SCHEMA_VERSION or identity != APPLICATION_ID:
+            elif version not in (FOUNDATION_VERSION, *MIGRATIONS) or identity != APPLICATION_ID:
                 raise RuntimeError(
                     "Файл несовместим с Julian III. Укажи новый DATABASE_PATH в .env. "
                     f"Версия схемы {version}."
@@ -212,6 +213,10 @@ class Database:
                     raise RuntimeError(
                         "Эта база принадлежит другому серверу. Проверь DATABASE_PATH."
                     )
+            await migrate(self)
+            await self.conn.execute(
+                "UPDATE deliveries SET status='uncertain' WHERE status='sending'"
+            )
             await self.conn.execute("UPDATE jobs SET status='uncertain' WHERE status='sending'")
             await self.conn.execute(
                 "UPDATE task_assignment_dm SET status='uncertain' WHERE status='sending'"

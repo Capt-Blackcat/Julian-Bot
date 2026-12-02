@@ -7,6 +7,7 @@ import pytest
 
 from eventops.domain import UserError
 from eventops.notifications import Notifier
+from eventops.task_reminders import save_schedule
 
 NOW = 2_000_000_000
 
@@ -52,7 +53,7 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
     notifier, channels = notifications
     due = NOW + 1440 * 60
     event = await planner.create_event(
-        "Внутреннее событие", due, None, "Ивент", 43, 42, deadline=due
+        "Внутреннее событие", due, None, "Ивент", 43, 42, deadline=due, description="Описание"
     )
     task_id = await planner.add_task(event, "Задача @everyone", 43, None, None, 42, deadline=due)
     off = await planner.add_task(event, "Без пинга", 43, None, None, 42, deadline=due)
@@ -68,7 +69,13 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
     )
     await notifier.configure("internal", [1440], channel_id=12, role_id=7, user_id=44)
     await notifier.configure("event_deadline", [1440, 60], channel_id=13)
-    await notifier.configure("task_deadline", [1440, 15], channel_id=14)
+    await save_schedule(
+        db,
+        42,
+        "custom",
+        task_id=task_id,
+        config={"offsets": [1440, 15], "channel_id": 14, "role_id": None, "user_id": None},
+    )
 
     await notifier.process(now=NOW, native_ready=False)
     channels[11].send.assert_not_awaited()
@@ -100,7 +107,9 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
 
 async def test_notifications_claim_once_and_retry_known_denials(notifications, db, planner):
     notifier, channels = notifications
-    event = await planner.create_event("Игра", NOW + 3600, None, "Ивент", 42, 42)
+    event = await planner.create_event(
+        "Игра", NOW + 3600, None, "Ивент", 42, 42, description="Описание"
+    )
     await db.write("UPDATE events SET discord_id=500 WHERE id=?", (event,))
     await db.write(
         "INSERT INTO event_announcements(native_id,event_id,channel_id,role_id) VALUES(500,?,11,7)",

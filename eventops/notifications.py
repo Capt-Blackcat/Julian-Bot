@@ -40,10 +40,14 @@ UPCOMING = {
     """,
     "task_deadline": f"""
         SELECT {EVENT_SIDE} AS side,t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
+               CASE t.reminder_mode WHEN 'custom' THEN t.reminder_config
+                 WHEN 'group' THEN (SELECT g.task_reminders FROM groups g JOIN event_groups m
+                                    ON m.group_id=g.id WHERE m.event_id=e.id AND
+                                    g.id=t.reminder_group AND g.archived=0) END AS config,
                (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
         FROM tasks t JOIN events e ON e.id=t.event_id
-        WHERE t.archived=0 AND t.reminders_enabled=1 AND t.state!='done'
-          AND e.archived=0 AND e.state!='canceled' AND t.deadline>? AND t.deadline<=?
+        WHERE t.archived=0 AND t.reminder_mode!='off' AND t.state!='done'
+          AND e.archived=0 AND e.state NOT IN ('done','canceled') AND t.deadline>? AND t.deadline<=?
     """,
 }
 
@@ -200,23 +204,27 @@ class Notifier:
                 await self.post_announcement(post["native_id"], now=now)
         fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
         for kind, query in UPCOMING.items():
-            if kind == "discord" and not native_ready:
+            if kind == "discord" and (not native_ready or not self.bot.config.event_role_id):
                 continue
             settings = await self.settings(kind)
-            offsets = settings["offsets"]
+            offsets = list(REMINDER_OFFSETS) if kind == "task_deadline" else settings["offsets"]
             if not offsets:
                 continue
             rows = await self.db.rows(query, (now, now + max(offsets) * 60))
             for row in rows:
-                channel_id = settings["channel_id"]
+                active = settings
+                if kind == "task_deadline":
+                    if not row["config"]:
+                        continue
+                    active = json.loads(row["config"])
+                channel_id = active["channel_id"]
                 if kind == "discord":
                     channel_id = (
                         channel_id or row["post_channel"] or (fallback or {}).get("channel_id")
                     )
-                if not channel_id:
-                    continue
-                minutes = min(offset for offset in offsets if row["due"] - offset * 60 <= now)
-                await self.send_reminder(guild, kind, row, minutes, channel_id, settings, now)
+                due = [o for o in active["offsets"] if row["due"] - o * 60 <= now]
+                if due and (channel_id or kind == "task_deadline" and active["user_id"]):
+                    await self.send_reminder(guild, kind, row, min(due), channel_id, active, now)
 
     async def send_reminder(self, guild, kind, row, minutes, channel_id, settings, now):
         key = (kind, row["subject_id"], row["due"], minutes)
@@ -239,6 +247,25 @@ class Notifier:
 
         status, retry_at = "sent", 0
         try:
+            if not channel_id:
+                from .deliveries import verified_member
+                from .task_dm import task_link
+
+                task = await self.bot.planner.task(row["subject_id"])
+                member = await verified_member(guild, settings["user_id"])
+                if not task or not member or member.id not in assignee_ids(task):
+                    raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
+                await member.send(
+                    f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>",
+                    view=await task_link(self.bot, task["id"], member.id),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await self.db.write(
+                    "UPDATE reminder_deliveries SET status='sent' "
+                    "WHERE kind=? AND subject_id=? AND due=? AND minutes=?",
+                    key,
+                )
+                return
             channel, role = destination(guild, channel_id, role_id)
             if row.get("side") == "ADM" and not staff_channel(
                 guild, channel, self.bot.config.organizer_role_id

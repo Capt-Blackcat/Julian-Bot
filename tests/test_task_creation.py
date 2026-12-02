@@ -233,7 +233,6 @@ async def test_invalid_submission_does_not_save_or_ping(task_ui, planner, eid, p
 @pytest.mark.parametrize(
     "button, kind, filter_name",
     [
-        ("Заметка", "note", "notes"),
         ("Проблема", "task.block", "problems"),
     ],
 )
@@ -261,7 +260,7 @@ async def test_entry_is_saved_and_sent_only_with_selected_mentions(
     assert "Проверить доступ" in kwargs["embed"].description
     assert kwargs["embed"].fields[0].value == "<@42>"
     if kind == "task.block":
-        assert (await planner.task(task_id))["state"] == "blocked"
+        assert (await planner.task(task_id))["problem"]
         assert f"Задача #{task_id}" in kwargs["embed"].description
         return_button = next(
             item for item in view.children if getattr(item, "label", None) == "Вернуть в очередь"
@@ -275,9 +274,10 @@ async def test_entry_is_saved_and_sent_only_with_selected_mentions(
     assert "Проверить доступ" in (await audit.render()).description
 
 
-async def test_entry_can_stay_in_journal_or_be_sent_without_a_ping(task_ui, db):
+async def test_entry_can_stay_in_journal_or_be_sent_without_a_ping(task_ui, db, planner, eid):
     view, interaction, assignee, channel = task_ui
-    form = await open_form(EventActions(view), interaction, "Заметка")
+    await planner.add_task(eid, "Задача", 42, None, None, 42)
+    form = await open_form(view, interaction, "Проблема")
     await submit_fields(
         form,
         interaction,
@@ -285,11 +285,11 @@ async def test_entry_can_stay_in_journal_or_be_sent_without_a_ping(task_ui, db):
         people=[assignee],
     )
     channel.send.assert_not_awaited()
-    assert json.loads((await db.one("SELECT detail FROM audit WHERE action='note'"))["detail"])[
-        "tags"
-    ] == [43]
+    assert json.loads(
+        (await db.one("SELECT detail FROM audit WHERE action='task.block'"))["detail"]
+    )["tags"] == [43]
 
-    form = await open_form(EventActions(view), interaction, "Заметка")
+    form = await open_form(view, interaction, "Проблема")
     await submit_fields(
         form,
         interaction,
@@ -301,12 +301,13 @@ async def test_entry_can_stay_in_journal_or_be_sent_without_a_ping(task_ui, db):
     assert kwargs["allowed_mentions"].to_dict() == {"users": [], "parse": []}
 
 
-async def test_entry_remains_in_journal_when_discord_rejects_the_message(task_ui, db):
+async def test_entry_remains_in_journal_when_discord_rejects_the_message(task_ui, db, planner, eid):
     view, interaction, assignee, channel = task_ui
+    await planner.add_task(eid, "Задача", 42, None, None, 42)
     channel.send.side_effect = discord.Forbidden(
         SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
     )
-    form = await open_form(EventActions(view), interaction, "Заметка")
+    form = await open_form(view, interaction, "Проблема")
     await submit_fields(
         form,
         interaction,
@@ -314,7 +315,7 @@ async def test_entry_remains_in_journal_when_discord_rejects_the_message(task_ui
         people=[assignee],
         channel=channel,
     )
-    note = await db.one("SELECT detail FROM audit WHERE action='note'")
+    note = await db.one("SELECT detail FROM audit WHERE action='task.block'")
     assert json.loads(note["detail"])["text"] == "Срочное"
     assert "Сообщение не долетело" in interaction.followup.send.await_args.args[0]
 
@@ -410,30 +411,19 @@ async def test_task_card_keeps_its_own_notes_and_blocker_history(task_ui, planne
     await planner.change_task(other_task, 43, state="blocked", problem="Чужая проблема")
     settings = TaskSettings(view.bot, interaction.user.id, task_id)
 
-    form = await open_form(settings, interaction, "Добавить заметку")
-    await submit_fields(
-        form,
-        interaction,
-        [{"value": "Наша заметка\nДве строки"}, {"values": ["43"]}, {"values": ["123"]}],
-        people=[assignee],
-        channel=channel,
-    )
-    assert channel.send.await_args.args == ("<@43>",)
-    assert f"Задача #{task_id}" in channel.send.await_args.kwargs["embed"].description
+    await settings.render()
+    assert "Добавить заметку" not in [getattr(item, "label", "") for item in settings.children]
     form = await open_form(settings, interaction, "Проблема")
     await submit_fields(
         form, interaction, [{"value": "Наша проблема"}, {"values": []}, {"values": []}]
     )
-    assert (await planner.task(task_id))["state"] == "blocked"
+    assert (await planner.task(task_id))["problem"]
     assert "Наша проблема" in (await settings.render()).fields[-1].value
     active_problem_form = await open_form(settings, interaction, "Проблема")
     assert active_problem_form.text.default == "Наша проблема"
     await click_button(settings, interaction, "Вернуть в очередь")
     assert (await planner.task(task_id))["problem"] == ""
-    for label, entry in (
-        ("Проблемы · 1", "Наша проблема"),
-        ("Заметки · 1", "Наша заметка\nДве строки"),
-    ):
+    for label, entry in (("Проблемы · 1", "Наша проблема"),):
         await click_button(settings, interaction, label)
         embed = interaction.followup.send.await_args.kwargs["embed"]
         assert entry in embed.description
@@ -460,9 +450,9 @@ async def test_edit_calendar_event_from_its_prefilled_card(task_ui, planner, eid
     view, interaction, _, _ = task_ui
     form = await open_form(view, interaction, "Редактировать событие")
     fields = [item["component"] for item in form.to_dict()["components"]]
-    assert len(fields) == 4
+    assert len(fields) == 3
     assert fields[0]["value"] == "Закрытый турнир"
-    assert fields[2]["value"] and fields[3]["value"]
+    assert fields[2]["value"]
     await submit_fields(
         form,
         interaction,
@@ -470,23 +460,21 @@ async def test_edit_calendar_event_from_its_prefilled_card(task_ui, planner, eid
             {"value": "Новый турнир"},
             {"value": "Как играем\nГде встречаемся"},
             {"value": "2030-04-20 19:00"},
-            {"value": "2030-04-21 01:00"},
         ],
     )
     event = await planner.event(eid)
     assert event["title"] == "Новый турнир"
     assert json.loads(event["group_names"]) == ["Секретная группа"]
     assert event["description"] == "Как играем\nГде встречаемся"
-    assert event["ends"] - event["starts"] == 6 * 3600
+    assert event["ends"] - event["starts"] == 10_000
     assert "Как играем" in interaction.edit_original_response.await_args.kwargs["embed"].description
 
     form = await open_form(view, interaction, "Редактировать событие")
     data = [{"value": value} for value in form.initial.values()]
-    data[1], data[3] = {"value": ""}, {"value": ""}
+    data[1] = {"value": ""}
     await submit_fields(form, interaction, data)
     event = await planner.event(eid)
-    assert event["open_end"] and event["ends"] == event["starts"] + 1
-    assert event["description"] == ""
+    assert event["description"] == "Как играем\nГде встречаемся"
 
     form = await open_form(view, interaction, "Редактировать событие")
     interaction.user.roles = []
@@ -503,8 +491,11 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
     interaction.guild.get_role = {55: role}.get
 
+    voice = Mock(spec=discord.VoiceChannel, id=77)
+    interaction.guild.get_channel = {123: channel, 77: voice}.get
+
     async def create(**options):
-        assert options["location"] == "Сайт" and "channel" not in options
+        assert options["channel"] is voice and "location" not in options
         assert options["image"] == b"GIF89atest"
         return SimpleNamespace(
             id=456,
@@ -525,7 +516,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
         spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"GIF89atest")
     )
     options = dict(
-        событие=view.event_id, место="Сайт", обложка=cover, пост_канал=channel, пост_роль=role
+        событие=view.event_id, канал=voice, обложка=cover, пост_канал=channel, пост_роль=role
     )
     await command.callback(interaction, **options)
     preview = interaction.followup.send.await_args.kwargs
@@ -569,22 +560,14 @@ async def test_calendar_panel_and_month_are_private(task_ui):
     bot.tree = discord.app_commands.CommandTree(client)
     install_commands(bot)
     calendar = bot.tree.get_command("календарь")
-    await calendar.get_command("плашка").callback(interaction)
-    message = interaction.response.send_message.await_args.kwargs
-    assert message["ephemeral"] is True
-    assert not await bot.db.rows("SELECT * FROM panels")
-    launcher = message["view"]
-
-    button = launcher.children[0]
-    assert await launcher.interaction_check(interaction)
-    await button.callback(interaction)
-    assert isinstance(interaction.edit_original_response.await_args.kwargs["view"], MonthView)
+    assert calendar.get_command("плашка") is None
     await calendar.get_command("показать").callback(interaction)
     interaction.response.defer.assert_awaited_with(ephemeral=True)
     assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
     channel.send.assert_not_awaited()
 
     interaction.user.roles = []
+    launcher = MonthView(bot, interaction.user.id)
     assert not await launcher.interaction_check(interaction)
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
     await client.close()
@@ -599,7 +582,7 @@ async def test_internal_event_without_schedule_accepts_deadline_later(task_ui, p
     install_commands(bot)
     events = bot.tree.get_command("событие")
     await events.get_command("добавить").callback(
-        interaction, название="Джулиан", группа="Ивент", **schedule
+        interaction, название="Джулиан", группа="Ивент", описание="Описание", **schedule
     )
     card = interaction.followup.send.await_args.kwargs["view"]
     event = await planner.event(card.event_id)
@@ -645,11 +628,10 @@ async def test_event_creation_with_schedule_and_groups(task_ui, planner):
         группа="Ивент",
         дата="2030-04-20",
         время="19:00",
-        конец="2030-04-21 01:00",
         описание="Ура!",
     )
     event = next(event for event in await planner.all_events() if event["title"] == "Новый ивент")
-    assert event["ends"] - event["starts"] == 6 * 3600 and event["description"] == "Ура!"
+    assert event["open_end"] and event["description"] == "Ура!"
 
     assert json.loads(event["group_names"]) == ["Ивент"]
     assert group.get_command("настройки") is None
@@ -791,7 +773,7 @@ async def test_create_in_group_then_rename_and_remove_its_membership(task_ui, pl
     await submit_fields(
         create,
         interaction,
-        [{"value": value} for value in ("Новое событие", "Описание", "", "", "")],
+        [{"value": value} for value in ("Новое событие", "Описание", "", "")],
     )
     card = interaction.edit_original_response.await_args.kwargs["view"]
     event_id = card.event_id
@@ -824,25 +806,13 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     install_commands(bot)
     event_id = view.event_id
     events = bot.tree.get_command("событие")
-    note_command = bot.tree.get_command("журнал").get_command("удалить_заметку")
-    local_id, _ = await planner.note(event_id, 42, "Локально")
-    posted_id, _ = await planner.note(event_id, 42, "Публично", posting=True)
-    await planner.note_delivery(posted_id, True)
-    view_with_notes = AuditView(bot, 42, event_id, selected_filter="notes")
-    assert f"Заметка #{posted_id}" in (await view_with_notes.render()).title
-
+    assert bot.tree.get_command("журнал").get_command("удалить_заметку") is None
     interaction.user.roles = []
-    with pytest.raises(UserError, match="роли организатора"):
-        await note_command.callback(interaction, заметка=local_id, подтвердить=True)
     with pytest.raises(UserError, match="роли организатора"):
         await events.get_command("удалить").callback(
             interaction, событие=event_id, подтвердить=True
         )
     interaction.user.roles = [SimpleNamespace(id=3)]
-    with pytest.raises(UserError, match="Только в журнале"):
-        await note_command.callback(interaction, заметка=posted_id, подтвердить=True)
-    await note_command.callback(interaction, заметка=local_id, подтвердить=True)
-    assert not await db.one("SELECT id FROM audit WHERE id=?", (local_id,))
     actions = EventActions(view)
     await actions.render()
     assert not any(getattr(component, "label", "") == "В архив" for component in actions.children)
@@ -870,7 +840,7 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
     interaction.guild.get_role = {role.id: role}.get
     reminder = bot.tree.get_command("напоминания")
-    await reminder.get_command("настроить").callback(interaction, тип="task_deadline")
+    await reminder.get_command("настроить").callback(interaction, тип="internal")
     form = interaction.response.send_modal.await_args.args[0]
     await submit_fields(
         form,
@@ -880,13 +850,23 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
         people=(assignee,),
         role=role,
     )
-    settings = await bot.notifier.settings("task_deadline")
+    settings = await bot.notifier.settings("internal")
     assert settings["offsets"] == [15, 1440] and settings["channel_id"] == 123
     assert settings["role_id"] == 55 and settings["user_id"] == 43
     task_id = await planner.add_task(view.event_id, "Новая задача", None, None, None, 42)
     task_view = TaskSettings(bot, 42, task_id)
-    await click_button(task_view, interaction, "Выключить напоминания")
-    assert not (await planner.task(task_id))["reminders_enabled"]
-    await click_button(task_view, interaction, "Включить напоминания")
-    assert (await planner.task(task_id))["reminders_enabled"]
+    form = await open_form(task_view, interaction, "Напоминания")
+    await submit_fields(
+        form,
+        interaction,
+        [
+            {"values": ["custom"]},
+            {"value": ""},
+            {"values": ["1440", "15"]},
+            {"values": ["123"]},
+            {"values": []},
+        ],
+        channel=channel,
+    )
+    assert (await planner.task(task_id))["reminder_mode"] == "custom"
     await client.close()

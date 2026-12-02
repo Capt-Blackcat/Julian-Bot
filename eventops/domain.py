@@ -6,19 +6,26 @@ from zoneinfo import ZoneInfo
 
 EVENT_STATES = {
     "draft": "Черновик",
-    "planning": "Подготовка",
+    "planning": "В процессе",
     "ready": "Готово",
-    "live": "Идёт",
+    "live": "В процессе",
     "done": "Завершено",
     "canceled": "Отменено",
 }
-TASK_STATES = {"todo": "⬜", "doing": "🔧", "blocked": "⛔", "done": "✅"}
+TASK_STATES = {"todo": "⬜", "doing": "🔧", "done": "✅", "completed": "✔", "canceled": "✕"}
 TASK_STATE_LABELS = {
-    "todo": "В очереди",
-    "doing": "В работе",
-    "blocked": "Заблокирована",
+    "todo": "Черновик",
+    "doing": "В процессе",
     "done": "Готово",
+    "completed": "Завершено",
+    "canceled": "Отменено",
 }
+
+
+def task_stage(row):
+    return row["conclusion"] or row["state"]
+
+
 MAX_SELECTED_MEMBERS = 25
 MAX_TASK_DEPTH = 4
 TASK_DESCRIPTION_LIMIT = 1500
@@ -36,7 +43,8 @@ e.*, {EVENT_SIDE} AS side,
 (SELECT json_group_array(name) FROM (
  SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
  WHERE m.event_id=e.id ORDER BY g.name_key
-)) AS group_names
+)) AS group_names,
+(SELECT json_group_array(group_id) FROM event_groups WHERE event_id=e.id) AS group_ids
 """
 EVENT_ORDER = (
     "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
@@ -114,11 +122,19 @@ def changed_event_details(event, changes):
         details["title"] = clean(changes["title"], EVENT_TITLE_LIMIT, "Название")
     if "description" in changes:
         details["description"] = clean_entry(
-            changes["description"], EVENT_DESCRIPTION_LIMIT, "Описание", optional=True
+            changes["description"], EVENT_DESCRIPTION_LIMIT, "Описание"
         )
     if "starts" in changes or "ends" in changes:
         start = changes.get("starts", event["starts"])
-        end = changes.get("ends", None if event["open_end"] else event["ends"])
+        previous_end = None if event["open_end"] else event["ends"]
+        if (
+            "starts" in changes
+            and start is not None
+            and previous_end is not None
+            and start >= previous_end
+        ):
+            previous_end = start + event["ends"] - event["starts"]
+        end = changes.get("ends", previous_end)
         if start is None:
             if changes.get("ends") is not None:
                 raise UserError("Чтобы указать окончание, сначала задай начало.")
@@ -173,6 +189,8 @@ async def audit(conn, event_id, actor, action, detail, *, task_id=None):
     }.get(verb, "edit")
     if "state" in detail and verb == "edit":
         category = "status"
+    elif "conclusion" in detail and verb == "edit":
+        category = "finish"
     elif "assignees" in detail and verb == "edit":
         category = "assign"
     await record_change(
@@ -322,7 +340,7 @@ class Planner:
     ):
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
         group = clean(group, 60, "Группа") if group is not None else None
-        description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание", optional=True)
+        description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание")
         people = normalize_people(owner)
         if starts is None:
             if ends is not None:
@@ -335,7 +353,7 @@ class Planner:
         async with self.db.transaction() as conn:
             cur = await conn.execute(
                 "INSERT INTO events(title,description,starts,ends,owner_id,open_end,"
-                "deadline) VALUES(?,?,?,?,?,?,?)",
+                "deadline,creator_id) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     title,
                     description,
@@ -344,6 +362,7 @@ class Planner:
                     next(iter(people), None),
                     int(open_end),
                     deadline,
+                    actor,
                 ),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
@@ -725,20 +744,53 @@ class Planner:
         parent=...,
         dependency=...,
         tags=(),
+        assigned_only=False,
+        expected=None,
     ):
         async with self.db.transaction() as conn:
             old = await require_task(conn, task_id)
+            if expected is not None:
+                current = await fetch_one(
+                    conn,
+                    "SELECT coalesce(max(revision),0) AS v FROM changes "
+                    "WHERE object_type='task' AND object_id=?",
+                    (task_id,),
+                )
+                if current["v"] != expected:
+                    raise UserError("Задача изменилась. Обнови карточку.")
+            if assigned_only:
+                assigned = await fetch_one(
+                    conn,
+                    "SELECT 1 FROM task_assignees WHERE task_id=? AND user_id=?",
+                    (task_id, actor),
+                )
+                if (
+                    not assigned
+                    or state not in ("todo", "doing", "done", "completed", "blocked")
+                    or (
+                        title is not None
+                        or description is not None
+                        or tags
+                        or any(v is not ... for v in (owner, deadline, parent, dependency))
+                    )
+                ):
+                    raise UserError("Действие недоступно.")
             event = await require_event(conn, old["event_id"])
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
                 raise UserError("Событие закрыто. Сначала открой его.")
             new = dict(old)
-            if state:
+            if old["problem"] and state in ("doing", "done", "completed"):
+                raise UserError("Сначала сними блокировку, вернув задачу в черновик.")
+            if state == "blocked":
+                if old["state"] == "done":
+                    raise UserError("Сначала открой задачу.")
+                new["problem"] = clean_entry(problem or "", 800, "Причина")
+            elif state:
                 if state not in TASK_STATES:
                     raise UserError("Неизвестный статус задачи.")
-                new["state"] = state
-                new["problem"] = (
-                    clean_entry(problem or "", 800, "Причина") if state == "blocked" else ""
-                )
+                new["conclusion"] = state if state in ("completed", "canceled") else None
+                new["state"] = "done" if new["conclusion"] else state
+                new["problem"] = ""
             if title is not None:
                 new["title"] = clean(title, 160, "Задача")
             if description is not None:
@@ -762,9 +814,13 @@ class Planner:
                 if dependency is not None:
                     await require_related_task(conn, event["id"], dependency, "Зависимость")
                 new["depends_on"] = dependency
-            if new["state"] in ("doing", "done") and new["depends_on"] is not None:
+            if (
+                new["state"] in ("doing", "done")
+                and new["conclusion"] != "canceled"
+                and new["depends_on"] is not None
+            ):
                 target = await require_task(conn, new["depends_on"])
-                if target["state"] != "done":
+                if target["state"] != "done" or target["conclusion"] == "canceled":
                     raise UserError(f"Сначала выполни зависимость #{target['id']}.")
             if new["state"] == "done":
                 children = await fetch_one(
@@ -778,7 +834,9 @@ class Planner:
                 )
                 if children:
                     raise UserError(f"Сначала закрой подзадачу #{children['id']}.")
-            if old["state"] == "done" and new["state"] != "done":
+            if old["state"] == "done" and (
+                new["state"] != "done" or new["conclusion"] == "canceled"
+            ):
                 dependent = await fetch_one(
                     conn,
                     "SELECT id FROM tasks WHERE depends_on=? AND archived=0 "
@@ -798,6 +856,7 @@ class Planner:
             fields = (
                 "state",
                 "problem",
+                "conclusion",
                 "owner_id",
                 "title",
                 "deadline",
@@ -806,7 +865,8 @@ class Planner:
                 "depends_on",
             )
             await conn.execute(
-                "UPDATE tasks SET state=?,problem=?,owner_id=?,title=?,deadline=?,description=?,"
+                "UPDATE tasks SET state=?,problem=?,conclusion=?,owner_id=?,title=?,deadline=?,"
+                "description=?,"
                 "parent_id=?,depends_on=? WHERE id=?",
                 tuple(new[k] for k in fields) + (task_id,),
             )
@@ -932,6 +992,8 @@ class Planner:
     async def task(self, task_id):
         return await self.db.one(
             f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.title AS event_title,"
+            "(SELECT coalesce(max(revision),0) FROM changes WHERE object_type='task' "
+            "AND object_id=t.id) AS revision,"
             "p.title AS parent_title,"
             "d.title AS dependency_title FROM tasks AS t "
             "JOIN events AS e ON e.id=t.event_id LEFT JOIN tasks AS p ON p.id=t.parent_id "

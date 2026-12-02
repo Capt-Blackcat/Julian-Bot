@@ -23,10 +23,12 @@ async def test_empty_install_side_boundaries_and_atomic_audit(tmp_path):
         native = dict(id=19, title="Discord", starts=100, ends=200, status="scheduled")
         assert await planner.sync_native(native) is None
         with pytest.raises(UserError, match="группу"):
-            await planner.create_event("План", 100, 200, None, 1, 1)
+            await planner.create_event("План", 100, 200, None, 1, 1, description="Описание")
         adm = await planner.add_group("Команда", "ADM", actor=1)
         mem = await planner.add_group("Игроки", "MEM", actor=1, native_import=True)
-        eid = await planner.create_event("Закрытая подготовка", 100, 200, adm["name"], 1, 1)
+        eid = await planner.create_event(
+            "Закрытая подготовка", 100, 200, adm["name"], 1, 1, description="Описание"
+        )
         assert not await planner.list_events(0, 300, private=False)
         assert [x["id"] for x in await planner.list_events(0, 300, private=True)] == [eid]
         for removed in ([], [adm["id"]]):

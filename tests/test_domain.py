@@ -33,7 +33,7 @@ async def test_group_is_private_filter(planner, eid):
 @pytest.mark.parametrize("title", ["", " ", "x" * 121])
 async def test_event_name_validation(planner, title):
     with pytest.raises(UserError):
-        await planner.create_event(title, 1, 2, "Ивент", 1, 1)
+        await planner.create_event(title, 1, 2, "Ивент", 1, 1, description="Описание")
 
 
 async def test_dates_and_invalid_edit_rollback(planner, eid, db):
@@ -97,7 +97,7 @@ async def test_subtask_cannot_depend_on_parent(planner, eid):
 
 
 async def test_cross_event_parent_and_dependency_rejected(planner, eid):
-    other = await planner.create_event("Other", 1, 2, "Ивент", None, 42)
+    other = await planner.create_event("Other", 1, 2, "Ивент", None, 42, description="Описание")
     tid = await planner.add_task(other, "Other task", None, None, None, 42)
     for parent, dependency in [(tid, None), (None, tid)]:
         with pytest.raises(UserError):

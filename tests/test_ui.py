@@ -33,7 +33,9 @@ async def test_public_embed_never_contains_private_metadata(planner, eid):
 
 async def test_calendar_pagination_does_not_drop_events(planner):
     for n in range(19):
-        await planner.create_event(f"Event {n}", 100 + n, 500, "Ивент", 42, 42)
+        await planner.create_event(
+            f"Event {n}", 100 + n, 500, "Ивент", 42, 42, description="Описание"
+        )
     rows = await planner.list_events(0, 1000, private=True)
     count = 0
     for page in range(3):
@@ -128,6 +130,7 @@ async def test_command_tree_constructs_and_serializes():
         "помощь",
         "help",
         "орг",
+        "я",
         "профиль",
         "ачивка",
         "репутация",
@@ -135,7 +138,7 @@ async def test_command_tree_constructs_and_serializes():
     for command in commands:
         payload = command.to_dict(bot.tree)
         assert payload["default_member_permissions"] == (
-            None if command.name in ("профиль", "помощь", "help") else 0
+            None if command.name in ("профиль", "помощь", "help", "я") else 0
         )
         assert len(payload["description"]) <= 100
         assert len(payload.get("options", [])) <= 25

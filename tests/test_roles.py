@@ -388,7 +388,9 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     guild.create_scheduled_event = AsyncMock(return_value=native)
     sync = sync_for(db, guild)
     future = int(time.time()) + 1000
-    eid = await sync.bot.planner.create_event("Party", future, future + 1000, "Ивент", 42, 42)
+    eid = await sync.bot.planner.create_event(
+        "Party", future, future + 1000, "Ивент", 42, 42, description="Описание"
+    )
     tid = await sync.bot.planner.add_task(eid, "Prep", 42, None, None, 42)
     assert await sync.announce(eid, "Discord voice", 42) == 500
     await sync.event_changed(native)
@@ -420,7 +422,7 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
         description=native.description,
     )
     image = b"\x89PNG\r\n\x1a\n"
-    with pytest.raises(UserError, match="выбери голосовой канал или укажи место"):
+    with pytest.raises(UserError, match="выбери голосовой канал"):
         await sync.announce(event, None, 42)
     # A concurrent retry waits for the first announcement's local link.
     results = await asyncio.gather(
@@ -437,7 +439,9 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
     assert options["end_time"] == native.end_time
     assert (await planner.event(event))["ends"] == start + 5_400
 
-    second = await planner.create_event("Вторая игра", start, start + 10, "Ивент", 42, 42)
+    second = await planner.create_event(
+        "Вторая игра", start, start + 10, "Ивент", 42, 42, description="Описание"
+    )
     guild.create_scheduled_event.return_value = NativeEvent(501)
     await sync.announce(second, "Внешняя площадка", 42)
     options = guild.create_scheduled_event.await_args.kwargs
@@ -454,7 +458,7 @@ async def test_voice_can_publish_without_end_but_external_needs_one(db):
     sync = sync_for(db, guild)
     start = int(time.time()) + 500
     event = await sync.bot.planner.create_event(
-        "Party", start, start + 1, "Ивент", 42, 42, open_end=True
+        "Party", start, start + 1, "Ивент", 42, 42, open_end=True, description="Описание"
     )
     with pytest.raises(UserError, match="должно быть окончание"):
         await sync.announce(event, "Внешнее место", 42)
@@ -540,8 +544,8 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
         SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
     )
     with pytest.raises(UserError, match="права"):
-        await sync.edit_calendar_event(event_id, 42, description="")
-    assert native.edit.await_args.kwargs["description"] is None
+        await sync.edit_calendar_event(event_id, 42, description="Отказ Discord")
+    assert native.edit.await_args.kwargs["description"] == "Отказ Discord"
     assert (await sync.bot.planner.event(event_id))["description"] == "Свежее"
     with pytest.raises(UserError, match="нужен конец"):
         await sync.edit_calendar_event(event_id, 42, ends=None)
@@ -592,3 +596,23 @@ async def test_cancel_published_event_stops_upcoming_notifications_and_preserves
     assert not await db.rows("SELECT * FROM interests WHERE event_id=500")
     entry = await db.one("SELECT actor_id FROM audit WHERE action='event.cancel'")
     assert entry["actor_id"] == 42
+
+
+async def test_auto_start_once_and_skip_stale_or_cancelled_events(db):
+    now = int(time.time())
+    live, late, cancelled = [NativeEvent(i) for i in (101, 102, 103)]
+    guild = Guild([live, late, cancelled])
+    sync = sync_for(db, guild)
+    for event, start in ((live, now), (late, now - 2000), (cancelled, now - 1)):
+        event.entity_type = discord.EntityType.voice
+        event.start_time = datetime.fromtimestamp(start, UTC)
+        event.edit = AsyncMock(wraps=event.edit)
+        await sync.store_event_change(event)
+    cancelled.status = discord.EventStatus.canceled
+    await asyncio.gather(sync.start_due(now=now), sync.start_due(now=now))
+    await sync_for(db, guild).start_due(now=now + 5)
+    live.edit.assert_awaited_once()
+    late.edit.assert_not_awaited()
+    cancelled.edit.assert_not_awaited()
+    ledger = await db.rows("SELECT native_id,outcome FROM native_starts ORDER BY native_id")
+    assert [row["outcome"] for row in ledger] == ["started", "late", "canceled"]

@@ -9,10 +9,12 @@ from .commands import install_commands
 from .community import Community
 from .community_ui import CommunityButton
 from .db import Database
+from .deliveries import process_delivery
 from .domain import Planner
 from .notifications import Notifier
 from .roles import RoleSync
 from .settings import load_settings
+from .task_dm import OpenTask
 from .ui import PublicPanel
 
 log = logging.getLogger(__name__)
@@ -39,7 +41,7 @@ class EventBot(discord.Client):
         await self.db.open()
         await load_settings(self)
         self.add_view(PublicPanel(self))
-        self.add_dynamic_items(CommunityButton)
+        self.add_dynamic_items(CommunityButton, OpenTask)
         guild = discord.Object(id=self.config.guild_id)
         self.tree.copy_global_to(guild=guild)
         # Register only in the configured guild: instant updates, no global command exposure.
@@ -100,6 +102,7 @@ class EventBot(discord.Client):
     async def worker(self):
         try:
             now = time.monotonic()
+            await self.roles.start_due()
             if not self.config.event_role_id:
                 return
             if self.roles.requested or now - self.last_reconcile >= self.config.reconcile_seconds:
@@ -128,6 +131,7 @@ class EventBot(discord.Client):
     async def community_worker(self):
         try:
             await self.community.process()
+            await process_delivery(self)
         except Exception:
             log.exception("Community delivery cycle failed")
 

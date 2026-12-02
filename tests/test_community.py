@@ -47,7 +47,9 @@ def test_attendance_can_cancel_a_past_strike_but_cannot_bank_credit():
 async def test_close_once_and_correct_an_excused_absence(db, planner):
     attendance = Attendance(db)
     for i in range(3):
-        event_id = await planner.create_event(f"Ивент {i}", None, None, "Ивент", None, 1)
+        event_id = await planner.create_event(
+            f"Ивент {i}", None, None, "Ивент", None, 1, description="Описание"
+        )
         await planner.edit_event(event_id, 1, state="done")
         await attendance.close(event_id, None, 1, {42, 43}, {42}, now=(i + 1) * DAY)
     state = await attendance.reputation(42, now=3 * DAY)

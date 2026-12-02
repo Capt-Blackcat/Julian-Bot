@@ -24,5 +24,11 @@ async def planner(db):
 async def eid(planner):
     await planner.add_group("Секретная группа", "MEM", actor=42)
     return await planner.create_event(
-        "Закрытый турнир", 1_800_000_000, 1_800_010_000, "Секретная группа", 42, 42
+        "Закрытый турнир",
+        1_800_000_000,
+        1_800_010_000,
+        "Секретная группа",
+        42,
+        42,
+        description="Описание",
     )

@@ -242,6 +242,8 @@ class Community:
         )
 
     async def process_tasks(self, guild):
+        from .task_dm import task_link
+
         jobs = await self.db.rows(
             "SELECT * FROM task_assignment_dm WHERE status='queued' ORDER BY id LIMIT ?",
             (JOB_BATCH,),
@@ -282,6 +284,7 @@ class Community:
                                 ),
                                 color=0xA878FF,
                             ),
+                            view=await task_link(self.bot, task["id"], member.id),
                             allowed_mentions=NO_PINGS,
                         )
                         status = "sent"
@@ -531,6 +534,24 @@ class Community:
                         "\nЭто вторая непогашенная неявка за 30 дней. Третья в этом окне "
                         "ограничит выдачу роли на 14 дней. Каждая явка погашает одну неявку."
                     )
+        elif kind == "event_edited":
+            event = await self.bot.planner.event(subject)
+            if (
+                not event
+                or event["side"] != "MEM"
+                or not await self.db.one(
+                    "SELECT 1 FROM interests WHERE event_id=? AND user_id=?",
+                    (event["discord_id"], member.id),
+                )
+            ):
+                return "skipped"
+            title = "Изменения события · " + event["title"]
+            fields = {"title": "Название", "description": "Описание", "starts": "Начало"}
+            blurb = "\n".join(
+                f"{fields[k]} · " + (f"<t:{v}:F>" if k == "starts" else escaped(v))
+                for k, v in data.items()
+                if k in fields
+            )
         elif kind == "interest_dm":
             subscription = await self.db.one(
                 "SELECT 1 FROM interests i JOIN role_events e ON i.event_id=e.id "

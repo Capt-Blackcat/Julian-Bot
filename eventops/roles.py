@@ -1,6 +1,7 @@
 """Native Discord subscriptions are authoritative; SQLite survives interrupted API calls."""
 
 import asyncio
+import json
 import logging
 import time
 from datetime import UTC, datetime
@@ -377,7 +378,7 @@ class RoleSync:
             raise UserError("Julian пока не видит сервер. Попробуй ещё раз после подключения.")
         return guild
 
-    async def edit_calendar_event(self, event_id, actor, **changes):
+    async def edit_calendar_event(self, event_id, actor, *, notify=False, **changes):
         async with self.lock:
             event = await self.bot.planner.event(event_id)
             if not event:
@@ -436,6 +437,31 @@ class RoleSync:
             await self.bot.planner.sync_native(native_data(native), actor=actor)
             if patch:
                 self.requested = True
+                if notify and event["side"] == "MEM":
+                    async with self.db.transaction() as conn:
+                        revision = (
+                            await conn.execute_fetchall(
+                                "SELECT max(revision) FROM changes "
+                                "WHERE object_type='event' AND object_id=?",
+                                (event_id,),
+                            )
+                        )[0][0]
+                        summary = {
+                            k: fields[k] for k in ("title", "description", "starts") if k in fields
+                        }
+                        await conn.execute(
+                            "INSERT OR IGNORE INTO jobs(key,kind,subject_id,user_id,data) "
+                            "SELECT 'event-edited:'||?||':'||?||':'||user_id,"
+                            "'event_edited',?,user_id,? "
+                            "FROM interests WHERE event_id=?",
+                            (
+                                event_id,
+                                revision,
+                                event_id,
+                                json.dumps(summary, ensure_ascii=False),
+                                native.id,
+                            ),
+                        )
 
     def publication_options(self, event, location, actor, channel_id):
         if event["side"] != "MEM":
@@ -448,15 +474,15 @@ class RoleSync:
         replaced_id = event["discord_id"] if event["state"] == "canceled" else None
         if event["discord_id"] and replaced_id is None:
             raise UserError("Это событие уже связано с нативным событием Discord.")
-        if replaced_id is None and event["state"] not in ("planning", "ready"):
+        if replaced_id is None and event["state"] not in ("draft", "planning", "ready"):
             raise UserError("Для анонса переведи событие в подготовку или готово.")
         if event["starts"] is None:
-            raise UserError("Для анонса укажи дату и время начала в карточке события.")
+            raise UserError("Для анонса укажи дату и время начала в команде или карточке события.")
         if event["starts"] <= time.time():
             raise UserError("Для анонса начало должно быть в будущем.")
         title = clean(event["title"], DISCORD_EVENT_TITLE_LIMIT, "Название события Discord")
         if channel_id is None and location is None:
-            raise UserError("В /событие анонсировать выбери голосовой канал или укажи место.")
+            raise UserError("В /событие анонсировать выбери голосовой канал.")
         end = None if event["open_end"] else event["ends"]
         if location is not None and end is None:
             raise UserError("У внешнего события должно быть окончание. Укажи его в событии.")
@@ -482,7 +508,16 @@ class RoleSync:
         return guild, options, replaced_id
 
     async def announce(
-        self, event_id, location, actor, *, channel_id=None, image=None, post=None, expected=None
+        self,
+        event_id,
+        location,
+        actor,
+        *,
+        channel_id=None,
+        image=None,
+        post=None,
+        expected=None,
+        scheduled_start=None,
     ):
         # Hold the gateway importer until the event and its announcement are linked.
         async with self.lock:
@@ -490,8 +525,15 @@ class RoleSync:
                 event = await require_event(conn, event_id)
             if expected and any(event[key] != value for key, value in expected.items()):
                 raise UserError("Событие изменилось. Проверь его и вызови команду ещё раз.")
+            schedule = event
+            if scheduled_start is not None:
+                schedule = event | {
+                    "starts": scheduled_start,
+                    "ends": scheduled_start + 1,
+                    "open_end": 1,
+                }
             guild, options, replaced_id = self.publication_options(
-                event, location, actor, channel_id
+                schedule, location, actor, channel_id
             )
             if image is not None:
                 options["image"] = image
@@ -516,8 +558,16 @@ class RoleSync:
                         )
                     state = "planning" if replaced_id is not None else current["state"]
                     await conn.execute(
-                        "UPDATE events SET discord_id=?,state=? WHERE id=?",
-                        (native.id, state, event_id),
+                        "UPDATE events SET discord_id=?,state=?,starts=?,ends=?,open_end=? "
+                        "WHERE id=?",
+                        (
+                            native.id,
+                            state,
+                            schedule["starts"],
+                            schedule["ends"],
+                            schedule["open_end"],
+                            event_id,
+                        ),
                     )
                     detail = {"id": native.id}
                     if replaced_id is not None:
@@ -573,6 +623,58 @@ class RoleSync:
                     raise event_request_error(exc) from exc
                 self.requested = True
             await self.bot.planner.cancel_event(event_id, actor)
+
+    async def start_due(self, *, now=None):
+        """Refresh Discord status before every attempted scheduled → active transition."""
+        now = int(time.time()) if now is None else now
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if not guild or guild.unavailable:
+            return
+        async with self.lock:
+            due = await self.db.rows(
+                "SELECT e.id,e.discord_id,e.starts FROM events e LEFT JOIN native_starts s "
+                "ON s.native_id=e.discord_id AND s.scheduled_for=e.starts "
+                "WHERE e.archived=0 AND e.discord_id IS NOT NULL AND e.starts<=? "
+                "AND e.state IN ('draft','planning','ready') AND (s.native_id IS NULL "
+                "OR (s.outcome='retry' AND s.retry_at<=? AND s.attempts<4)) "
+                "ORDER BY e.starts DESC,e.id LIMIT 20",
+                (now, now),
+            )
+            for row in due:
+                native_id, starts = row["discord_id"], row["starts"]
+                outcome = "late"
+                if starts >= now - 900:
+                    try:
+                        native = await guild.fetch_scheduled_event(native_id, with_counts=False)
+                        if (
+                            native.status == discord.EventStatus.scheduled
+                            and native.entity_type
+                            in (discord.EntityType.voice, discord.EntityType.stage_instance)
+                            and int(native.start_time.timestamp()) == starts
+                        ):
+                            native = await native.edit(
+                                status=discord.EventStatus.active,
+                                reason="Запланированное начало Julian",
+                            )
+                            outcome = "started"
+                        else:
+                            outcome = native.status.name
+                        await self.store_event_change(native)
+                    except discord.NotFound:
+                        outcome = "missing"
+                    except discord.Forbidden:
+                        outcome = "forbidden"
+                    except (discord.HTTPException, OSError, TimeoutError):
+                        # A lost response is resolved by reading the remote event on the retry.
+                        outcome = "retry"
+                await self.db.write(
+                    "INSERT INTO native_starts(native_id,scheduled_for,outcome,retry_at,attempts) "
+                    "VALUES(?,?,?,?,1) ON CONFLICT(native_id) DO UPDATE SET "
+                    "attempts=CASE WHEN scheduled_for=excluded.scheduled_for "
+                    "THEN attempts+1 ELSE 1 END,"
+                    "scheduled_for=excluded.scheduled_for,outcome=excluded.outcome,retry_at=excluded.retry_at",
+                    (native_id, starts, outcome, now + 60),
+                )
 
     async def expire(self):
         """Honor explicit end times even if a Discord event is left in Active status."""
