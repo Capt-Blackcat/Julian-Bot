@@ -546,7 +546,7 @@ class Planner:
             "SELECT id,name FROM groups WHERE name_key=? AND archived=0", (group_key(name),)
         )
         if row is None:
-            raise UserError("Группа не найдена. Список доступен через /адм группа показать.")
+            raise UserError("Группа не найдена. Список доступен через /орг группа показать.")
         return row
 
     async def group_by_id(self, group_id):
@@ -679,7 +679,7 @@ class Planner:
         async with self.db.transaction() as conn:
             old = await require_event(conn, event_id)
             if unpublished_only and old["discord_id"]:
-                raise UserError("Для публикации в Discord используй /адм событие отменить.")
+                raise UserError("Для публикации в Discord используй /орг событие отменить.")
             await conn.execute("UPDATE events SET archived=1 WHERE id=?", (event_id,))
             await audit(conn, event_id, actor, "event.archive", {"title": old["title"]})
 

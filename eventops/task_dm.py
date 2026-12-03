@@ -232,7 +232,7 @@ class MemberTask(discord.ui.View):
         await interaction.response.send_message(
             f"Для выбора ролей, пользователей и каналов открой "
             f"[сервер](https://discord.com/channels/{self.guild_id}) "
-            f"и введи **/адм задача открыть задача:{self.task_id}**.",
+            f"и введи **/орг задача открыть задача:{self.task_id}**.",
             ephemeral=True,
         )
 
@@ -242,7 +242,10 @@ class MemberTask(discord.ui.View):
 
 class TaskBlock(discord.ui.Modal, title="Причина блокировки"):
     reason = discord.ui.TextInput(
-        label="Что мешает?", max_length=800, style=discord.TextStyle.paragraph
+        label="Что мешает?",
+        placeholder="Опиши препятствие",
+        max_length=800,
+        style=discord.TextStyle.paragraph,
     )
 
     def __init__(self, view):
@@ -261,11 +264,15 @@ class EditTask(discord.ui.Modal, title="Поля задачи"):
         super().__init__(timeout=600)
         self.view, self.revision = view, task["revision"]
         self.title_input = discord.ui.TextInput(
-            label="Название", default=task["title"], max_length=160
+            label="Название",
+            placeholder="Что нужно сделать?",
+            default=task["title"],
+            max_length=160,
         )
         self.description = discord.ui.TextInput(
             label="Описание",
             default=task["description"],
+            placeholder="Результат, контекст или ссылка",
             max_length=1500,
             required=False,
             style=discord.TextStyle.paragraph,
@@ -274,6 +281,7 @@ class EditTask(discord.ui.Modal, title="Поля задачи"):
 
         self.due = discord.ui.TextInput(
             label="Дедлайн",
+            placeholder="20.4 19:00",
             required=False,
             max_length=40,
             default=datetime_input(task["deadline"], view.bot.config.timezone)
@@ -282,6 +290,7 @@ class EditTask(discord.ui.Modal, title="Поля задачи"):
         )
         self.people = discord.ui.TextInput(
             label="ID ответственных через пробел",
+            placeholder="Например, 123456789012345678",
             required=False,
             max_length=540,
             default=" ".join(map(str, assignee_ids(task))) or None,
@@ -328,12 +337,14 @@ class EditLinks(discord.ui.Modal, title="Связи задачи"):
         self.view, self.revision = view, task["revision"]
         self.parent = discord.ui.TextInput(
             label="ID родителя или пусто",
+            placeholder="Номер родительской задачи, например 12",
             max_length=19,
             required=False,
             default=str(task["parent_id"] or ""),
         )
         self.dependency = discord.ui.TextInput(
             label="ID зависимости или пусто",
+            placeholder="Номер задачи, которую нужно завершить первой",
             max_length=19,
             required=False,
             default=str(task["depends_on"] or ""),

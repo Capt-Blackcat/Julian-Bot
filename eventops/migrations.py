@@ -155,6 +155,17 @@ MIGRATIONS = {
         )""",
     ),
     30400: ("ALTER TABLE events ADD COLUMN reminder_offsets TEXT",),
+    30401: (
+        """ALTER TABLE instance ADD COLUMN review_criteria TEXT NOT NULL
+           DEFAULT '["Общая оценка","Организация"]'""",
+        """CREATE TABLE review_forms (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+            criteria TEXT NOT NULL
+        )""",
+        """INSERT INTO review_forms SELECT event_id,
+           '["Общая","Техника","Сюжет","Маппинг","Организация"]'
+           FROM event_closures JOIN events ON events.id=event_closures.event_id""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

@@ -26,7 +26,10 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
         self.group = None
         if not personal or view.admin:
             self.group = discord.ui.TextInput(
-                required=False, max_length=19, default=str(view.group_filter or "")
+                required=False,
+                max_length=19,
+                default=str(view.group_filter or ""),
+                placeholder="Номер из списка групп, например 3",
             )
             self.add_item(discord.ui.Label(text="ID группы", component=self.group))
         self.state = discord.ui.Select(

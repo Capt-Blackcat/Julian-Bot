@@ -1,12 +1,10 @@
 """Private entry points for the organizer and member workspaces."""
 
-import json
-
 import discord
 
 from .access import require_owner
 from .attendance import reputation_name
-from .community import FEEDBACK_LABELS, postable_channel
+from .community import postable_channel, review_scores
 from .community_ui import CommunityView, ProfileGroups, ProfileView, ReputationView, profile_embed
 from .domain import UserError
 from .feedback_setup import FeedbackTemplate
@@ -216,8 +214,8 @@ class AchievementForm(discord.ui.Modal):
             self.recipient = discord.ui.UserSelect()
             self.add_item(discord.ui.Label(text="Участник", component=self.recipient))
         else:
-            self.name = discord.ui.TextInput(max_length=80)
-            self.emoji = discord.ui.TextInput(max_length=64)
+            self.name = discord.ui.TextInput(max_length=60, placeholder="Например, первый доклад")
+            self.emoji = discord.ui.TextInput(max_length=64, placeholder="Например, 🏅")
             self.add_item(discord.ui.Label(text="Название", component=self.name))
             self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
 
@@ -266,15 +264,18 @@ class ReviewDashboard(OrganizerCatalog):
             ratings = await self.bot.db.rows(
                 "SELECT ratings FROM feedback WHERE event_id=?", (self.selected,)
             )
-            scores = list(zip(*(json.loads(row["ratings"]) for row in ratings), strict=True))
+            scores = {}
+            for row in ratings:
+                for label, rating in review_scores(row["ratings"]).items():
+                    scores.setdefault(label, []).append(rating)
             embed.add_field(
                 name=escaped(selected["name"])[:256],
                 value=" · ".join(
                     f"{label} **{sum(values) / len(values):.1f}/5**"
-                    for label, values in zip(FEEDBACK_LABELS, scores, strict=True)
+                    for label, values in scores.items()
                 )
                 if scores
-                else "Отзывов пока нет.",
+                else "Собраны текстовые комментарии.",
                 inline=False,
             )
         guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -282,7 +283,7 @@ class ReviewDashboard(OrganizerCatalog):
 
             async def template(interaction):
                 require_owner(self.bot, interaction)
-                await interaction.response.send_modal(FeedbackTemplate(self.bot, self.user_id))
+                await interaction.response.send_modal(await FeedbackTemplate.build(self))
 
             action(self, "Шаблон", "⚙️", 1, template)
         return embed

@@ -78,18 +78,40 @@ def forum_tag(channel, value):
     return match
 
 
+def review_scores(encoded):
+    scores = json.loads(encoded)
+    if isinstance(scores, dict):
+        return scores
+    return dict(zip(FEEDBACK_LABELS, scores, strict=True))
+
+
+async def freeze_questions(conn, event_id):
+    await conn.execute(
+        "INSERT OR IGNORE INTO review_forms(event_id,criteria) "
+        "SELECT ?,review_criteria FROM instance WHERE id=1",
+        (event_id,),
+    )
+    row = await fetch_one(conn, "SELECT criteria FROM review_forms WHERE event_id=?", (event_id,))
+    return json.loads(row["criteria"])
+
+
+async def review_questions(db, event_id):
+    async with db.transaction() as conn:
+        return await freeze_questions(conn, event_id)
+
+
 def feedback_embed(title, entry, *, internal):
     user_id = entry["user_id"]
     identity = f"<@{user_id}>" if internal or not entry["anonymous"] else "Аноним"
     if internal:
         mode = "анонимно в обсуждении" if entry["anonymous"] else "с именем в обсуждении"
         identity += f" · ID {user_id} · {mode}"
-    ratings = json.loads(entry["ratings"])
     lines = [
-        f"**{label}** · {stars}/5" for label, stars in zip(FEEDBACK_LABELS, ratings, strict=True)
+        f"**{escaped(label)}** · {stars}/5"
+        for label, stars in review_scores(entry["ratings"]).items()
     ]
     embed = discord.Embed(
-        title=f"Отзыв · {title}"[:256],
+        title=title[:256] if internal else None,
         description="\n".join([identity, *lines]),
         color=0xA878FF,
     )
@@ -134,9 +156,7 @@ class Community:
         if review.id == history.id or not private_log(
             guild, history, self.bot.config.organizer_role_id
         ):
-            raise UserError(
-                "Выбери отдельный закрытый лог, доступный админам или «Организатору» и Julian."
-            )
+            raise UserError("Выбери отдельный закрытый лог, доступный организаторам и Julian.")
         if denied and denied.id == history.id:
             raise UserError("Выбери отдельный канал для подсказок о роли.")
         picked_tag = forum_tag(review, tag)
@@ -231,10 +251,6 @@ class Community:
                 log.warning("Could not update restriction role for %s: %s", row["user_id"], exc)
 
     async def feedback(self, event_id, user_id, anonymous, ratings, comment, *, revision=None):
-        if len(ratings) != len(FEEDBACK_LABELS) or any(
-            type(rate) is not int or rate not in range(1, 6) for rate in ratings
-        ):
-            raise UserError("Все пять оценок должны быть от 1 до 5.")
         comment = clean_entry(comment, REVIEW_COMMENT_LIMIT, "Комментарий", optional=True)
         async with self.db.transaction() as conn:
             valid = await fetch_one(
@@ -253,7 +269,12 @@ class Community:
                 or valid["closed_at"] + valid["feedback_days"] * 86400 <= time.time()
             ):
                 raise UserError("Срок приёма отзывов истёк.")
-            if valid["required"] and not comment:
+            criteria = await freeze_questions(conn, event_id)
+            if len(ratings) != len(criteria) or any(
+                type(rate) is not int or rate not in range(1, 6) for rate in ratings
+            ):
+                raise UserError("Выбери по одной оценке от 1 до 5 в каждом пункте.")
+            if (valid["required"] or not criteria) and not comment:
                 raise UserError("Добавь комментарий.")
             old = await fetch_one(
                 conn, "SELECT * FROM feedback WHERE event_id=? AND user_id=?", (event_id, user_id)
@@ -262,9 +283,17 @@ class Community:
                 raise UserError("Твой отзыв об этом событии уже принят.")
             if revision is not None and (not old or old["revision"] != revision):
                 raise UserError("Отзыв изменился. Открой свежую форму.")
-            values = (int(anonymous), json.dumps(ratings), comment)
+            values = (
+                int(anonymous),
+                json.dumps(dict(zip(criteria, ratings, strict=True)), ensure_ascii=False),
+                comment,
+            )
             if old:
-                if values == (old["anonymous"], old["ratings"], old["comment"]):
+                if (int(anonymous), dict(zip(criteria, ratings, strict=True)), comment) == (
+                    old["anonymous"],
+                    review_scores(old["ratings"]),
+                    old["comment"],
+                ):
                     return
                 feedback_id, version = old["id"], revision + 1
                 await conn.execute(
@@ -466,15 +495,7 @@ class Community:
 
             member = await verified_member(guild, job["user_id"])
             if not member or not staff(guild, member, self.bot.config.organizer_role_id):
-                if job["user_id"] != guild.owner_id:
-                    async with self.db.transaction() as conn:
-                        await enqueue(
-                            conn,
-                            f"roll-call-dm:{subject}:{guild.owner_id}",
-                            kind,
-                            subject,
-                            guild.owner_id,
-                        )
+                await self.reassign_roll_call(guild, subject, job["user_id"])
                 return "skipped"
         else:
             member = await self.member(guild, job["user_id"])
@@ -485,15 +506,8 @@ class Community:
         except discord.Forbidden:
             if kind == "interest_dm" and data.get("blocked_until"):
                 await self.denied_fallback(guild, member)
-            if kind == "roll_call_dm" and member.id != guild.owner_id:
-                async with self.db.transaction() as conn:
-                    await enqueue(
-                        conn,
-                        f"roll-call-dm:{subject}:{guild.owner_id}",
-                        kind,
-                        subject,
-                        guild.owner_id,
-                    )
+            if kind == "roll_call_dm":
+                await self.reassign_roll_call(guild, subject, member.id)
             return "closed_dm"
 
     async def open_discussion(self, guild, event_id):
@@ -530,6 +544,7 @@ class Community:
         settings = await self.settings()
         if not custom and not settings:
             raise DeliveryDelay
+        await review_questions(self.db, event_id)
         public = custom["channel"] if custom else settings["feedback_channel"]
         private = custom["history"] if custom else settings["feedback_log"]
         tag_id = custom["tag"] if custom else settings["forum_tag"]
@@ -541,7 +556,7 @@ class Community:
         if not private and not await self.feedback_moderator(guild, closure, custom):
             raise DeliveryDelay
         name = (custom["topic"] if custom and custom["topic"] else event["title"])[:100]
-        intro = "Отзывы об ивенте. Julian добавит ответы из личной формы."
+        intro = "Здесь появятся ответы участников."
         if isinstance(channel, discord.ForumChannel):
             try:
                 tag = forum_tag(channel, str(tag_id) if tag_id else None)
@@ -575,7 +590,13 @@ class Community:
         from .deliveries import verified_member
 
         picked = (custom or {}).get("approved_by") or closure.get("recorded_by") or guild.owner_id
-        for uid in dict.fromkeys((picked, guild.owner_id)):
+        candidates = [picked, guild.owner_id]
+        candidates.extend(
+            m.id
+            for m in guild.members
+            if not m.bot and staff(guild, m, self.bot.config.organizer_role_id)
+        )
+        for uid in dict.fromkeys(candidates):
             member = await verified_member(guild, uid)
             if member and staff(guild, member, self.bot.config.organizer_role_id):
                 return member
@@ -646,6 +667,21 @@ class Community:
         )
         return "sent"
 
+    async def reassign_roll_call(self, guild, event_id, previous):
+        candidates = [
+            member.id
+            for member in guild.members
+            if member.id != previous
+            and not member.bot
+            and staff(guild, member, self.bot.config.organizer_role_id)
+        ]
+        async with self.db.transaction() as conn:
+            for uid in candidates:
+                key = f"roll-call-dm:{event_id}:{uid}"
+                if not await fetch_one(conn, "SELECT 1 FROM jobs WHERE key=?", (key,)):
+                    await enqueue(conn, key, "roll_call_dm", event_id, uid)
+                    break
+
     async def notify_staff(self, guild, event_id):
         info = await self.review_info(event_id)
         if not info or info["recorded_at"] is not None:
@@ -658,8 +694,13 @@ class Community:
             member = await self.member(guild, lead["user_id"])
             if member and staff(guild, member, self.bot.config.organizer_role_id):
                 recipients.add(member.id)
+        if not recipients:
+            for candidate in guild.members:
+                if not candidate.bot and staff(guild, candidate, self.bot.config.organizer_role_id):
+                    recipients.add(candidate.id)
+                    break
         async with self.db.transaction() as conn:
-            for user_id in recipients or {guild.owner_id}:
+            for user_id in recipients:
                 await enqueue(
                     conn, f"roll-call-dm:{event_id}:{user_id}", "roll_call_dm", event_id, user_id
                 )
@@ -697,7 +738,7 @@ class Community:
                 ):
                     return "skipped"
                 blurb = (
-                    "Как прошёл ивент? Оставь пять оценок и комментарий по желанию. "
+                    "Как прошло событие? Открой форму и поделись впечатлениями. "
                     "Можно скрыть имя в обсуждении. В закрытом логе организаторов имя сохраняется."
                 )
                 view = entry_view(subject, ("feedback", "Оставить отзыв"))
@@ -705,7 +746,7 @@ class Community:
                 info = await self.review_info(subject)
                 if not info or info["recorded_at"] is not None:
                     return "skipped"
-                opener = "Событие завершено" if info["closed_at"] else "Ивент ждёт сверки"
+                opener = "Событие завершено" if info["closed_at"] else "Ожидается сверка явки"
                 blurb = f"{opener}. Подтверди явку по событию #{subject}."
                 view = entry_view(subject, ("attendance", "Отметить явку"))
             else:

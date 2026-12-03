@@ -43,9 +43,15 @@ class CloneForm(discord.ui.Modal):
         self.card, self.kind, self.source = card, kind, source["id"]
         limit = 120 if kind == "event" else 160
         self.name = discord.ui.TextInput(
-            default=("Копия · " + source["title"])[:limit], max_length=limit
+            placeholder="Название новой копии",
+            default=("Копия · " + source["title"])[:limit],
+            max_length=limit,
         )
-        self.destination = discord.ui.TextInput(default=destination, max_length=250)
+        self.destination = discord.ui.TextInput(
+            default=destination,
+            max_length=250,
+            placeholder="Например, 2, 5" if kind == "event" else "Номер события, например 12",
+        )
         self.options = discord.ui.Select(
             min_values=0,
             max_values=len(OPTIONS),
@@ -62,7 +68,9 @@ class CloneForm(discord.ui.Modal):
             )
         )
         if kind == "task":
-            self.parent = discord.ui.TextInput(required=False, max_length=19)
+            self.parent = discord.ui.TextInput(
+                required=False, max_length=19, placeholder="Например, 7"
+            )
             self.add_item(
                 discord.ui.Label(
                     text="ID родителя или пусто для корневой задачи", component=self.parent

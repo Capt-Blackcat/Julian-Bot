@@ -8,11 +8,12 @@ import time
 from uuid import uuid4
 
 import discord
+from discord import app_commands
 
-from .access import require_home, staff, staff_channel
-from .domain import UserError, assignee_ids, record_change
+from .access import organizer, require_home, staff, staff_channel
+from .domain import UserError, assignee_ids, group_key, record_change
 from .notifications import destination
-from .ui import SafeView, error_reply, escaped, require_organizer, selected_channel
+from .ui import SafeView, error_reply, escaped, matching_events, require_organizer, selected_channel
 
 log = logging.getLogger(__name__)
 
@@ -267,7 +268,7 @@ class DeliveryConfirmation(SafeView):
         await interaction.response.defer()
         await enqueue_delivery(self.bot.db, self.operation, self.user_id, self.targets)
         await interaction.edit_original_response(
-            content=f"В очереди {len(self.targets)}. Код отчёта {self.operation}.",
+            content=f"В очереди {len(self.targets)}. Код для проверки доставки: {self.operation}.",
             view=None,
             embed=None,
         )
@@ -334,9 +335,17 @@ class TaskNotice(discord.ui.Modal, title="Уведомить о задаче"):
 
 class TaskNoticeDM(discord.ui.Modal, title="Уведомить о задаче"):
     recipients = discord.ui.TextInput(
-        label="ID назначенных участников через пробел", max_length=540, required=False
+        label="ID назначенных участников через пробел",
+        placeholder="Например, 123456789012345678",
+        max_length=540,
+        required=False,
     )
-    channel = discord.ui.TextInput(label="ID канала", max_length=19, required=False)
+    channel = discord.ui.TextInput(
+        label="ID канала",
+        placeholder="Скопируй ID текстового канала из Discord",
+        max_length=19,
+        required=False,
+    )
 
     def __init__(self, card):
         super().__init__(timeout=600)
@@ -427,26 +436,36 @@ def install_delivery(bot, org):
             interaction, bot, [("channel", канал.id, data)], f"Канал · <#{канал.id}>\n{текст}"
         )
 
-    @org.command(
-        name="рассылка", description="Предпросмотр рассылки по событиям, группам или задачам"
+    @org.command(name="рассылка", description="Отправить текст или сводку в личные сообщения")
+    @app_commands.describe(
+        текст="Свой текст для участника или роли.",
+        событие="Событие для сводки. Ищи по названию.",
+        группа="Группа для сводки. Ищи по названию.",
+        задачи_участника="Для сводки: чьи назначенные задачи включить.",
+        участник="Кому отправить личное сообщение.",
+        роль="Отправить каждому участнику этой роли.",
+        код_доставки="Код прошлой отправки для проверки доставки.",
     )
     async def broadcast(
         interaction: discord.Interaction,
-        событие: int | None = None,
-        группа: int | None = None,
+        текст: app_commands.Range[str, 1, 1800] | None = None,
+        событие: str | None = None,
+        группа: str | None = None,
         задачи_участника: discord.Member | None = None,
         участник: discord.Member | None = None,
         роль: discord.Role | None = None,
-        отчёт: str | None = None,
+        код_доставки: str | None = None,
     ):
         require_home(bot, interaction)
         require_organizer(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        if отчёт:
+        if код_доставки:
+            if any((текст, событие, группа, задачи_участника, участник, роль)):
+                raise UserError("Для проверки прошлой отправки укажи только код доставки.")
             rows = await bot.db.rows(
                 "SELECT status,count(*) AS n FROM deliveries "
                 "WHERE operation=? AND actor_id=? GROUP BY status",
-                (отчёт, interaction.user.id),
+                (код_доставки, interaction.user.id),
             )
             labels = {
                 "queued": "в очереди",
@@ -462,6 +481,34 @@ def install_delivery(bot, org):
                 ephemeral=True,
             )
             return
+        if участник and роль:
+            raise UserError("Выбери одного участника или одну роль получателей.")
+        if роль and роль.id == interaction.guild.id:
+            raise UserError("Для рассылки выбери отдельную роль.")
+        if текст is not None:
+            if (
+                not текст.strip()
+                or any((событие, группа, задачи_участника))
+                or not (роль or участник)
+            ):
+                raise UserError(
+                    "Для своего сообщения укажи текст и получателя. Поля сводки оставь пустыми."
+                )
+            members = роль.members if роль else [участник]
+            ids = sorted({m.id for m in members if not m.bot})
+            data = {
+                "source": "post",
+                "text": текст.strip(),
+                "audience_role": роль.id if роль else None,
+            }
+            recipient = роль.mention if роль else участник.mention
+            await preview(
+                interaction,
+                bot,
+                [("dm", uid, data) for uid in ids],
+                f"ЛС · {recipient} · получателей {len(ids)}\n\n{текст.strip()}",
+            )
+            return
         sources = [
             ("event", событие),
             ("group", группа),
@@ -471,17 +518,25 @@ def install_delivery(bot, org):
         if len(selected) != 1 or участник and роль:
             raise UserError("Выбери один источник и получателя.")
         source, pk = selected[0]
+        if source != "assigned" and not (участник or роль):
+            raise UserError("Кому отправить сводку? Выбери участника или роль.")
         guild = interaction.guild
         if source == "event":
-            item = await bot.planner.event(pk)
+            matches = await matching_events(bot, str(pk))
+            exact = [e for e in matches if str(e["id"]) == str(pk).strip().lstrip("#")]
+            if not exact:
+                exact = [e for e in matches if e["title"].casefold() == str(pk).strip().casefold()]
+            if len(exact or matches) > 1:
+                raise UserError("Найдено несколько событий. Выбери нужное из подсказок.")
+            item = next(iter(exact or matches), None)
         elif source == "group":
-            item = await bot.planner.group_by_id(pk)
+            item = await bot.planner.group(str(pk))
         else:
             item = задачи_участника
         if not item:
             raise UserError("Источник недоступен.")
-        if роль and роль.id == guild.id:
-            raise UserError("Выбери конкретную роль получателя.")
+        if source in ("group", "event"):
+            pk = item["id"]
         members = роль.members if роль else [участник or задачи_участника]
         if source in ("group", "event"):
             events = (
@@ -523,3 +578,23 @@ def install_delivery(bot, org):
             f"Источник · {escaped(source_name)}\nПолучатели ЛС · {len(users)}\n"
             + " ".join(f"<@{uid}>" for uid in users[:50]),
         )
+
+    @broadcast.autocomplete("группа")
+    async def group_names(interaction, current):
+        if not organizer(bot, interaction):
+            return []
+        rows = await bot.planner.groups()
+        return [
+            app_commands.Choice(name=r["name"], value=r["name"])
+            for r in rows
+            if group_key(current) in group_key(r["name"])
+        ][:25]
+
+    @broadcast.autocomplete("событие")
+    async def event_names(interaction, current):
+        if not organizer(bot, interaction):
+            return []
+        return [
+            app_commands.Choice(name=f"#{r['id']} · {r['title']}"[:100], value=str(r["id"]))
+            for r in (await matching_events(bot, current))[:25]
+        ]

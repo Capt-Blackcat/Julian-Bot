@@ -1,4 +1,4 @@
-"""Первоначальная настройка из одного сообщения /адм джул."""
+"""Первоначальная настройка из одного сообщения /орг джул."""
 
 import json
 
@@ -6,7 +6,7 @@ import discord
 
 from .access import require_owner
 from .domain import UserError, fetch_one, record_change
-from .feedback_setup import FeedbackTemplate
+from .feedback_setup import CriteriaForm, FeedbackTemplate
 from .notifications import (
     EVENT_REMINDERS,
     REMINDER_OFFSETS,
@@ -26,10 +26,11 @@ ICONS = ("🧭", "🔑", "📣", "🌍", "🔔", "✅")
 PAGE_SIZE = 25
 
 
-def role_select(role_id=None):
+def role_select(role_id=None, *, required=False):
     return discord.ui.RoleSelect(
-        min_values=0,
-        required=False,
+        placeholder="Найдите роль по названию",
+        min_values=int(required),
+        required=required,
         default_values=[
             discord.SelectDefaultValue(id=role_id, type=discord.SelectDefaultValueType.role)
         ]
@@ -40,6 +41,7 @@ def role_select(role_id=None):
 
 def channel_select(types, channel_id=None, *, required=False):
     return discord.ui.ChannelSelect(
+        placeholder="Найдите канал по названию",
         channel_types=types,
         min_values=int(required),
         required=required,
@@ -72,7 +74,7 @@ class SetupWizard(SafeView):
     def check(self, interaction):
         require_owner(self.bot, interaction)
         if interaction.user.id != self.user_id:
-            raise UserError("Открой свой мастер через /адм джул.")
+            raise UserError("Открой свой мастер через /орг джул.")
 
     async def interaction_check(self, interaction):
         try:
@@ -127,7 +129,8 @@ class SetupWizard(SafeView):
             await self.groups(embed)
         elif self.step == 1:
             embed.description = (
-                "**Организатор** даёт доступ к /адм. Назначай эту роль вручную в Discord.\n"
+                "**Организатор** даёт доступ к /орг. Сначала выдай её себе. "
+                "В интеграциях Discord разреши /орг этой роли.\n"
                 "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
                 "Роль снимается, когда открытых записей больше нет.\n"
                 "**Ограничение** Julian выдаёт на время активной санкции за неявки, "
@@ -173,9 +176,8 @@ class SetupWizard(SafeView):
             embed.add_field(name="Сохранено", value=format_settings(self.values), inline=False)
             if self.values["restriction"]:
                 embed.add_field(name="Роль ограничения", value=f"<@&{self.values['restriction']}>")
-            self.modal(
-                "Шаблон отзывов", lambda wizard: FeedbackTemplate(wizard.bot, wizard.user_id)
-            )
+            self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
+            self.modal("Пункты для оценки", CriteriaForm.build, emoji="⭐")
         self.navigation()
         return embed
 
@@ -220,6 +222,7 @@ class SetupWizard(SafeView):
                 "В одном событии можно объединить несколько групп одной стороны."
             )
             self.modal("Создать группу", GroupForm, emoji="📁")
+            self.modal("Вид вклада", ContributionForm, emoji="🏅")
             native = next((r for r in rows if r["id"] == self.values["native_group_id"]), None)
             if native:
                 embed.add_field(
@@ -257,6 +260,11 @@ class SetupWizard(SafeView):
                     value=format_task_schedule(current["task_reminders"]),
                 )
                 self.modal("События группы", lambda wizard: GroupEventForm(wizard, current))
+                if schedules:
+                    self.modal(
+                        "Сбросить правило",
+                        lambda wizard: ResetGroupRule(wizard, current, schedules),
+                    )
                 self.modal(
                     "Дедлайны задач",
                     lambda wizard: ReminderForm(
@@ -319,7 +327,7 @@ class SetupWizard(SafeView):
 
     def modal(self, label, form, *, emoji=None):
         async def show(interaction):
-            await interaction.response.send_modal(form(self))
+            await interaction.response.send_modal(await discord.utils.maybe_coroutine(form, self))
 
         self.action(label, show, row=2, emoji=emoji)
 
@@ -363,10 +371,39 @@ class WizardForm(discord.ui.Modal):
         await error_reply(interaction, error)
 
 
+class ContributionForm(WizardForm, title="Новый вид вклада"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.name = self.field(
+            "Какой вклад отмечать в профилях?",
+            discord.ui.TextInput(placeholder="Например, докладчик или наставник", max_length=60),
+        )
+        self.emoji = self.field(
+            "Значок",
+            discord.ui.TextInput(placeholder="Например, 🎤", required=False, max_length=64),
+        )
+
+    async def on_submit(self, interaction):
+        from .profiles import checked_emoji
+
+        wizard = self.wizard
+        wizard.check(interaction)
+        icon = checked_emoji(str(self.emoji), interaction.guild) if str(self.emoji).strip() else ""
+        await interaction.response.defer(ephemeral=True)
+        await wizard.bot.community.profiles.set_contribution_type(
+            str(self.name), icon, wizard.user_id
+        )
+        await interaction.followup.send(
+            "Вид вклада добавлен. Выбери его в /орг событие вклад.", ephemeral=True
+        )
+
+
 class GroupForm(WizardForm, title="Новая группа"):
     def __init__(self, wizard):
         super().__init__(wizard)
-        self.name_input = self.field("Название", discord.ui.TextInput(max_length=60))
+        self.name_input = self.field(
+            "Название", discord.ui.TextInput(max_length=60, placeholder="Например, встречи команды")
+        )
         self.side = self.field(
             "Пространство",
             discord.ui.Select(
@@ -394,7 +431,11 @@ class RolesForm(WizardForm, title="Роли Julian"):
         self.inputs = {
             key: self.field(label, role_select(wizard.values.get(source)))
             for key, source, label in (
-                ("organizer_role_id", "organizer_role_id", "Доступ к /адм"),
+                (
+                    "organizer_role_id",
+                    "organizer_role_id",
+                    "Роль для управления (включая владельца)",
+                ),
                 ("event_role_id", "event_role_id", "Участие по «Интересно»"),
                 ("restriction_role_id", "restriction", "Временное ограничение за неявки"),
             )
@@ -424,7 +465,11 @@ class TimezoneForm(WizardForm, title="Часовой пояс сервера"):
         super().__init__(wizard)
         self.timezone = self.field(
             "Часовой пояс",
-            discord.ui.TextInput(default=wizard.values["timezone"], max_length=80),
+            discord.ui.TextInput(
+                default=wizard.values["timezone"],
+                max_length=80,
+                placeholder="Например, Москва или Europe/Berlin",
+            ),
             f"Например: {EXAMPLES}",
         )
 
@@ -443,7 +488,9 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
                 required=True,
             ),
         )
-        self.role = self.field("Роль для упоминания", role_select((post or {}).get("role_id")))
+        self.role = self.field(
+            "Роль для упоминания", role_select((post or {}).get("role_id"), required=True)
+        )
 
     async def on_submit(self, interaction):
         wizard = self.wizard
@@ -482,6 +529,36 @@ def interval_unit():
     )
 
 
+class ResetGroupRule(WizardForm, title="Вернуть напоминания сервера"):
+    def __init__(self, wizard, group, schedules):
+        super().__init__(wizard)
+        self.group_id = group["id"]
+        self.kind = self.field(
+            "Какое правило группы убрать?",
+            discord.ui.Select(
+                options=[
+                    discord.SelectOption(label=REMINDER_TYPES[rule["kind"]], value=rule["kind"])
+                    for rule in schedules
+                ]
+            ),
+        )
+
+    async def on_submit(self, interaction):
+        wizard = self.wizard
+        wizard.check(interaction)
+        await interaction.response.defer()
+        await save_group_reminder(
+            wizard.bot.db,
+            interaction.guild,
+            interaction.user,
+            wizard.bot.config.organizer_role_id,
+            wizard.bot.config.event_role_id,
+            self.group_id,
+            self.kind.values[0],
+        )
+        await wizard.redraw(interaction)
+
+
 class GroupEventForm(WizardForm, title="Напоминания о событиях группы"):
     def __init__(self, wizard, group):
         super().__init__(wizard)
@@ -490,22 +567,21 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             "О чём напоминать",
             discord.ui.Select(
                 options=[
-                    discord.SelectOption(label=prefix + REMINDER_TYPES[k], value=mode + k)
+                    discord.SelectOption(label=REMINDER_TYPES[k], value=k)
                     for k in EVENT_REMINDERS
                     if k != "discord" or group["side"] == "MEM"
-                    for prefix, mode in (("", ""), ("Сбросить · ", "reset:"))
                 ]
             ),
         )
         self.channel = self.field(
-            "Канал",
-            channel_select([discord.ChannelType.text, discord.ChannelType.news]),
-            "Выбери текстовый канал для правила.",
+            "Куда отправлять напоминания",
+            channel_select([discord.ChannelType.text, discord.ChannelType.news], required=True),
+            "В этом канале появятся сообщения о событиях выбранной группы.",
         )
         self.unit = self.field("Единица для чисел без подписи", interval_unit())
         self.intervals = self.field(
             "За сколько напоминать",
-            discord.ui.TextInput(required=False, max_length=240, placeholder=EXAMPLE),
+            discord.ui.TextInput(required=True, max_length=240, placeholder=EXAMPLE),
             "Можно перечислить несколько значений через запятую.",
         )
         self.role = self.field(
@@ -518,10 +594,7 @@ class GroupEventForm(WizardForm, title="Напоминания о события
         wizard = self.wizard
         wizard.check(interaction)
         kind = self.kind.values[0]
-        reset = kind.startswith("reset:")
-        channel = None if reset else selected_channel(self.channel)
-        if not channel and not reset:
-            raise UserError("Выбери канал или явно верни общее правило.")
+        channel = selected_channel(self.channel)
         await interaction.response.defer()
         await save_group_reminder(
             wizard.bot.db,
@@ -530,9 +603,9 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             wizard.bot.config.organizer_role_id,
             wizard.bot.config.event_role_id,
             self.group_id,
-            kind.removeprefix("reset:"),
+            kind,
             channel_id=channel,
-            offsets=() if reset else event_offsets(str(self.intervals), self.unit.values[0]) or (),
+            offsets=event_offsets(str(self.intervals), self.unit.values[0]) or (),
             role_id=self.role.values[0].id if self.role.values else None,
         )
         await wizard.redraw(interaction)

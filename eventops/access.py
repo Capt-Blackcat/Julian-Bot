@@ -6,10 +6,10 @@ from .domain import UserError
 
 
 def staff(guild, member, organizer_role_id):
-    return (
-        member.id == guild.owner_id
-        or organizer_role_id not in (0, None, guild.id)
-        and any(role.id == organizer_role_id for role in member.roles)
+    if not organizer_role_id:
+        return member.id == guild.owner_id
+    return organizer_role_id != guild.id and any(
+        role.id == organizer_role_id for role in member.roles
     )
 
 
@@ -22,6 +22,8 @@ def require_owner(bot, interaction):
     require_home(bot, interaction)
     if interaction.user.id != interaction.guild.owner_id:
         raise UserError("Эта команда доступна только владельцу сервера Discord.")
+    if bot.config.organizer_role_id and not organizer(bot, interaction):
+        raise UserError("Для этого действия владельцу также нужна назначенная роль организатора.")
 
 
 def organizer(bot, interaction):

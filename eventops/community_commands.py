@@ -1,7 +1,7 @@
 import discord
 from discord import app_commands
 
-from .access import require_home, require_owner
+from .access import organizer, require_home, require_owner
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
@@ -32,7 +32,29 @@ def install_community_commands(bot, org, event, service):
     achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
     reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
     moderation = app_commands.Group(name="репутация", description="Модерация явки и репутации")
-    credits = [app_commands.Choice(name=label, value=k) for k, label in CONTRIBUTIONS.items()]
+
+    async def contribution_options(current, *, include_player=False, custom=True):
+        legacy = await bot.db.rows(
+            "SELECT kind FROM event_credits UNION SELECT kind FROM stat_corrections"
+        )
+        keys = {"organizer", "other", *(row["kind"] for row in legacy)}
+        if include_player:
+            keys.add("player")
+        else:
+            keys.discard("player")
+        choices = [(label, k) for k, label in CONTRIBUTIONS.items() if k in keys]
+        if custom:
+            choices.extend(
+                (row["name"], f"type:{row['id']}")
+                for row in await bot.db.rows(
+                    "SELECT id,name FROM contribution_types WHERE archived=0 ORDER BY name_key"
+                )
+            )
+        return [
+            app_commands.Choice(name=label, value=k)
+            for label, k in choices
+            if current.casefold() in label.casefold()
+        ][:25]
 
     @event.command(name="завершить", description="Закрыть событие и записать явку")
     async def finish(interaction: discord.Interaction, событие: int):
@@ -40,7 +62,7 @@ def install_community_commands(bot, org, event, service):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await open_attendance(bot, interaction, событие)
 
-    @event.command(name="отзывы", description="Проверить обсуждение и отзывы об ивенте")
+    @event.command(name="отзывы", description="Проверить обсуждение и отзывы о событии")
     async def review_status(interaction: discord.Interaction, событие: int):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
@@ -65,7 +87,6 @@ def install_community_commands(bot, org, event, service):
         await interaction.followup.send(text, ephemeral=True)
 
     @event.command(name="вклад", description="Отметить работу над завершённым событием в группе")
-    @app_commands.choices(роль=credits[1:])
     async def credit(
         interaction: discord.Interaction,
         событие: int,
@@ -77,9 +98,19 @@ def install_community_commands(bot, org, event, service):
         await require_staff(bot, interaction)
         require_human(участник)
         await interaction.response.defer(ephemeral=True)
-        await bot.community.profiles.event_credit(
-            событие, участник.id, роль, interaction.user.id, present=учесть
-        )
+        if (
+            роль.startswith("type:")
+            and роль[5:].isascii()
+            and роль[5:].isdecimal()
+            and len(роль[5:]) <= 18
+        ):
+            await bot.community.profiles.set_contribution(
+                событие, участник.id, int(роль[5:]), interaction.user.id, present=учесть
+            )
+        else:
+            await bot.community.profiles.event_credit(
+                событие, участник.id, роль, interaction.user.id, present=учесть
+            )
         await interaction.followup.send("Вклад в событие обновлён.", ephemeral=True)
 
     @service.command(name="сообщество", description="Подключить роль ограничения и сбор отзывов")
@@ -99,7 +130,6 @@ def install_community_commands(bot, org, event, service):
         await interaction.followup.send("Настройки сообщества сохранены.", ephemeral=True)
 
     @service.command(name="правка_статы", description="Вручную учесть или скрыть участие в профиле")
-    @app_commands.choices(роль=credits)
     async def edit_stats(
         interaction: discord.Interaction,
         событие: int,
@@ -116,6 +146,18 @@ def install_community_commands(bot, org, event, service):
         )
         await interaction.followup.send("Ручная правка статистики записана.", ephemeral=True)
 
+    @credit.autocomplete("роль")
+    async def suggest_credit(interaction, current):
+        if not organizer(bot, interaction):
+            return []
+        return await contribution_options(current)
+
+    @edit_stats.autocomplete("роль")
+    async def suggest_stat(interaction, current):
+        if not organizer(bot, interaction) or interaction.user.id != interaction.guild.owner_id:
+            return []
+        return await contribution_options(current, include_player=True, custom=False)
+
     @reputation.command(name="показать", description="Показать репутацию участника")
     async def public_reputation(
         interaction: discord.Interaction, участник: discord.Member | None = None
@@ -131,7 +173,7 @@ def install_community_commands(bot, org, event, service):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @moderation.command(name="список", description="Открыть плашку «Список плохих детей»")
+    @moderation.command(name="список", description="Открыть список неявок и ограничений")
     async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
@@ -299,7 +341,7 @@ def install_community_commands(bot, org, event, service):
         icon = checked_emoji(эмодзи, interaction.guild)
         await bot.community.profiles.achievement(название, icon, interaction.user.id)
         await interaction.followup.send(
-            "Ачивка готова. Выдай её через /адм ачивка выдать.", ephemeral=True
+            "Ачивка готова. Выдай её через /орг ачивка выдать.", ephemeral=True
         )
 
     @achievement.command(name="выдать", description="Назначить готовую ачивку участнику")

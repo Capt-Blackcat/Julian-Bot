@@ -82,7 +82,9 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
         self.mode = discord.ui.Select(
             options=[discord.SelectOption(label=v, value=k) for k, v in choices]
         )
-        self.group = discord.ui.TextInput(required=False, max_length=19)
+        self.group = discord.ui.TextInput(
+            placeholder="Номер группы, например 3", required=False, max_length=19
+        )
         self.offset = discord.ui.Select(
             min_values=0,
             max_values=3,
@@ -155,17 +157,34 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
 
 
 class ReminderDM(discord.ui.Modal, title="Напоминания о задаче"):
-    mode = discord.ui.TextInput(label="Режим: выкл, свои или группа", max_length=8)
-    group = discord.ui.TextInput(label="ID группы для наследования", max_length=19, required=False)
+    mode = discord.ui.TextInput(
+        label="Режим: выкл, свои или группа",
+        placeholder="Введи одно слово: выкл, свои или группа",
+        max_length=8,
+    )
+    group = discord.ui.TextInput(
+        label="ID группы для наследования",
+        placeholder="Номер группы, например 3",
+        max_length=19,
+        required=False,
+    )
     offsets = discord.ui.TextInput(
         label="Минуты до срока через пробел",
         placeholder="1440 60 15",
         max_length=12,
         required=False,
     )
-    channel = discord.ui.TextInput(label="ID канала", max_length=19, required=False)
+    channel = discord.ui.TextInput(
+        label="ID канала",
+        placeholder="Скопируй ID текстового канала из Discord",
+        max_length=19,
+        required=False,
+    )
     users = discord.ui.TextInput(
-        label="ID ответственных через пробел", max_length=540, required=False
+        label="ID ответственных через пробел",
+        placeholder="Например, 123456789012345678",
+        max_length=540,
+        required=False,
     )
 
     def __init__(self, view, task):

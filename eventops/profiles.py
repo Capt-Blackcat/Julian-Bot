@@ -417,7 +417,7 @@ class Profiles:
                 (group_key(name),),
             )
             if not row:
-                raise UserError("Сначала создай достижение через /адм ачивка создать.")
+                raise UserError("Сначала создай достижение через /орг ачивка создать.")
             cur = await conn.execute(
                 "INSERT OR IGNORE INTO achievement_grants(achievement_id,user_id,"
                 "actor_id,granted_at) VALUES(?,?,?,?)",

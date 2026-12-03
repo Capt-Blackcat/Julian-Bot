@@ -6,7 +6,7 @@ import discord
 
 from .access import organizer
 from .attendance import ATTENDANCE_LABELS, reputation_text
-from .community import NO_PINGS, REVIEW_COMMENT_LIMIT, staff
+from .community import NO_PINGS, REVIEW_COMMENT_LIMIT, review_questions, review_scores, staff
 from .domain import UserError
 from .profiles import CONTRIBUTIONS
 from .ui import add_back_button, error_reply, escaped, selected_people
@@ -41,11 +41,11 @@ class CommunityView(discord.ui.View):
 
     async def check(self, interaction):
         if interaction.user.id != self.user_id:
-            raise UserError("Эта плашка открыта для другого участника.")
+            raise UserError("Эта панель открыта для другого участника.")
         if interaction.guild_id != self.bot.config.guild_id and not (
             self.allow_dm and interaction.guild_id is None
         ):
-            raise UserError("Открой плашку на сервере Julian.")
+            raise UserError("Открой панель на сервере Julian.")
         if self.organizer:
             await require_staff(self.bot, interaction)
 
@@ -109,7 +109,9 @@ class AttendanceView(CommunityView):
         if not self.candidates:
             embed.description += "\nСохранённый список записи пуст."
         if self.event.get("unconfirmed_finish"):
-            embed.description += "\nDiscord не подтвердил итог. Сверь явку, если ивент состоялся."
+            embed.description += (
+                "\nDiscord не подтвердил итог. Сверь явку, если событие состоялось."
+            )
         if names:
             options = []
             for user_id in names:
@@ -219,7 +221,12 @@ class AttendanceView(CommunityView):
 
 
 class AttendanceExtra(Form, title="Пришедшие вне записи"):
-    people = discord.ui.TextInput(label="Discord ID через пробел", max_length=540, required=False)
+    people = discord.ui.TextInput(
+        label="Discord ID через пробел",
+        placeholder="Скопируй ID участников из Discord",
+        max_length=540,
+        required=False,
+    )
 
     def __init__(self, panel):
         super().__init__(timeout=600)
@@ -259,7 +266,9 @@ class ReputationEdit(Form):
     def __init__(self, view, user_id, *, event_id=None):
         super().__init__(title="Исправить явку" if event_id else "Изменить ограничение")
         self.panel, self.user_id, self.event_id = view, user_id, event_id
-        self.reason = discord.ui.TextInput(label="Причина", max_length=240)
+        self.reason = discord.ui.TextInput(
+            label="Причина", max_length=240, placeholder="Почему нужно изменить запись?"
+        )
         if event_id:
             self.change = discord.ui.Select(
                 options=[
@@ -536,7 +545,7 @@ class ProfileGroups(CommunityView):
         embed = discord.Embed(
             title="Группы в моей профиле",
             description=(
-                "Названия ивентов из выбранных групп попадут в список профиля. "
+                "Названия событий из выбранных групп попадут в список профиля. "
                 "Общие счётчики учитывают все группы. Пустой выбор скрывает группы на странице."
             ),
             color=COLOR,
@@ -569,7 +578,7 @@ class ProfileGroups(CommunityView):
             self.add_item(menu)
             self.pager(len(groups))
         else:
-            embed.description += "\nПосле первого зачтённого ивента здесь появятся группы."
+            embed.description += "\nПосле первого посещённого события здесь появятся группы."
         button = discord.ui.Button(label="Показывать все группы", row=1)
 
         async def reset(interaction):
@@ -582,78 +591,107 @@ class ProfileGroups(CommunityView):
         return embed
 
 
-def ratings_field(*, width=1):
-    return discord.ui.TextInput(
-        max_length=width, placeholder="От 1 до 5" if width == 1 else "Две оценки, например 5 4"
-    )
+class ContinueFeedback(CommunityView):
+    def __init__(self, form, scores):
+        super().__init__(form.bot, form.user_id, allow_dm=True)
+        self.form, self.scores = form, scores
 
-
-class FeedbackForm(Form, title="Отзыв об ивенте"):
-    def __init__(self, bot, event_id, user_id, *, entry=None, config=None):
-        super().__init__()
-        self.bot, self.event_id, self.user_id = bot, event_id, user_id
-        self.revision = entry["revision"] if entry else None
-        anonymous = (
-            bool(entry["anonymous"]) if entry else bool((config or {}).get("anonymous", True))
+    @discord.ui.button(label="К комментарию", emoji="💬", style=discord.ButtonStyle.primary)
+    async def finish(self, interaction, button):
+        await self.check(interaction)
+        await interaction.response.send_modal(
+            FeedbackForm(
+                self.bot,
+                self.form.event_id,
+                self.user_id,
+                criteria=self.form.criteria,
+                entry=self.form.entry,
+                config=self.form.config,
+                scores=self.scores,
+            )
         )
-        self.title = "Редактировать отзыв" if entry else "Отзыв об ивенте"
-        self.overall = ratings_field()
-        self.technical = ratings_field(width=3)
-        self.story = ratings_field(width=3)
+
+
+class FeedbackForm(Form, title="Впечатления о событии"):
+    def __init__(self, bot, event_id, user_id, *, criteria, entry=None, config=None, scores=None):
+        super().__init__(timeout=600)
+        self.bot, self.event_id, self.user_id = bot, event_id, user_id
+        self.criteria, self.entry, self.config, self.scores = criteria, entry, config or {}, scores
+        self.rating_inputs = []
+        saved = review_scores(entry["ratings"]) if entry else {}
+        if scores is None:
+            for label in criteria:
+                select = discord.ui.Select(
+                    placeholder="Выберите оценку от 1 до 5",
+                    options=[
+                        discord.SelectOption(
+                            label=str(n), value=str(n), default=saved.get(label) == n
+                        )
+                        for n in range(1, 6)
+                    ],
+                )
+                self.rating_inputs.append(select)
+                self.add_item(discord.ui.Label(text=label, component=select))
+        self.more = scores is None and len(criteria) > 3
+        if self.more:
+            self.title = "Оценки · шаг 1 из 2"
+            return
+        if scores is not None:
+            self.title = "Комментарий · шаг 2 из 2"
+        anonymous = bool(entry["anonymous"]) if entry else self.config.get("anonymous", True)
         self.identity = discord.ui.Select(
             options=[
-                discord.SelectOption(label="Анонимно в обсуждении", value="yes", default=anonymous),
                 discord.SelectOption(
-                    label="Подтверждаю публикацию имени", value="no", default=not anonymous
+                    label="Скрыть имя в обсуждении", value="yes", default=bool(anonymous)
                 ),
-            ],
+                discord.SelectOption(label="Показать моё имя", value="no", default=not anonymous),
+            ]
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Имя автора",
+                component=self.identity,
+                description="Организаторы видят автора в закрытом журнале.",
+            )
         )
         self.comment = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             max_length=REVIEW_COMMENT_LIMIT,
-            required=bool((config or {}).get("comment_required")),
+            required=bool(self.config.get("comment_required")) or not criteria,
             default=entry["comment"] if entry else None,
+            placeholder="Что понравилось? Что стоит изменить?",
         )
-        if entry:
-            overall, technical, story, mapping, management = json.loads(entry["ratings"])
-            self.overall.default = str(overall)
-            self.technical.default = f"{technical} {mapping}"
-            self.story.default = f"{story} {management}"
-        for label, control, text in (
-            ("Общая оценка", self.overall, "Одно число от 1 до 5"),
-            ("Техника и маппинг", self.technical, "Сначала техника, затем маппинг"),
-            ("Сюжет и организация", self.story, "Сначала сюжет, затем организация"),
-            ("Видимость имени", self.identity, "В закрытом логе имя сохраняется в любом случае"),
-            ("Комментарий", self.comment, None),
-        ):
-            self.add_item(discord.ui.Label(text=label, component=control, description=text))
+        self.add_item(discord.ui.Label(text="Комментарий", component=self.comment))
 
     async def on_submit(self, interaction):
         guild = self.bot.get_guild(self.bot.config.guild_id)
         if interaction.guild_id is not None or interaction.user.id != self.user_id or not guild:
-            raise UserError("Форма открыта для получателя в личных сообщениях.")
+            raise UserError("Открой форму из своих личных сообщений.")
+        if self.more:
+            scores = [int(field.values[0]) for field in self.rating_inputs]
+            await interaction.response.send_message(
+                "Оценки выбраны. На следующем шаге укажите видимость имени и комментарий.",
+                view=ContinueFeedback(self, scores),
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self.bot.community.member(guild, self.user_id):
             raise UserError("Форма доступна участникам сервера.")
-        overall = re.fullmatch(r"[1-5]", str(self.overall).strip())
-        technical = re.fullmatch(r"([1-5])[ ,/]([1-5])", str(self.technical).strip())
-        story = re.fullmatch(r"([1-5])[ ,/]([1-5])", str(self.story).strip())
-        if not (overall and technical and story):
-            raise UserError(
-                "Введи общую оценку 1–5 и по две оценки через пробел в остальных полях."
-            )
-        scores = [overall[0], technical[1], story[1], technical[2], story[2]]
+        scores = (
+            self.scores
+            if self.scores is not None
+            else [int(f.values[0]) for f in self.rating_inputs]
+        )
         await self.bot.community.feedback(
             self.event_id,
             self.user_id,
             self.identity.values[0] == "yes",
-            [int(value) for value in scores],
+            scores,
             str(self.comment),
-            revision=self.revision,
+            revision=self.entry["revision"] if self.entry else None,
         )
-        await interaction.followup.send(
-            "Отзыв принят. Julian добавит его в обсуждение.", ephemeral=True
-        )
+        await interaction.followup.send("Ответ сохранён.", ephemeral=True)
 
 
 async def card_snapshot(community, card_id):
@@ -737,6 +775,15 @@ class CommunityButton(
         if not member:
             raise UserError("Это действие доступно участникам сервера.")
         if self.action == "feedback":
+            permitted = await bot.db.one(
+                "SELECT 1 FROM attendance a JOIN event_closures c ON c.event_id=a.event_id "
+                "JOIN instance i ON i.id=1 WHERE a.event_id=? AND a.user_id=? "
+                "AND a.status='present' AND c.feedback_thread IS NOT NULL "
+                "AND c.closed_at+i.feedback_days*86400>unixepoch()",
+                (self.subject, member.id),
+            )
+            if not permitted:
+                raise UserError("Форма закрыта или недоступна этому участнику.")
             entry = await bot.db.one(
                 "SELECT * FROM feedback WHERE event_id=? AND user_id=?", (self.subject, member.id)
             )
@@ -744,7 +791,14 @@ class CommunityButton(
                 "SELECT * FROM feedback_config WHERE event_id=?", (self.subject,)
             )
             await interaction.response.send_modal(
-                FeedbackForm(bot, self.subject, member.id, entry=entry, config=config)
+                FeedbackForm(
+                    bot,
+                    self.subject,
+                    member.id,
+                    criteria=await review_questions(bot.db, self.subject),
+                    entry=entry,
+                    config=config,
+                )
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)

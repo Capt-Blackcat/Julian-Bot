@@ -11,9 +11,11 @@ import pytest
 
 from eventops.attendance import DAY, Attendance, calculate_reputation
 from eventops.commands import install_commands
-from eventops.community import Community, private_log
+from eventops.community import Community, private_log, review_questions
 from eventops.community_ui import FeedbackForm, ProfileView, ReputationView, entry_view
+from eventops.deliveries import install_delivery, process_delivery
 from eventops.domain import UserError
+from eventops.feedback_setup import CriteriaForm
 from eventops.notifications import Notifier
 from eventops.roles import RoleSync
 
@@ -99,8 +101,13 @@ def channel_mock(channel_type, channel_id, perms):
 
 
 @pytest.fixture
-def community_env(db, planner):
+async def community_env(db, planner):
+    await db.write(
+        "UPDATE instance SET review_criteria=? WHERE id=1",
+        (json.dumps(["Общая", "Техника", "Сюжет", "Маппинг", "Организация"]),),
+    )
     owner, member, second = person(42), person(43), person(44)
+    owner.roles = [SimpleNamespace(id=3)]
     me = person(50)
     default = Mock(spec=discord.Role, id=1)
     perms = discord.Permissions(
@@ -131,6 +138,7 @@ def community_env(db, planner):
         default_role=default,
         me=me,
         emojis=[],
+        members=list(members.values()),
         get_member=members.get,
         fetch_member=AsyncMock(side_effect=members.get),
         get_channel=channels.get,
@@ -208,6 +216,7 @@ async def test_anonymous_feedback_only_posts_after_private_log(community_env, ei
     thread.send.assert_not_awaited()
     await service.process()
     post = thread.send.await_args.kwargs
+    assert post["embed"].title is None
     assert "Аноним" in post["embed"].description
     assert f"<@{member.id}>" not in post["embed"].description
     assert "Маппинг** · 2/5" in post["embed"].description
@@ -246,10 +255,14 @@ async def test_feedback_edit_preserves_anonymity_and_edits_one_message(community
 
 async def test_feedback_uses_five_controls_and_buttons_survive_restarts(community_env, eid):
     bot = community_env[0]
-    form = FeedbackForm(bot, eid, 43)
+    form = FeedbackForm(
+        bot, eid, 43, criteria=["Общая", "Техника", "Сюжет", "Маппинг", "Организация"]
+    )
     fields = form.to_dict()["components"]
     assert len(fields) == 5
-    assert fields[3]["component"]["options"][0]["value"] == "yes"
+    assert all(
+        [o["value"] for o in field["component"]["options"]] == list("12345") for field in fields
+    )
     entry = entry_view(eid, ("feedback", "Отзыв"))
     custom_id = entry.to_components()[0]["components"][0]["custom_id"]
     assert custom_id == f"julian:community:feedback:{eid}"
@@ -333,7 +346,7 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     )
     member.roles = [SimpleNamespace(id=3)]
     member.guild_permissions = discord.Permissions(administrator=True)
-    command = tree.get_command("адм").get_command("сервис").get_command("правка_статы")
+    command = tree.get_command("орг").get_command("сервис").get_command("правка_статы")
     with pytest.raises(UserError, match="только владельцу"):
         await command.callback(interaction, eid, member, "player", True, "Проверка")
     panel = ReputationView(bot, member.id, owner.id)
@@ -407,3 +420,67 @@ async def test_interest_dm_reports_actual_event_reminders(community_env):
     assert "Роль участника выдана. 🟢 Репутация: хорошая" in embed.description
     assert "За 2 дня, 45 минут вас уведомят" in embed.description
     assert "Ивентовый" not in embed.description
+
+
+@pytest.mark.parametrize("names", [[], ["Материалы", "Организация"]])
+async def test_custom_rubric_is_frozen_for_open_discussions(community_env, eid, names):
+    bot, guild, owner, member, *_ = community_env
+    setup = CriteriaForm(bot, owner.id, [])
+    setup.names._value = "\n".join(names)
+    interaction = SimpleNamespace(guild=guild, guild_id=guild.id, user=owner, response=AsyncMock())
+    await setup.on_submit(interaction)
+    await bot.db.write(
+        "INSERT INTO settings(id,restriction_role,feedback_channel,feedback_log) VALUES(1,6,11,10)"
+    )
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await bot.community.open_discussion(guild, eid)
+    await bot.db.write("UPDATE instance SET review_criteria='[]'")
+    assert await review_questions(bot.db, eid) == names
+    form = FeedbackForm(bot, eid, member.id, criteria=names)
+    assert len(form.rating_inputs) == len(names)
+    assert form.comment.required is (not names)
+    if not names:
+        with pytest.raises(UserError, match="комментарий"):
+            await bot.community.feedback(eid, member.id, True, [], "")
+    await bot.community.feedback(eid, member.id, True, [4] * len(names), "Спасибо")
+    row = await bot.db.one("SELECT ratings,comment FROM feedback WHERE event_id=?", (eid,))
+    assert json.loads(row["ratings"]) == dict.fromkeys(names, 4)
+    assert row["comment"] == "Спасибо"
+
+
+async def test_custom_dm_broadcast_checks_current_roles_before_sending(community_env):
+    bot, guild, owner, member, other, *_ = community_env
+    group = discord.app_commands.Group(name="орг", description="Управление")
+    install_delivery(bot, group)
+    callback = group.get_command("рассылка").callback
+    interaction = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=owner,
+        response=AsyncMock(),
+        followup=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    role = SimpleNamespace(id=8, mention="<@&8>", members=[member, other])
+    member.roles = other.roles = [role]
+
+    async def queue():
+        await callback(interaction, текст="Встречаемся в холле @everyone", роль=role)
+        preview = interaction.followup.send.await_args.kwargs
+        assert "Встречаемся" in preview["content"]
+        confirm = preview["view"].confirm.callback
+        await confirm(interaction)
+        await confirm(interaction)
+
+    await queue()
+    other.roles = []
+    await process_delivery(bot)
+    member.send.assert_awaited_once()
+    assert member.send.await_args.args[0] == "Встречаемся в холле @everyone"
+    assert not member.send.await_args.kwargs["allowed_mentions"].everyone
+    other.send.assert_not_awaited()
+    await queue()
+    owner.roles = []
+    await process_delivery(bot)
+    member.send.assert_awaited_once()

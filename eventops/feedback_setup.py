@@ -1,7 +1,10 @@
 """Подготовка обсуждения отзывов и повторная постановка безопасных доставок."""
 
+import json
+
 import discord
 
+from .access import require_owner
 from .community import forum_tag, private_log
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one, record_change, require_event
@@ -91,47 +94,158 @@ class FeedbackSetupConfirm(SafeView):
         self.stop()
 
 
-class FeedbackTemplate(discord.ui.Modal, title="Шаблон отзывов"):
-    channel = discord.ui.TextInput(label="ID канала или форума", max_length=19)
-    history = discord.ui.TextInput(
-        label="ID закрытого лога или пусто для ЛС", max_length=19, required=False
-    )
-    tag = discord.ui.TextInput(label="Тег форума", max_length=100, required=False)
-    topic = discord.ui.TextInput(
-        label="Заголовок или пусто для названия события", max_length=100, required=False
-    )
-    flags = discord.ui.TextInput(
-        label="Анонимность и обязательный комментарий",
-        default="да нет",
-        placeholder="Да Нет",
-        max_length=12,
-    )
-
-    def __init__(self, bot, user):
+class CriteriaForm(discord.ui.Modal, title="Пункты для оценки"):
+    def __init__(self, bot, actor, criteria):
         super().__init__(timeout=600)
-        self.bot, self.user = bot, user
+        self.bot, self.actor = bot, actor
+        self.names = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=230,
+            placeholder="Качество материалов\nОрганизация",
+            default="\n".join(criteria) or None,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Что участники будут оценивать?",
+                component=self.names,
+                description="До пяти названий, каждое с новой строки. Пусто — только комментарий.",
+            )
+        )
+
+    @classmethod
+    async def build(cls, wizard):
+        row = await wizard.bot.db.one("SELECT review_criteria FROM instance WHERE id=1")
+        return cls(wizard.bot, wizard.user_id, json.loads(row["review_criteria"]))
 
     async def on_submit(self, interaction):
-        from .access import require_owner
+        require_owner(self.bot, interaction)
+        if interaction.user.id != self.actor:
+            raise UserError("Открой собственную настройку.")
+        names = [name.strip() for name in str(self.names).splitlines() if name.strip()]
+        if (
+            len(names) > 5
+            or any(len(name) > 45 for name in names)
+            or len({n.casefold() for n in names}) != len(names)
+        ):
+            raise UserError("Укажи до пяти разных названий длиной до 45 символов.")
+        async with self.bot.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE instance SET review_criteria=? WHERE id=1",
+                (json.dumps(names, ensure_ascii=False),),
+            )
+            await record_change(
+                conn,
+                self.actor,
+                "settings",
+                "feedback.criteria",
+                "guild",
+                interaction.guild_id,
+                {"criteria": names},
+            )
+        await interaction.response.send_message(
+            "Пункты сохранены для новых обсуждений.", ephemeral=True
+        )
 
+    async def on_error(self, interaction, error):
+        from .ui import error_reply
+
+        await error_reply(interaction, error)
+
+
+class TemplateTag(SafeView):
+    def __init__(self, form, channel, history):
+        super().__init__(form.bot, form.user)
+        options = [
+            discord.SelectOption(label=t.name, value=str(t.id), default=t.id == form.old_tag)
+            for t in channel.available_tags
+        ]
+        if not channel.flags.require_tag:
+            options.insert(0, discord.SelectOption(label="Без тега", value="none"))
+        select = discord.ui.Select(placeholder="Выбери тег для новых обсуждений", options=options)
+
+        async def submit(interaction):
+            form.check(interaction)
+            tag = select.values[0]
+            await interaction.response.defer()
+            await form.save(interaction, channel.id, history, int(tag) if tag != "none" else None)
+            await interaction.edit_original_response(content="Тег сохранён.", view=None)
+            self.stop()
+
+        select.callback = submit
+        self.add_item(select)
+
+
+class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзывы"):
+    def __init__(self, bot, user, saved):
+        super().__init__(timeout=600)
+        from .setup_wizard import channel_select
+
+        self.bot, self.user, self.old_tag = bot, user, saved.get("tag")
+        self.channel = channel_select(
+            [discord.ChannelType.text, discord.ChannelType.forum],
+            saved.get("channel"),
+            required=True,
+        )
+        self.history = channel_select([discord.ChannelType.text], saved.get("history"))
+        self.topic = discord.ui.TextInput(
+            max_length=100,
+            required=False,
+            default=saved.get("topic"),
+            placeholder="Например, «Обсуждение встречи»",
+        )
+        self.anonymous = discord.ui.Checkbox(default=bool(saved.get("anonymous", True)))
+        self.comment = discord.ui.Checkbox(default=bool(saved.get("comment_required", False)))
+        for title, control, hint in (
+            (
+                "Канал или форум для отзывов",
+                self.channel,
+                "Начните вводить название. Здесь появится обсуждение события.",
+            ),
+            (
+                "Закрытый канал для организаторов",
+                self.history,
+                "Оставьте пустым, чтобы отправлять журнал организатору в ЛС.",
+            ),
+            ("Название обсуждения", self.topic, "Пустое поле подставляет название события."),
+            (
+                "Скрывать имя автора по умолчанию",
+                self.anonymous,
+                "Участник сможет изменить этот выбор перед отправкой.",
+            ),
+            ("Требовать текст комментария", self.comment, "Поле комментария доступно всегда."),
+        ):
+            self.add_item(discord.ui.Label(text=title, component=control, description=hint))
+
+    @classmethod
+    async def build(cls, wizard):
+        saved = await wizard.bot.db.one("SELECT * FROM feedback_template WHERE id=1")
+        return cls(wizard.bot, wizard.user_id, saved or {})
+
+    def check(self, interaction):
         require_owner(self.bot, interaction)
         if interaction.user.id != self.user:
             raise UserError("Открой собственную настройку.")
-        channel, history = str(self.channel).strip(), str(self.history).strip()
-        if (
-            not channel.isascii()
-            or not channel.isdecimal()
-            or history
-            and (not history.isascii() or not history.isdecimal())
-        ):
-            raise UserError("Укажи числовые ID каналов.")
-        flags = str(self.flags).lower().split()
-        if len(flags) != 2 or set(flags) - {"да", "нет"}:
-            raise UserError("Для каждого флага напиши да или нет.")
-        channel, history = int(channel), int(history) if history else None
-        tag = forum_tag(interaction.guild.get_channel(channel), str(self.tag).strip() or None)
-        validate_channels(interaction.guild, self.bot, channel, history, tag.id if tag else None)
+
+    async def on_submit(self, interaction):
+        from .ui import selected_channel
+
+        self.check(interaction)
+        channel = interaction.guild.get_channel(selected_channel(self.channel))
+        history = selected_channel(self.history)
+        if isinstance(channel, discord.ForumChannel) and channel.available_tags:
+            await interaction.response.send_message(
+                "Какой тег присваивать обсуждению?",
+                view=TemplateTag(self, channel, history),
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer(ephemeral=True)
+        await self.save(interaction, selected_channel(self.channel), history, None)
+
+    async def save(self, interaction, channel, history, tag_id):
+        self.check(interaction)
+        validate_channels(interaction.guild, self.bot, channel, history, tag_id)
         async with self.bot.db.transaction() as conn:
             await conn.execute(
                 "INSERT INTO feedback_template VALUES(1,?,?,?,?,?,?) "
@@ -141,10 +255,10 @@ class FeedbackTemplate(discord.ui.Modal, title="Шаблон отзывов"):
                 (
                     channel,
                     history,
-                    tag.id if tag else None,
+                    tag_id,
                     str(self.topic).strip() or None,
-                    int(flags[0] == "да"),
-                    int(flags[1] == "да"),
+                    int(self.anonymous.value),
+                    int(self.comment.value),
                 ),
             )
             await record_change(

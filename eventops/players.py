@@ -44,7 +44,7 @@ class PlayerView(CommunityView):
         )
         return embed
 
-    @discord.ui.button(label="Список плохих детей")
+    @discord.ui.button(label="Неявки и ограничения")
     async def reputation(self, interaction, button):
         await self.check(interaction)
         await interaction.response.defer(ephemeral=True)

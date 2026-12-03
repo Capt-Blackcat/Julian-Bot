@@ -42,7 +42,7 @@ async def privileged(bot, interaction):
     await interaction.response.defer(ephemeral=True)
 
 
-async def saved(interaction, text="Записал. Можно выдыхать."):
+async def saved(interaction, text="Сохранено."):
     await interaction.followup.send(text, ephemeral=True)
 
 
@@ -149,12 +149,12 @@ def install_commands(bot):
 
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
-        дата="Например 20.4. Для внутреннего проекта оставь пустым.",
-        время="Начало, например 19:00. Для внутреннего проекта оставь пустым.",
-        описание="Описание из календаря перейдёт в Discord при публикации",
-        дедлайн="Срок выполнения, например 21.4 или 21.4 19:00",
+        дата="Дата начала, например 20.4",
+        время="Время начала, например 19:00",
+        описание="Описание для календаря и анонса",
+        дедлайн="Срок, например 21.4 19:00",
         группа="Выбери существующую группу события.",
-        напомнить="Интервалы до старта, например 20 мин, 2 дня, 1 нед",
+        напомнить="До старта: 20 мин, 2 дня, 1 нед",
     )
     async def add_event(
         interaction: discord.Interaction,
@@ -207,11 +207,11 @@ def install_commands(bot):
         name="анонсировать", description="Создать нативное событие Discord с кнопкой «Интересно»"
     )
     @app_commands.describe(
-        начало="Дата и время публикации события, например 20.4 19:00. Пусто — взять из карточки.",
+        начало="Начало, например 20.4 19:00",
         канал="Голосовой канал для этой публикации",
         обложка="Файл PNG, JPEG, GIF или WebP до 8 МиБ",
-        пост_канал="Текстовый канал для поста. Можно взять из настроек.",
-        пост_роль="Роль для упоминания в посте. Можно взять из настроек.",
+        пост_канал="Канал анонса",
+        пост_роль="Кого упомянуть в анонсе",
     )
     async def announce(
         interaction: discord.Interaction,
@@ -291,9 +291,7 @@ def install_commands(bot):
         await saved(interaction, "Событие отменено.")
 
     @event.command(name="открыть", description="Открыть событие по названию или номеру")
-    @app_commands.describe(
-        событие="Название или номер. Оставь пустым, чтобы посмотреть весь список."
-    )
+    @app_commands.describe(событие="Название или номер события")
     async def open_event(interaction: discord.Interaction, событие: str | None = None):
         await privileged(bot, interaction)
         query = (событие or "").strip()
@@ -440,7 +438,7 @@ def install_commands(bot):
         setup = (
             f"Роль <@&{community['restriction_role']}> · Отзывы <#{community['feedback_channel']}>"
             if community
-            else "владелец сервера может подключить через /адм сервис сообщество"
+            else "владелец сервера может подключить через /орг сервис сообщество"
         )
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
@@ -454,7 +452,7 @@ def install_commands(bot):
         )
 
     @service.command(
-        name="сверить", description="Перечитать подписки Discord и исправить роль Ивентовый"
+        name="сверить", description="Перечитать подписки Discord и обновить роль участия"
     )
     @app_commands.checks.cooldown(1, 60, key=lambda i: i.guild_id)
     async def reconcile(interaction: discord.Interaction):
@@ -463,7 +461,7 @@ def install_commands(bot):
         await interaction.followup.send(
             "Сверка завершена."
             if success
-            else "Сверка отложена или не удалась. Подробности: /адм сервис статус.",
+            else "Сверка отложена или не удалась. Подробности: /орг сервис статус.",
             ephemeral=True,
         )
 
@@ -478,16 +476,14 @@ def install_commands(bot):
         bot.tree.command(name=name, description="Справка участника")(help_command)
 
     org = app_commands.Group(
-        name="адм", description="Работа организатора", default_permissions=disabled
+        name="орг", description="Работа организатора", default_permissions=disabled
     )
     for command_group in (event, task, service, group, remind):
         org.add_command(command_group)
 
-    org.command(name="события", description="Открыть события и задачи события")(event_list.callback)
+    org.command(name="события", description="Список событий")(event_list.callback)
     org.command(name="группы", description="Открыть группы событий")(show_group.callback)
-    org.command(name="задачи", description="Посмотреть задачи по ответственному")(
-        personal_tasks.callback
-    )
+    org.command(name="задачи", description="Задачи по ответственному")(personal_tasks.callback)
     org.command(name="календарь", description="Открыть календарь организатора")(show)
 
     org.command(name="журнал", description="История события или задачи")(show_log)
@@ -555,6 +551,9 @@ def install_commands(bot):
         if isinstance(command, app_commands.Command):
             command.checks.insert(0, check_org)
     bot.tree.add_command(org)
+    from .command_hints import describe_options
+
+    describe_options(bot.tree)
 
     @bot.tree.error
     async def on_error(interaction, error):

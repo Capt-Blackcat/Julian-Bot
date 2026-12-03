@@ -44,7 +44,7 @@ def validate_settings(guild, values):
         if not role or role.is_default() or role.managed or role.id == organizer_id:
             raise UserError("Выбери отдельную роль участников события.")
         if unsafe_permissions(role.permissions) or role >= guild.me.top_role:
-            raise UserError("Ивентовая роль должна быть ниже Julian и без служебных разрешений.")
+            raise UserError("Роль участия должна быть ниже Julian и без служебных разрешений.")
         if not guild.me.guild_permissions.manage_roles:
             raise UserError("Для выдачи ролей Julian нужно право «Управлять ролями».")
     if values["timezone"]:
@@ -101,7 +101,7 @@ async def save_settings(bot, guild, actor, revision, updates):
     async with bot.db.transaction() as conn:
         current = dict((await conn.execute_fetchall("SELECT * FROM instance WHERE id=1"))[0])
         if current["revision"] != revision:
-            raise UserError("Настройки изменились. Открой /адм джул ещё раз.")
+            raise UserError("Настройки изменились. Открой /орг джул ещё раз.")
         effective = current | updates
         effective["organizer_role_id"] = (
             effective["organizer_role_id"] or bot.config.organizer_role_id

@@ -61,7 +61,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         followup=SimpleNamespace(send=AsyncMock()),
     )
     try:
-        adm = bot.tree.get_command("адм")
+        adm = bot.tree.get_command("орг")
         mine = bot.tree.get_command("я")
         await mine.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
@@ -76,7 +76,25 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         panel = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(panel, OrganizerDashboard)
         assert panel.to_components()
+        payload = adm.to_dict(bot.tree)
+        assert payload["default_member_permissions"] == 0
+
+        def characters(node):
+            return sum(
+                len(node[key])
+                for key in ("name", "description", "value")
+                if isinstance(node.get(key), str)
+            ) + sum(
+                characters(child) for key in ("options", "choices") for child in node.get(key, [])
+            )
+
+        assert characters(payload) <= 8000, characters(payload)
+        for command in adm.walk_commands():
+            if isinstance(command, discord.app_commands.Command):
+                assert all(p.description != "…" for p in command.parameters), command.name
+        assert bot.tree.get_command("адм") is None
         events_link = panel.children[0]
+        guild.owner_id = user.id
         user.roles = []
         for command in adm.walk_commands():
             if isinstance(command, discord.app_commands.Command):
@@ -173,6 +191,7 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
     legacy = Database(tmp_path / "old.sqlite")
     with monkeypatch.context() as legacy_schema:
         legacy_schema.delitem(MIGRATIONS, 30400)
+        legacy_schema.delitem(MIGRATIONS, 30401)
         await legacy.open()
     try:
         assert (await legacy.one("PRAGMA user_version"))["user_version"] == 30301
@@ -181,17 +200,28 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
         )
         await legacy.write("INSERT INTO events(id,title,open_end) VALUES(4,'Вечер',1)")
         await legacy.write("INSERT INTO event_groups VALUES(4,8)")
+        await legacy.write("INSERT INTO event_closures(event_id,frozen_at) VALUES(4,1)")
         await legacy.write("INSERT INTO group_event_reminders VALUES(8,'internal',11,'[60]',NULL)")
     finally:
         await legacy.close()
     await legacy.open()
     try:
-        assert (await legacy.one("PRAGMA user_version"))["user_version"] == 30400
+        assert (await legacy.one("PRAGMA user_version"))["user_version"] == 30401
         assert await legacy.one("SELECT title,reminder_offsets FROM events WHERE id=4") == {
             "title": "Вечер",
             "reminder_offsets": None,
         }
         assert await legacy.one("SELECT offsets FROM group_event_reminders") == {"offsets": "[60]"}
+        assert (
+            len(
+                json.loads(
+                    (await legacy.one("SELECT criteria FROM review_forms WHERE event_id=4"))[
+                        "criteria"
+                    ]
+                )
+            )
+            == 5
+        )
         assert not await legacy.rows("PRAGMA foreign_key_check")
     finally:
         await legacy.close()
