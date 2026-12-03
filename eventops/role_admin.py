@@ -39,6 +39,10 @@ class ConfirmRole(SafeView):
                 require_owner(self.bot, interaction)
                 async with self.bot.db.transaction() as conn:
                     if self.action == "разрешить":
+                        if await conn.execute_fetchall(
+                            "SELECT 1 FROM factions WHERE role_id=?", (self.role,)
+                        ):
+                            raise UserError("Эта роль выдаётся через членство во фракции.")
                         role = safe_role(self.bot, guild, self.role)
                         req = await conn.execute(
                             "INSERT OR IGNORE INTO managed_roles VALUES(?)", (role.id,)

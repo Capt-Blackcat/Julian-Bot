@@ -182,6 +182,27 @@ MIGRATIONS = {
             AND feedback_thread IS NULL AND closed_at+
             (SELECT feedback_days FROM instance WHERE id=1)*86400>unixepoch())""",
     ),
+    30500: (
+        """CREATE TABLE factions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+            color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215), role_id INTEGER UNIQUE,
+            marker TEXT NOT NULL UNIQUE, creating INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE faction_members (
+            faction_id INTEGER NOT NULL REFERENCES factions ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, rank TEXT NOT NULL
+            CHECK(rank IN ('owner','leader','recruit','remove','member')),
+            PRIMARY KEY(faction_id,user_id))""",
+        "CREATE UNIQUE INDEX faction_owner ON faction_members(faction_id) WHERE rank='owner'",
+        """CREATE TABLE faction_invites (
+            faction_id INTEGER NOT NULL REFERENCES factions ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, inviter INTEGER NOT NULL,
+            PRIMARY KEY(faction_id,user_id))""",
+        """CREATE TABLE faction_sync (
+            faction_id INTEGER NOT NULL REFERENCES factions ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+            retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(faction_id,user_id))""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

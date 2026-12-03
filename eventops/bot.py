@@ -73,12 +73,38 @@ class EventBot(discord.Client):
             log.error("Configured guild is missing: check GUILD_ID and invite the bot")
         self.roles.requested = True
 
+        async with self.db.transaction() as conn:
+            from .factions import queue
+
+            for row in await conn.execute_fetchall("SELECT id FROM factions"):
+                await queue(conn, row["id"])
+
     async def on_resumed(self):
         self.roles.requested = True
 
     async def on_member_join(self, member):
         if member.guild.id == self.config.guild_id:
             self.roles.requested = True
+
+            from .factions import queue
+
+            async with self.db.transaction() as conn:
+                rows = await conn.execute_fetchall(
+                    "SELECT faction_id FROM faction_members WHERE user_id=?", (member.id,)
+                )
+                for row in rows:
+                    await queue(conn, row["faction_id"], member.id)
+
+    async def on_guild_role_delete(self, role):
+        if role.guild.id == self.config.guild_id:
+            from .factions import queue
+
+            async with self.db.transaction() as conn:
+                rows = await conn.execute_fetchall(
+                    "SELECT id FROM factions WHERE role_id=?", (role.id,)
+                )
+                for row in rows:
+                    await queue(conn, row["id"])
 
     async def on_scheduled_event_user_add(self, event, user):
         if event.guild_id == self.config.guild_id:
@@ -134,6 +160,9 @@ class EventBot(discord.Client):
         try:
             await self.community.process()
             await process_delivery(self)
+            from .factions import sync_roles
+
+            await sync_roles(self)
             now = time.monotonic()
             if now - self.last_prune >= 3600:
                 await prune_audit(self.db)

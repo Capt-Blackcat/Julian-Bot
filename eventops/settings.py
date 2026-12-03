@@ -122,6 +122,9 @@ async def save_settings(bot, guild, actor, revision, updates):
                 restriction,
                 reserved=(effective["event_role_id"], effective["organizer_role_id"]),
             )
+        reserved = (effective["organizer_role_id"], effective["event_role_id"], restriction)
+        if await conn.execute_fetchall("SELECT 1 FROM factions WHERE role_id IN (?,?,?)", reserved):
+            raise UserError("Для системных настроек нужна роль, отдельная от роли фракции.")
         validate_settings(guild, effective)
         fields = ", ".join(f"{key}=?" for key in updates)
         await conn.execute(

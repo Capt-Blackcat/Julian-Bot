@@ -497,6 +497,15 @@ class ProfileView(CommunityView):
         if self.return_to is not None:
             add_back_button(self, self.return_to, label="В кабинет", row=3)
         embed = profile_embed(self.snapshot)
+        if (
+            self.snapshot["user_id"] == self.user_id
+            and not self.allow_dm
+            and "all_groups" in self.snapshot
+        ):
+            from .dashboard import follow
+            from .faction_ui import FactionsPanel
+
+            follow(self, "Мои фракции", "🏳️", 3, lambda: FactionsPanel(self.bot, self.user_id))
         layout = self.snapshot.get("layout", list(self.TABS))
         sections = [tab for tab in layout if tab in self.TABS]
         if self.tab not in sections:
@@ -582,9 +591,6 @@ class ProfileView(CommunityView):
                 value = ", ".join(escaped(labels.get(role, role)) for role in data["roles"])
                 if data["starts"]:
                     value += f" · <t:{data['starts']}:D>"
-                groups = ", ".join(escaped(g["name"]) for g in data["groups"])
-                if groups:
-                    value += "\n" + groups[:650]
             elif self.tab == "characters":
                 value = f"{data['emoji']} {escaped(data['story']) or 'Слово пока не добавлено.'}"
             elif self.tab == "achievements":
@@ -592,62 +598,6 @@ class ProfileView(CommunityView):
             else:
                 value = f"От <@{data['author_id']}> · {data['day']}\n{escaped(data['message'])}"
             embed.add_field(name=escaped(label(data))[:256], value=value[:1024], inline=False)
-        return embed
-
-
-class ProfileGroups(CommunityView):
-    async def render(self):
-        self.clear_items()
-        snapshot = await self.bot.community.profiles.snapshot(self.user_id)
-        groups = snapshot["all_groups"]
-        all_ids = {group[0] for group in groups}
-        selected = all_ids if snapshot["chosen"] is None else set(snapshot["chosen"])
-        embed = discord.Embed(
-            title="Группы в моей профиле",
-            description=(
-                "Названия событий из выбранных групп попадут в список профиля. "
-                "Общие счётчики учитывают все группы. Пустой выбор скрывает группы на странице."
-            ),
-            color=COLOR,
-        )
-        self.page = min(self.page, max(0, (len(groups) - 1) // PAGE))
-        show = groups[self.page * PAGE : (self.page + 1) * PAGE]
-        if show:
-            menu = discord.ui.Select(
-                placeholder="Выбери видимые группы",
-                min_values=0,
-                max_values=len(show),
-                row=0,
-                options=[
-                    discord.SelectOption(label=name[:100], value=str(gid), default=gid in selected)
-                    for gid, name in show
-                ],
-            )
-
-            async def saved(interaction):
-                await interaction.response.defer()
-                await self.bot.community.profiles.groups(
-                    self.user_id,
-                    [gid for gid, _ in show],
-                    map(int, menu.values),
-                    all_groups=all_ids,
-                )
-                await self.redraw(interaction)
-
-            menu.callback = saved
-            self.add_item(menu)
-            self.pager(len(groups))
-        else:
-            embed.description += "\nПосле первого посещённого события здесь появятся группы."
-        button = discord.ui.Button(label="Показывать все группы", row=1)
-
-        async def reset(interaction):
-            await interaction.response.defer()
-            await self.bot.community.profiles.show_all_groups(self.user_id)
-            await self.redraw(interaction)
-
-        button.callback = reset
-        self.add_item(button)
         return embed
 
 

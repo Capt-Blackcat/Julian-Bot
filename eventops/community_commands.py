@@ -5,7 +5,6 @@ from .access import organizer, require_home, require_owner
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
-    ProfileGroups,
     ProfileView,
     ReputationView,
     open_attendance,
@@ -230,12 +229,6 @@ def install_community_commands(bot, org, event, service):
 
         await MemberCabinet(bot, interaction.user.id).open(interaction)
 
-    @profile.command(name="группы", description="Выбрать группы, видимые в списке событий профиля")
-    async def profile_groups(interaction: discord.Interaction):
-        require_home(bot, interaction)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await ProfileGroups(bot, interaction.user.id).open(interaction)
-
     @profile.command(name="персонаж", description="Создать персонажа с именем и тотемом")
     async def character(
         interaction: discord.Interaction,
@@ -321,7 +314,7 @@ def install_community_commands(bot, org, event, service):
         require_home(bot, interaction)
         await interaction.response.send_message(
             "**/профиль показать** — профиль или репутация выбранного участника.\n"
-            "**/профиль персонаж** и **/профиль группы** — настроить профиль.\n"
+            "**/персонажи список** — редактор. **/фракция мои** — приглашения.\n"
             "**/профиль поделиться** — отправить выбранные разделы после подтверждения. "
             "**/профиль запросить** — попросить разрешение показать чужой профиль.\n"
             "**/профиль звезда** — подарить звёздочку с подписью, раз в день.\n"

@@ -5,7 +5,7 @@ import discord
 from .access import require_owner
 from .attendance import reputation_name
 from .community import postable_channel, review_scores
-from .community_ui import CommunityView, ProfileGroups, ProfileView, ReputationView, profile_embed
+from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed
 from .domain import UserError
 from .feedback_setup import FeedbackTemplate
 from .manage import GrepView
@@ -291,6 +291,7 @@ class ReviewDashboard(OrganizerCatalog):
 
 class MemberCabinet(CommunityView):
     async def render(self):
+        from .faction_ui import FactionsPanel
         from .workspace import MyWorkspace
 
         uid = self.user_id
@@ -322,7 +323,7 @@ class MemberCabinet(CommunityView):
             1,
             lambda: MyWorkspace(self.bot, uid, admin=False, return_to=self),
         )
-        follow(self, "Группы профиля", "⚙️", 1, lambda: ProfileGroups(self.bot, uid))
+        follow(self, "Фракции", "🏳️", 1, lambda: FactionsPanel(self.bot, uid))
         follow(self, "Опубликовать профиль", "📣", 2, lambda: PublishProfile(self), primary=True)
         return embed
 

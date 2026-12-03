@@ -150,6 +150,8 @@ class Community:
         return role
 
     async def configure(self, guild, role_id, review, history, denied, tag):
+        if await self.db.one("SELECT 1 FROM factions WHERE role_id=?", (role_id,)):
+            raise UserError("Для ограничений нужна отдельная роль, не принадлежащая фракции.")
         self.restriction_role(guild, role_id)
         if not isinstance(review, discord.TextChannel | discord.ForumChannel):
             raise UserError("Для отзывов выбери форум или текстовый канал.")

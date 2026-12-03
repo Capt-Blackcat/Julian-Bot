@@ -552,7 +552,9 @@ def install_commands(bot):
             command.checks.insert(0, check_org)
     bot.tree.add_command(org)
     from .command_hints import describe_options
+    from .faction_ui import install_factions
 
+    install_factions(bot)
     describe_options(bot.tree)
 
     @bot.tree.error

@@ -484,3 +484,51 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
     owner.roles = []
     await process_delivery(bot)
     member.send.assert_awaited_once()
+
+
+async def test_late_attendance_restarts_feedback_from_saved_template(community_env, eid):
+    bot, guild, owner, member, *rest = community_env
+    forum = rest[2]
+    await bot.db.write("INSERT INTO feedback_template VALUES(1,11,10,NULL,'Старое название',1,0)")
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.db.write(
+        "INSERT INTO event_closures(event_id,frozen_at,closed_at) "
+        "VALUES(?,unixepoch(),unixepoch())",
+        (eid,),
+    )
+    await bot.db.write(
+        "INSERT INTO jobs(key,kind,subject_id,data,status,attempts) "
+        "VALUES(?,'review_setup',?,'{}','blocked',6)",
+        (f"review-setup:{eid}", eid),
+    )
+    await bot.roles.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await bot.community.process()
+    assert (
+        forum.create_thread.await_args.kwargs["name"]
+        == (await bot.planner.event(eid))["title"][:100]
+    )
+    await bot.community.process()
+    buttons = [
+        child.item.label
+        for call in member.send.await_args_list
+        for child in getattr(call.kwargs.get("view"), "children", [])
+    ]
+    assert "Оставить отзыв" in buttons
+
+
+async def test_new_task_inherits_persisted_group_reminders(db, planner, eid):
+    group = await db.one("SELECT group_id FROM event_groups WHERE event_id=?", (eid,))
+    await db.write(
+        "UPDATE groups SET task_reminders=? WHERE id=?",
+        (
+            json.dumps(
+                {"offsets": [60], "channel_id": 9, "user_id": None, "users": [], "role_id": None}
+            ),
+            group["group_id"],
+        ),
+    )
+    task = await planner.add_task(eid, "Подготовить встречу", 42, None, None, 42)
+    assert await db.one("SELECT reminder_group,reminder_mode FROM tasks WHERE id=?", (task,)) == {
+        "reminder_group": group["group_id"],
+        "reminder_mode": "group",
+    }

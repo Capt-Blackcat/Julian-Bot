@@ -126,6 +126,7 @@ async def test_command_tree_constructs_and_serializes():
         "я",
         "профиль",
         "персонажи",
+        "фракция",
         "репутация",
         "ачивки",
     }
@@ -134,7 +135,7 @@ async def test_command_tree_constructs_and_serializes():
         assert payload["default_member_permissions"] == (
             None
             if command.name
-            in ("профиль", "помощь", "help", "я", "персонажи", "ачивки", "репутация")
+            in ("профиль", "помощь", "help", "я", "персонажи", "ачивки", "репутация", "фракция")
             else 0
         )
         assert len(payload["description"]) <= 100

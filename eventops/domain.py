@@ -797,6 +797,19 @@ class Planner:
                     actor,
                 ),
             )
+            group = await fetch_one(
+                conn,
+                "SELECT g.id FROM groups g JOIN event_groups m ON m.group_id=g.id "
+                "WHERE m.event_id=? AND g.archived=0 AND g.task_reminders IS NOT NULL "
+                "ORDER BY g.id LIMIT 1",
+                (event_id,),
+            )
+            if group:
+                await conn.execute(
+                    "UPDATE tasks SET reminder_mode='group',reminder_group=?,"
+                    "reminders_enabled=1 WHERE id=?",
+                    (group["id"], cur.lastrowid),
+                )
             await update_task_assignees(conn, cur.lastrowid, (), people, actor)
             await validate_dependencies(conn, event_id)
             await audit(

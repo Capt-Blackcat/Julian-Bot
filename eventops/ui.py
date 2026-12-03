@@ -897,6 +897,19 @@ class EventActions(SafeView):
                 raise UserError("Событие уже в архиве.")
             await interaction.response.send_modal(EventReminderForm(self, current))
 
+        if event["side"] == "MEM" and event["state"] != "canceled":
+
+            async def attendance(interaction):
+                from .community_ui import open_attendance
+
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                await open_attendance(self.bot, interaction, self.event_id)
+
+            finish = discord.ui.Button(label="Завершить и сверить явку", emoji="✅", row=1)
+            finish.callback = attendance
+            self.add_item(finish)
+
         custom = event["reminder_offsets"]
         embed.add_field(
             name="🔔 До старта",
