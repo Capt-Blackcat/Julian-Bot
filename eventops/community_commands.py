@@ -28,7 +28,7 @@ def require_human(member):
 
 
 def install_community_commands(bot, org, event, service):
-    profile = app_commands.Group(name="профиль", description="Анкеты и репутация участников")
+    profile = app_commands.Group(name="профиль", description="Профили и репутация участников")
     achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
     reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
     moderation = app_commands.Group(name="репутация", description="Модерация явки и репутации")
@@ -178,16 +178,15 @@ def install_community_commands(bot, org, event, service):
                 title="Репутация участника",
                 description=(
                     f"<@{участник.id}>\n{reputation_text(row)}\n\n"
-                    "Полную профиль можно запросить через /профиль запросить."
+                    "Полный профиль можно запросить через /профиль запросить."
                 ),
                 color=0xA878FF,
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
-        from .profile_layout import select_fields
+        from .dashboard import MemberCabinet
 
-        snapshot = select_fields(await bot.community.profiles.snapshot(interaction.user.id), [])
-        await ProfileView(bot, interaction.user.id, snapshot).open(interaction)
+        await MemberCabinet(bot, interaction.user.id).open(interaction)
 
     @profile.command(name="группы", description="Выбрать группы, видимые в списке событий профиля")
     async def profile_groups(interaction: discord.Interaction):

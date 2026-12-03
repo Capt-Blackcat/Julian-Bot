@@ -4,11 +4,12 @@ import time
 
 import discord
 
+from .access import organizer
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import NO_PINGS, REVIEW_COMMENT_LIMIT, staff
 from .domain import UserError
 from .profiles import CONTRIBUTIONS
-from .ui import error_reply, escaped, selected_people
+from .ui import add_back_button, error_reply, escaped, selected_people
 
 PAGE = 25
 COLOR = 0xA878FF
@@ -16,10 +17,17 @@ COLOR = 0xA878FF
 
 async def require_staff(bot, interaction):
     guild = bot.get_guild(bot.config.guild_id)
-    if not guild or interaction.guild_id not in (guild.id, None):
+    if not guild or guild.unavailable or interaction.guild_id not in (guild.id, None):
         raise UserError("Эта команда доступна на настроенном сервере Julian.")
-    member = await bot.community.member(guild, interaction.user.id)
-    if not member or not staff(guild, member, bot.config.organizer_role_id):
+    if interaction.guild_id is not None:
+        if organizer(bot, interaction):
+            return interaction.user
+        raise UserError("Нужна роль организатора.")
+    try:
+        member = await guild.fetch_member(interaction.user.id)
+    except discord.HTTPException:
+        member = None
+    if not member or member.bot or not staff(guild, member, bot.config.organizer_role_id):
         raise UserError("Нужна роль организатора.")
     return member
 
@@ -301,7 +309,7 @@ class ReputationView(CommunityView):
         )
         self.page = min(self.page, max(0, (len(rows) - 1) // PAGE))
         visible = rows[self.page * PAGE : (self.page + 1) * PAGE]
-        embed = discord.Embed(title="Список плохих детей", color=COLOR)
+        embed = discord.Embed(title="⚖️ Неявки и ограничения", color=COLOR)
         if visible:
             menu = discord.ui.Select(
                 placeholder="Выбрать участника для правки",
@@ -389,7 +397,7 @@ def profile_embed(snapshot):
     )
     labels = snapshot.get("labels", CONTRIBUTIONS)
     embed = discord.Embed(
-        title="Профиль участника", description=f"<@{snapshot['user_id']}>", color=COLOR
+        title="👤 Профиль участника", description=f"<@{snapshot['user_id']}>", color=0x4DB6AC
     )
     for section in layout:
         if section == "reputation":
@@ -408,10 +416,10 @@ def profile_embed(snapshot):
                 )
         elif snapshot[section]:
             title = {
-                "events": "События",
-                "characters": "Персонажи",
-                "achievements": "Ачивки",
-                "kudos": "Звёзды",
+                "events": "🗓 События",
+                "characters": "🎭 Персонажи",
+                "achievements": "🏆 Ачивки",
+                "kudos": "⭐ Звёзды",
             }[section]
             embed.add_field(name=title, value=f"Записей · {len(snapshot[section])}", inline=False)
     if not layout:
@@ -429,12 +437,15 @@ class ProfileView(CommunityView):
         "kudos": "Звёзды",
     }
 
-    def __init__(self, bot, viewer, snapshot, *, allow_dm=False):
+    def __init__(self, bot, viewer, snapshot, *, allow_dm=False, return_to=None):
         super().__init__(bot, viewer, allow_dm=allow_dm)
         self.snapshot, self.tab, self.selected = snapshot, "events", None
+        self.return_to = return_to
 
     async def render(self):
         self.clear_items()
+        if self.return_to is not None:
+            add_back_button(self, self.return_to, label="В кабинет", row=3)
         embed = profile_embed(self.snapshot)
         layout = self.snapshot.get("layout", list(self.TABS))
         sections = [tab for tab in layout if tab in self.TABS]
@@ -444,6 +455,7 @@ class ProfileView(CommunityView):
             label = self.TABS[tab]
             button = discord.ui.Button(
                 label=label,
+                emoji={"events": "🗓", "characters": "🎭", "achievements": "🏆", "kudos": "⭐"}[tab],
                 row=0,
                 disabled=tab == self.tab,
                 style=discord.ButtonStyle.primary
@@ -716,6 +728,10 @@ class CommunityButton(
             return
         if interaction.guild_id is not None:
             raise UserError("Открой это сообщение в ЛС с Julian.")
+        if self.action == "attendance":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await open_attendance(bot, interaction, self.subject)
+            return
         guild = bot.get_guild(bot.config.guild_id)
         member = await bot.community.member(guild, interaction.user.id) if guild else None
         if not member:
@@ -732,9 +748,6 @@ class CommunityButton(
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        if self.action == "attendance":
-            await open_attendance(bot, interaction, self.subject)
-            return
         if self.action not in ("profile_yes", "profile_no", "profile_preview"):
             raise UserError("Кнопка устарела.")
         row = await bot.db.one(

@@ -1,7 +1,6 @@
 """Native Discord subscriptions are authoritative; SQLite survives interrupted API calls."""
 
 import asyncio
-import json
 import logging
 import time
 from datetime import UTC, datetime
@@ -386,7 +385,7 @@ class RoleSync:
             raise UserError("Julian пока не видит сервер. Попробуй ещё раз после подключения.")
         return guild
 
-    async def edit_calendar_event(self, event_id, actor, *, notify=False, **changes):
+    async def edit_calendar_event(self, event_id, actor, *, notify=True, **changes):
         async with self.lock:
             event = await self.bot.planner.event(event_id)
             if not event:
@@ -442,34 +441,9 @@ class RoleSync:
                 if exc.status >= 500:
                     self.requested = True
                 raise event_request_error(exc) from exc
-            await self.bot.planner.sync_native(native_data(native), actor=actor)
+            await self.bot.planner.sync_native(native_data(native), actor=actor, notify=notify)
             if patch:
                 self.requested = True
-                if notify and event["side"] == "MEM":
-                    async with self.db.transaction() as conn:
-                        revision = (
-                            await conn.execute_fetchall(
-                                "SELECT max(revision) FROM changes "
-                                "WHERE object_type='event' AND object_id=?",
-                                (event_id,),
-                            )
-                        )[0][0]
-                        summary = {
-                            k: fields[k] for k in ("title", "description", "starts") if k in fields
-                        }
-                        await conn.execute(
-                            "INSERT OR IGNORE INTO jobs(key,kind,subject_id,user_id,data) "
-                            "SELECT 'event-edited:'||?||':'||?||':'||user_id,"
-                            "'event_edited',?,user_id,? "
-                            "FROM interests WHERE event_id=?",
-                            (
-                                event_id,
-                                revision,
-                                event_id,
-                                json.dumps(summary, ensure_ascii=False),
-                                native.id,
-                            ),
-                        )
 
     def publication_options(self, event, location, actor, channel_id):
         if event["side"] != "MEM":

@@ -26,7 +26,9 @@ from .notifications import (
     TEXT_CHANNEL_TYPES,
     destination,
     discord_event_url,
+    event_offsets,
 )
+from .reminder_intervals import EXAMPLE, format_offsets
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 8
@@ -324,6 +326,8 @@ def add_back_button(view, target, *, label, row):
     button = discord.ui.Button(label=label, row=row)
 
     async def go_back(interaction):
+        if isinstance(target, SafeView) and target.private:
+            require_organizer(target.bot, interaction, user_id=target.user_id)
         await replace_view(interaction, target)
 
     button.callback = go_back
@@ -786,7 +790,7 @@ class TaskView(SafeView):
             add_back_button(
                 self,
                 self.return_to,
-                label="К группе" if self.return_to.group else "К списку",
+                label="К группе" if getattr(self.return_to, "group", None) else "Назад",
                 row=3,
             )
 
@@ -907,16 +911,65 @@ class EventActions(SafeView):
 
             await open_clone(interaction, self, "event")
 
-        for label, callback in (
-            ("Кто ведёт событие?", people),
-            ("Клонировать", clone),
-            ("Журнал", journal),
+        async def reminders(interaction):
+            require_organizer(self.bot, interaction, user_id=self.user_id)
+            current = await self.bot.planner.event(self.event_id)
+            if current is None:
+                raise UserError("Событие уже в архиве.")
+            await interaction.response.send_modal(EventReminderForm(self, current))
+
+        custom = event["reminder_offsets"]
+        embed.add_field(
+            name="🔔 До старта",
+            value="За " + format_offsets(json.loads(custom)) if custom else "По правилам группы",
+            inline=False,
+        )
+        for label, emoji, callback in (
+            ("Ответственные", "👥", people),
+            ("Клонировать", "📋", clone),
+            ("Журнал", "📖", journal),
+            ("Напоминания", "🔔", reminders),
         ):
-            button = discord.ui.Button(label=label, row=1)
+            button = discord.ui.Button(label=label, emoji=emoji, row=1)
             button.callback = callback
             self.add_item(button)
         add_back_button(self, self.card, label="К событию", row=2)
         return embed
+
+
+class EventReminderForm(discord.ui.Modal, title="Напоминания до старта"):
+    def __init__(self, view, event):
+        super().__init__(timeout=600)
+        from .setup_wizard import interval_unit
+
+        self.view = view
+        custom = event["reminder_offsets"]
+        self.unit = interval_unit()
+        self.intervals = discord.ui.TextInput(
+            required=False,
+            max_length=240,
+            placeholder=EXAMPLE,
+            default=format_offsets(json.loads(custom)) if custom else None,
+        )
+        self.add_item(discord.ui.Label(text="Единица для чисел без подписи", component=self.unit))
+        self.add_item(
+            discord.ui.Label(
+                text="Интервалы",
+                component=self.intervals,
+                description="Через запятую. Пустое поле возвращает правила группы или сервера.",
+            )
+        )
+
+    async def on_submit(self, interaction):
+        view = self.view
+        require_organizer(view.bot, interaction, user_id=view.user_id)
+        offsets = event_offsets(str(self.intervals), self.unit.values[0])
+        await interaction.response.defer()
+        await view.bot.planner.set_event_reminders(view.event_id, view.user_id, offsets)
+        await interaction.edit_original_response(embed=await view.render(), view=view)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class EventFieldsModal(discord.ui.Modal):
@@ -947,10 +1000,6 @@ class EventFieldsModal(discord.ui.Modal):
             self.fields[key] = field
             self.add_item(discord.ui.Label(text=label, component=field))
 
-        self.notify = discord.ui.Checkbox(default=False) if event["discord_id"] else None
-        if self.notify is not None:
-            self.add_item(discord.ui.Label(text="Уведомить подписавшихся", component=self.notify))
-
     async def on_submit(self, interaction):
         card = self.card
         bot = card.bot
@@ -967,7 +1016,7 @@ class EventFieldsModal(discord.ui.Modal):
             await bot.roles.edit_calendar_event(
                 card.event_id,
                 interaction.user.id,
-                notify=bool(self.notify and self.notify.value),
+                notify=True,
                 **changes,
             )
         await refresh_card(card, interaction, "Событие обновлено." if changes else "Без правок.")
@@ -1052,11 +1101,7 @@ class PublishConfirmation(SafeView):
             channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
             from .settings import read_cover
 
-            if self.cover is not None:
-                image = await read_cover(self.cover)
-            else:
-                row = await self.bot.db.one("SELECT cover FROM instance WHERE id=1")
-                image = row["cover"]
+            image = await read_cover(self.cover) if self.cover is not None else None
             expected = {
                 key: self.event[key]
                 for key in (
@@ -1697,10 +1742,10 @@ class ResultsView(SafeView):
         super().__init__(bot, user_id)
         self.page = 0
 
-    def page_controls(self, total):
+    def page_controls(self, total, *, row=1):
         for label, step in [("‹", -1), ("›", 1)]:
             button = discord.ui.Button(
-                label=label, row=1, disabled=not 0 <= self.page + step < total
+                label=label, row=row, disabled=not 0 <= self.page + step < total
             )
 
             async def turn(interaction, offset=step):
@@ -1805,6 +1850,7 @@ class EventCreateModal(discord.ui.Modal, title="Создать событие"):
             ("description", "Описание", EVENT_DESCRIPTION_LIMIT, True, None),
             ("starts", "Начало", 40, False, "Например, 20.4 19:00"),
             ("deadline", "Дедлайн", 40, False, "Дата или дата и время"),
+            ("reminders", "Напоминания до старта", 240, False, EXAMPLE),
         ):
             field = discord.ui.TextInput(
                 required=required,
@@ -1834,6 +1880,7 @@ class EventCreateModal(discord.ui.Modal, title="Создать событие"):
             deadline=parse_deadline(values["deadline"], tz),
             description=values["description"],
             group_id=view.group["id"],
+            reminder_offsets=event_offsets(values["reminders"]),
         )
         card = TaskView(view.bot, view.user_id, event_id, return_to=view)
         await interaction.edit_original_response(embed=await card.render(), view=card)

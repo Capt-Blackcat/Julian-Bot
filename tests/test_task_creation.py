@@ -435,7 +435,7 @@ async def test_event_can_have_more_than_one_organizer(task_ui, planner, eid):
     view, interaction, assignee, _ = task_ui
     await click_button(view, interaction, "Действия события")
     actions = interaction.edit_original_response.await_args.kwargs["view"]
-    form = await open_form(actions, interaction, "Кто ведёт событие?")
+    form = await open_form(actions, interaction, "Ответственные")
     await submit_fields(
         form,
         interaction,
@@ -773,7 +773,7 @@ async def test_create_in_group_then_rename_and_remove_its_membership(task_ui, pl
     await submit_fields(
         create,
         interaction,
-        [{"value": value} for value in ("Новое событие", "Описание", "", "")],
+        [{"value": value} for value in ("Новое событие", "Описание", "", "", "20 мин, 2 дня")],
     )
     card = interaction.edit_original_response.await_args.kwargs["view"]
     event_id = card.event_id

@@ -12,13 +12,17 @@ from .notifications import (
     REMINDER_OFFSETS,
     REMINDER_TYPES,
     destination,
+    event_offsets,
     save_group_reminder,
 )
+from .reminder_intervals import EXAMPLE, UNITS, format_offsets
 from .settings import format_settings, save_settings
 from .task_reminders import ReminderForm
+from .timezones import EXAMPLES
 from .ui import SafeView, error_reply, escaped, selected_channel
 
-STEPS = ("Пространства", "Роли", "События Discord", "Напоминания", "Итог")
+STEPS = ("Основное", "Роли", "Каналы", "Часовой пояс", "Уведомления", "Завершение")
+ICONS = ("🧭", "🔑", "📣", "🌍", "🔔", "✅")
 PAGE_SIZE = 25
 
 
@@ -84,9 +88,7 @@ class SetupWizard(SafeView):
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.organizer_role_id,i.event_role_id,i.timezone,i.default_time, "
-            "i.voice_channel_id, "
-            "i.revision,i.native_group_id,length(i.cover) AS cover_bytes, "
+            "SELECT i.voice_channel_id,i.revision,i.native_group_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -96,7 +98,9 @@ class SetupWizard(SafeView):
             event_role_id=self.bot.config.event_role_id,
             timezone=str(self.bot.config.timezone),
         )
-        embed = discord.Embed(title=f"Настройка Julian · {STEPS[self.step]}", color=0xA878FF)
+        embed = discord.Embed(
+            title=f"{ICONS[self.step]} Настройка · {STEPS[self.step]}", color=0xA878FF
+        )
         embed.set_footer(
             text=f"Шаг {self.step + 1} из {len(STEPS)} · шаги можно пропускать и открывать снова"
         )
@@ -104,7 +108,9 @@ class SetupWizard(SafeView):
             placeholder="Перейти к шагу",
             row=0,
             options=[
-                discord.SelectOption(label=label, value=str(i), default=i == self.step)
+                discord.SelectOption(
+                    label=label, emoji=ICONS[i], value=str(i), default=i == self.step
+                )
                 for i, label in enumerate(STEPS)
             ],
         )
@@ -117,7 +123,7 @@ class SetupWizard(SafeView):
 
         menu.callback = change
         self.add_item(menu)
-        if self.step in (0, 3):
+        if self.step in (0, 4):
             await self.groups(embed)
         elif self.step == 1:
             embed.description = (
@@ -137,7 +143,7 @@ class SetupWizard(SafeView):
                 for label, key in fields
             ]
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
-            self.modal("Выбрать роли", RolesForm)
+            self.modal("Выбрать роли", RolesForm, emoji="🔑")
         elif self.step == 2:
             embed.description = (
                 "Julian подставляет этот голосовой канал при анонсе события MEM. "
@@ -145,8 +151,6 @@ class SetupWizard(SafeView):
             )
             voice = self.values["voice_channel_id"]
             embed.add_field(name="Голосовой канал", value=f"<#{voice}>" if voice else "Не выбран")
-            embed.add_field(name="Часовой пояс", value=self.values["timezone"])
-            embed.add_field(name="Время", value=self.values["default_time"] or "Не задано")
             post = await self.bot.db.one(
                 "SELECT channel_id,role_id FROM announcement_defaults WHERE id=1"
             )
@@ -156,8 +160,14 @@ class SetupWizard(SafeView):
                     value=f"<#{post['channel_id']}> · <@&{post['role_id']}>",
                     inline=False,
                 )
-            self.modal("Голосовой канал и время", VoiceForm)
-            self.modal("Канал и роль анонса", lambda wizard: AnnouncementForm(wizard, post))
+            self.modal("Голосовой", VoiceForm, emoji="🔊")
+            self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
+        elif self.step == 3:
+            embed.description = (
+                f"**Сейчас:** {self.values['timezone']}\n"
+                f"Здесь Julian читает даты и время. Примеры: {EXAMPLES}."
+            )
+            self.modal("Изменить пояс", TimezoneForm, emoji="🌍")
         else:
             embed.description = "Настройки сохраняются при отправке каждой формы."
             embed.add_field(name="Сохранено", value=format_settings(self.values), inline=False)
@@ -209,7 +219,7 @@ class SetupWizard(SafeView):
                 "**MEM** — события для участников, которые можно анонсировать в Discord.\n"
                 "В одном событии можно объединить несколько групп одной стороны."
             )
-            self.modal("Создать группу", GroupForm)
+            self.modal("Создать группу", GroupForm, emoji="📁")
             native = next((r for r in rows if r["id"] == self.values["native_group_id"]), None)
             if native:
                 embed.add_field(
@@ -226,7 +236,7 @@ class SetupWizard(SafeView):
             embed.description = (
                 "Выбери группу. Для её событий можно задать канал, интервалы и упоминание. "
                 "При совпадении каналов Julian объединяет напоминания. "
-                "Задачи могут наследовать настройки своей группы."
+                "Интервалы можно изменить в карточке конкретного события."
             )
             if current:
                 schedules = await self.bot.db.rows(
@@ -234,7 +244,7 @@ class SetupWizard(SafeView):
                     (self.group_id,),
                 )
                 for rule in schedules:
-                    offsets = ", ".join(REMINDER_OFFSETS[k] for k in json.loads(rule["offsets"]))
+                    offsets = format_offsets(json.loads(rule["offsets"]))
                     embed.add_field(
                         name=REMINDER_TYPES[rule["kind"]],
                         value=f"<#{rule['channel_id']}> · {offsets}",
@@ -254,9 +264,7 @@ class SetupWizard(SafeView):
                     ),
                 )
             else:
-                embed.add_field(
-                    name="Групп пока нет", value="Создай первую на шаге «Пространства»."
-                )
+                embed.add_field(name="Групп пока нет", value="Создай первую на шаге «Основное».")
         if pages > 1:
             for label, delta in (("‹ Группы", -1), ("Группы ›", 1)):
 
@@ -288,8 +296,19 @@ class SetupWizard(SafeView):
         self.bot.roles.requested = True
         await self.redraw(interaction)
 
-    def action(self, label, callback, *, row, disabled=False, style=discord.ButtonStyle.secondary):
-        button = discord.ui.Button(label=label, row=row, disabled=disabled, style=style)
+    def action(
+        self,
+        label,
+        callback,
+        *,
+        row,
+        disabled=False,
+        emoji=None,
+        style=discord.ButtonStyle.secondary,
+    ):
+        button = discord.ui.Button(
+            label=label, row=row, disabled=disabled, emoji=emoji, style=style
+        )
 
         async def run(interaction):
             self.check(interaction)
@@ -298,11 +317,11 @@ class SetupWizard(SafeView):
         button.callback = run
         self.add_item(button)
 
-    def modal(self, label, form):
+    def modal(self, label, form, *, emoji=None):
         async def show(interaction):
             await interaction.response.send_modal(form(self))
 
-        self.action(label, show, row=2)
+        self.action(label, show, row=2, emoji=emoji)
 
     def navigation(self):
         for label, delta in (("Назад", -1), ("Далее", 1)):
@@ -386,38 +405,31 @@ class RolesForm(WizardForm, title="Роли Julian"):
         await self.update(interaction, updates)
 
 
-class VoiceForm(WizardForm, title="Канал и время событий"):
+class VoiceForm(WizardForm, title="Голосовой канал событий"):
     def __init__(self, wizard):
         super().__init__(wizard)
         self.channel = self.field(
             "Голосовой канал",
-            channel_select([discord.ChannelType.voice], wizard.values["voice_channel_id"]),
-        )
-        self.timezone = self.field(
-            "Часовой пояс",
-            discord.ui.TextInput(required=False, default=wizard.values["timezone"], max_length=60),
-        )
-        self.clock = self.field(
-            "Время по умолчанию",
-            discord.ui.TextInput(
-                required=False,
-                default=wizard.values["default_time"],
-                placeholder="19:00",
-                max_length=5,
+            channel_select(
+                [discord.ChannelType.voice], wizard.values["voice_channel_id"], required=True
             ),
         )
 
     async def on_submit(self, interaction):
-        updates = {
-            key: value
-            for key, value in (
-                ("voice_channel_id", selected_channel(self.channel)),
-                ("timezone", str(self.timezone).strip() or None),
-                ("default_time", str(self.clock).strip() or None),
-            )
-            if value is not None
-        }
-        await self.update(interaction, updates)
+        await self.update(interaction, {"voice_channel_id": selected_channel(self.channel)})
+
+
+class TimezoneForm(WizardForm, title="Часовой пояс сервера"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.timezone = self.field(
+            "Часовой пояс",
+            discord.ui.TextInput(default=wizard.values["timezone"], max_length=80),
+            f"Например: {EXAMPLES}",
+        )
+
+    async def on_submit(self, interaction):
+        await self.update(interaction, {"timezone": str(self.timezone).strip()})
 
 
 class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
@@ -461,6 +473,15 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
         await wizard.redraw(interaction)
 
 
+def interval_unit():
+    return discord.ui.Select(
+        options=[
+            discord.SelectOption(label=label, value=unit, default=unit == "мин")
+            for unit, label in zip(UNITS, ("Минуты", "Часы", "Дни", "Недели"), strict=True)
+        ]
+    )
+
+
 class GroupEventForm(WizardForm, title="Напоминания о событиях группы"):
     def __init__(self, wizard, group):
         super().__init__(wizard)
@@ -469,9 +490,10 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             "О чём напоминать",
             discord.ui.Select(
                 options=[
-                    discord.SelectOption(label=REMINDER_TYPES[k], value=k)
+                    discord.SelectOption(label=prefix + REMINDER_TYPES[k], value=mode + k)
                     for k in EVENT_REMINDERS
                     if k != "discord" or group["side"] == "MEM"
+                    for prefix, mode in (("", ""), ("Сбросить · ", "reset:"))
                 ]
             ),
         )
@@ -480,17 +502,11 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             channel_select([discord.ChannelType.text, discord.ChannelType.news]),
             "Выбери текстовый канал для правила.",
         )
+        self.unit = self.field("Единица для чисел без подписи", interval_unit())
         self.intervals = self.field(
-            "Когда",
-            discord.ui.Select(
-                min_values=0,
-                max_values=3,
-                required=False,
-                options=[
-                    discord.SelectOption(label=label, value=str(i))
-                    for i, label in REMINDER_OFFSETS.items()
-                ],
-            ),
+            "За сколько напоминать",
+            discord.ui.TextInput(required=False, max_length=240, placeholder=EXAMPLE),
+            "Можно перечислить несколько значений через запятую.",
         )
         self.role = self.field(
             "Роль для упоминания",
@@ -498,13 +514,13 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             "Для старта Discord Julian использует настроенную роль участия.",
         )
 
-        self.reset = self.field("Вернуть общее правило сервера", discord.ui.Checkbox())
-
     async def on_submit(self, interaction):
         wizard = self.wizard
         wizard.check(interaction)
-        channel = selected_channel(self.channel)
-        if not channel and not self.reset.value:
+        kind = self.kind.values[0]
+        reset = kind.startswith("reset:")
+        channel = None if reset else selected_channel(self.channel)
+        if not channel and not reset:
             raise UserError("Выбери канал или явно верни общее правило.")
         await interaction.response.defer()
         await save_group_reminder(
@@ -514,9 +530,9 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             wizard.bot.config.organizer_role_id,
             wizard.bot.config.event_role_id,
             self.group_id,
-            self.kind.values[0],
-            channel_id=None if self.reset.value else channel,
-            offsets=[int(k) for k in self.intervals.values],
+            kind.removeprefix("reset:"),
+            channel_id=channel,
+            offsets=() if reset else event_offsets(str(self.intervals), self.unit.values[0]) or (),
             role_id=self.role.values[0].id if self.role.values else None,
         )
         await wizard.redraw(interaction)

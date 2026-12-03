@@ -68,13 +68,13 @@ async def test_setup_checks_owner_revision_and_restart(tmp_path):
             response=SimpleNamespace(defer=AsyncMock()),
             edit_original_response=AsyncMock(),
         )
-        view = SetupConfirmation(bot, 42, 0, {"timezone": "Europe/Berlin", "default_time": "9:05"})
+        view = SetupConfirmation(bot, 42, 0, {"timezone": "Berlin"})
         apply = view.children[0].callback
         with pytest.raises(UserError, match="владельцу"):
             await apply(interaction)
         interaction.user.id = 42
         await apply(interaction)
-        assert bot.config.default_time == "09:05"
+        assert str(bot.config.timezone) == "Europe/Berlin"
         with pytest.raises(UserError, match="изменились"):
             await apply(interaction)
         guild.owner_id = 43
@@ -87,7 +87,6 @@ async def test_setup_checks_owner_revision_and_restart(tmp_path):
     try:
         await load_settings(restarted)
         assert str(restarted.config.timezone) == "Europe/Berlin"
-        assert restarted.config.default_time == "09:05"
         assert len(await restarted.db.rows("SELECT * FROM changes WHERE category='settings'")) == 1
     finally:
         await restarted.close()
@@ -137,7 +136,8 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         group = await bot.db.one("SELECT name,side FROM groups WHERE id=?", (wizard.group_id,))
         assert group == {"name": "Календарь команды", "side": "ADM"}
         for step, label in enumerate(
-            ("Выбрать роли", "Голосовой канал и время", "События группы", "Шаблон отзывов"), start=1
+            ("Выбрать роли", "Голосовой", "Изменить пояс", "События группы", "Шаблон отзывов"),
+            start=1,
         ):
             wizard.step = step
             await wizard.render()

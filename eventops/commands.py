@@ -8,7 +8,8 @@ from .community_commands import install_community_commands
 from .deliveries import install_delivery
 from .domain import TASK_STATES, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
-from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
+from .notifications import REMINDER_TYPES, destination, event_offsets, post_preferences
+from .reminder_intervals import format_offsets
 from .settings import install_setup
 from .ui import (
     AuditView,
@@ -18,6 +19,7 @@ from .ui import (
     ReminderSettingsModal,
     ResultsView,
     TaskSettings,
+    add_back_button,
     error_reply,
     escaped,
     event_number,
@@ -25,7 +27,9 @@ from .ui import (
     organizer,
     parse_deadline,
     parse_event_datetime,
+    replace_view,
     require_organizer,
+    selected_people,
     send_event_list,
     send_month,
     send_tasks,
@@ -150,6 +154,7 @@ def install_commands(bot):
         описание="Описание из календаря перейдёт в Discord при публикации",
         дедлайн="Срок выполнения, например 21.4 или 21.4 19:00",
         группа="Выбери существующую группу события.",
+        напомнить="Интервалы до старта, например 20 мин, 2 дня, 1 нед",
     )
     async def add_event(
         interaction: discord.Interaction,
@@ -159,14 +164,13 @@ def install_commands(bot):
         дата: str | None = None,
         время: str | None = None,
         дедлайн: str | None = None,
+        напомнить: str | None = None,
     ):
         await privileged(bot, interaction)
         tz = bot.config.timezone
         day, clock = (
             value.strip() if value and value.strip() != "-" else "" for value in (дата, время)
         )
-        if day and not clock:
-            clock = getattr(bot.config, "default_time", None) or ""
         if bool(day) != bool(clock):
             raise UserError(
                 "Для начала нужны и дата, и время. Если нужен только срок, укажи дедлайн."
@@ -181,6 +185,7 @@ def install_commands(bot):
             interaction.user.id,
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", tz),
+            reminder_offsets=event_offsets(напомнить or ""),
         )
         await send_tasks(bot, interaction, eid)
 
@@ -396,7 +401,7 @@ def install_commands(bot):
             if not settings["offsets"]:
                 embed.add_field(name=label, value="Выключены", inline=False)
                 continue
-            intervals = ", ".join(REMINDER_OFFSETS[offset] for offset in settings["offsets"])
+            intervals = format_offsets(settings["offsets"])
             channel = f"<#{settings['channel_id']}>" if settings["channel_id"] else "канал поста"
             role_id = bot.config.event_role_id if kind == "discord" else settings["role_id"]
             mentions = [f"<@&{role_id}>"] if role_id else []
@@ -498,7 +503,7 @@ def install_commands(bot):
     @bot.tree.command(name="я", description="Мои задачи, события и дедлайны")
     async def mine(interaction: discord.Interaction):
         require_home(bot, interaction)
-        await open_mine(interaction, admin=False)
+        await open_mine(interaction, admin=organizer(bot, interaction))
 
     @org.command(name="я", description="Мои задачи и события организатора")
     async def admin_mine(interaction: discord.Interaction):
@@ -506,10 +511,23 @@ def install_commands(bot):
         await open_mine(interaction, admin=True)
 
     async def open_mine(interaction, *, admin):
+        from .dashboard import MemberCabinet
         from .workspace import MyWorkspace
 
         await interaction.response.defer(ephemeral=True)
-        view = MyWorkspace(bot, interaction.user.id, admin=admin)
+        view = (
+            MyWorkspace(bot, interaction.user.id, admin=True)
+            if admin
+            else MemberCabinet(bot, interaction.user.id)
+        )
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @org.command(name="панель", description="Открыть панель организатора")
+    async def organizer_panel(interaction: discord.Interaction):
+        from .dashboard import OrganizerDashboard
+
+        await privileged(bot, interaction)
+        view = OrganizerDashboard(bot, interaction.user.id)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     install_setup(bot, org)
@@ -527,6 +545,15 @@ def install_commands(bot):
     from .role_admin import install_roles
 
     install_roles(bot, org)
+
+    async def check_org(interaction):
+        if not organizer(bot, interaction):
+            raise app_commands.CheckFailure("Нужна роль организатора.")
+        return True
+
+    for command in org.walk_commands():
+        if isinstance(command, app_commands.Command):
+            command.checks.insert(0, check_org)
     bot.tree.add_command(org)
 
     @bot.tree.error
@@ -534,13 +561,16 @@ def install_commands(bot):
         error = getattr(error, "original", error)
         if isinstance(error, app_commands.CommandOnCooldown):
             error = UserError(f"Подожди {error.retry_after:.0f} секунд перед повторной сверкой.")
+        elif isinstance(error, app_commands.CheckFailure):
+            error = UserError(str(error))
         await error_reply(interaction, error)
 
 
 class AssignedView(ResultsView):
-    def __init__(self, bot, user_id, owner_id):
+    def __init__(self, bot, user_id, owner_id, *, return_to=None):
         super().__init__(bot, user_id)
         self.owner_id = owner_id
+        self.return_to = return_to
 
     async def render(self):
         rows = await self.bot.planner.assigned_tasks(self.owner_id)
@@ -565,7 +595,7 @@ class AssignedView(ResultsView):
                 inline=False,
             )
         if not shown:
-            embed.description += "\nЗадач пока ноль. Редкий момент."
+            embed.description += "\nНазначенных задач пока нет."
         embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
         self.clear_items()
         if shown:
@@ -591,5 +621,17 @@ class AssignedView(ResultsView):
 
             picker.callback = choose
             self.add_item(picker)
+        if self.return_to is not None:
+            person = discord.ui.UserSelect(placeholder="Выбрать ответственного", row=2)
+
+            async def select_person(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                (self.owner_id,) = selected_people(interaction, person.values)
+                self.page = 0
+                await replace_view(interaction, self)
+
+            person.callback = select_person
+            self.add_item(person)
+            add_back_button(self, self.return_to, label="К панели", row=1)
         self.page_controls(total)
         return embed

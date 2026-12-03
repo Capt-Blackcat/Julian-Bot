@@ -4,6 +4,8 @@ from unicodedata import normalize
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .reminder_intervals import normalize_offsets
+
 EVENT_STATES = {
     "draft": "Черновик",
     "planning": "В процессе",
@@ -329,6 +331,25 @@ async def validate_dependencies(conn, event_id):
             raise UserError(f"Максимум {MAX_TASK_DEPTH} уровня задач, дальше будет лабиринт.")
 
 
+def encode_event_offsets(offsets):
+    if offsets is None:
+        return None
+    try:
+        return json.dumps(normalize_offsets(offsets))
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
+
+
+async def notify_event_subscribers(conn, event_id, native_id, key, kind, payload):
+    await conn.execute(
+        "INSERT OR IGNORE INTO jobs(key,kind,subject_id,user_id,data) "
+        "SELECT ?||user_id,?,?,user_id,? FROM interests WHERE event_id=? "
+        "AND EXISTS (SELECT 1 FROM events e WHERE e.id=? "
+        f"AND e.archived=0 AND {EVENT_SIDE}='MEM')",
+        (key + ":", kind, event_id, json.dumps(payload, ensure_ascii=False), native_id, event_id),
+    )
+
+
 class Planner:
     def __init__(self, db):
         self.db = db
@@ -346,7 +367,9 @@ class Planner:
         description="",
         deadline=None,
         group_id=None,
+        reminder_offsets=None,
     ):
+        reminder_offsets = encode_event_offsets(reminder_offsets)
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
         group = clean(group, 60, "Группа") if group is not None else None
         description = clean_entry(description, EVENT_DESCRIPTION_LIMIT, "Описание")
@@ -362,7 +385,7 @@ class Planner:
         async with self.db.transaction() as conn:
             cur = await conn.execute(
                 "INSERT INTO events(title,description,starts,ends,owner_id,open_end,"
-                "deadline,creator_id) VALUES(?,?,?,?,?,?,?,?)",
+                "deadline,creator_id,reminder_offsets) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     title,
                     description,
@@ -372,6 +395,7 @@ class Planner:
                     int(open_end),
                     deadline,
                     actor,
+                    reminder_offsets,
                 ),
             )
             await write_assignees(conn, "event", cur.lastrowid, people)
@@ -407,6 +431,7 @@ class Planner:
                     "deadline": deadline,
                     "groups": groups,
                     "assignees": people,
+                    "reminder_offsets": json.loads(reminder_offsets) if reminder_offsets else None,
                 },
             )
             return cur.lastrowid
@@ -670,6 +695,14 @@ class Planner:
                 await conn.execute(
                     "UPDATE role_events SET status='canceled' WHERE id=?", (event["discord_id"],)
                 )
+                await notify_event_subscribers(
+                    conn,
+                    event_id,
+                    event["discord_id"],
+                    f"event-cancelled:{event['discord_id']}",
+                    "event_cancelled",
+                    {"title": event["title"]},
+                )
                 await conn.execute("DELETE FROM interests WHERE event_id=?", (event["discord_id"],))
             await audit(conn, event_id, actor, "event.cancel", {"title": event["title"]})
 
@@ -700,6 +733,33 @@ class Planner:
             order += " LIMIT ?"
             args = (*args, limit)
         return await self.db.rows(sql + order, args)
+
+    async def set_event_reminders(self, event_id, actor, offsets):
+        encoded = encode_event_offsets(offsets)
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            before = event["reminder_offsets"]
+            if before == encoded:
+                return
+            await conn.execute(
+                "UPDATE events SET reminder_offsets=? WHERE id=?", (encoded, event_id)
+            )
+            revision = await audit(
+                conn,
+                event_id,
+                actor,
+                "event.reminders",
+                {"was": json.loads(before) if before else None, "now": offsets},
+            )
+            if event["discord_id"] and event["state"] not in ("canceled", "done"):
+                await notify_event_subscribers(
+                    conn,
+                    event_id,
+                    event["discord_id"],
+                    f"event-reminders:{revision}",
+                    "event_edited",
+                    {"reminders": True},
+                )
 
     async def event(self, event_id):
         return await self.db.one(
@@ -1051,7 +1111,7 @@ class Planner:
             (user_id, limit),
         )
 
-    async def sync_native(self, native, *, actor=None):
+    async def sync_native(self, native, *, actor=None, notify=True):
         """Import/update native event metadata; never resurrect archived planner entries."""
         states = {
             "scheduled": "planning",
@@ -1095,13 +1155,42 @@ class Planner:
                         "open_end=? WHERE id=?",
                         (*values.values(), old["id"]),
                     )
-                    await audit(
+                    revision = await audit(
                         conn,
                         old["id"],
                         actor,
                         "discord.update" if actor is None else "event.edit",
                         native if actor is None else changes,
                     )
+                    if notify and not old["archived"]:
+                        if stage == "canceled":
+                            await notify_event_subscribers(
+                                conn,
+                                old["id"],
+                                native["id"],
+                                f"event-cancelled:{native['id']}",
+                                "event_cancelled",
+                                {"title": values["title"]},
+                            )
+                        elif stage != "done":
+                            details = {
+                                k: values[k]
+                                for k in ("title", "description", "starts")
+                                if k in changes
+                            }
+                            if "open_end" in changes or (
+                                "ends" in changes and not values["open_end"]
+                            ):
+                                details["ends"] = None if values["open_end"] else values["ends"]
+                            if details:
+                                await notify_event_subscribers(
+                                    conn,
+                                    old["id"],
+                                    native["id"],
+                                    f"event-edited:{revision}",
+                                    "event_edited",
+                                    details,
+                                )
                 return old["id"]
             group = await fetch_one(
                 conn,

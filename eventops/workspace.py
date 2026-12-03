@@ -1,5 +1,7 @@
 """Фильтры списков событий и личная панель /я."""
 
+import json
+
 import discord
 
 from .domain import EVENT_SIDE, EVENT_STATES, TASK_STATE_LABELS, UserError, task_stage
@@ -8,7 +10,9 @@ from .ui import (
     ResultsView,
     TaskSettings,
     TaskView,
+    add_back_button,
     error_reply,
+    escaped,
     organizer,
     replace_view,
     require_organizer,
@@ -19,10 +23,12 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
     def __init__(self, view, *, personal=False):
         super().__init__(timeout=600)
         self.view, self.personal = view, personal
-        self.group = discord.ui.TextInput(
-            required=False, max_length=19, default=str(view.group_filter or "")
-        )
-        self.add_item(discord.ui.Label(text="ID группы", component=self.group))
+        self.group = None
+        if not personal or view.admin:
+            self.group = discord.ui.TextInput(
+                required=False, max_length=19, default=str(view.group_filter or "")
+            )
+            self.add_item(discord.ui.Label(text="ID группы", component=self.group))
         self.state = discord.ui.Select(
             min_values=0,
             required=False,
@@ -55,7 +61,7 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
             v.check(interaction)
         else:
             require_organizer(v.bot, interaction, user_id=v.user_id)
-        raw = str(self.group).strip()
+        raw = str(self.group).strip() if self.group is not None else ""
         if raw and (not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) < 2**63):
             raise UserError("Укажи ID группы числом.")
         if self.personal and raw and not organizer(v.bot, interaction):
@@ -89,13 +95,14 @@ def filter_rows(rows, view):
 
 
 class MyWorkspace(ResultsView):
-    def __init__(self, bot, user_id, *, admin):
+    def __init__(self, bot, user_id, *, admin, return_to=None):
         super().__init__(bot, user_id)
         self.private = False
         self.admin = admin
+        self.return_to = return_to
         self.group_filter = self.state_filter = None
         self.sort = "due"
-        self.section = "task"
+        self.section = "overview" if admin else "task"
 
     def check(self, interaction):
         if interaction.guild_id != self.bot.config.guild_id or interaction.user.id != self.user_id:
@@ -111,43 +118,63 @@ class MyWorkspace(ResultsView):
             return False
         return True
 
-    async def render(self):
-        uid = self.user_id
+    async def records(self, kind):
+        params = {"uid": self.user_id, "admin": self.admin}
         membership = (
             "(SELECT json_group_array(m.group_id) FROM event_groups m WHERE m.event_id=e.id)"
         )
-        if self.section == "event":
+        if kind == "event":
             rows = await self.bot.db.rows(
                 f"""
-                SELECT e.id,e.title,e.state,e.deadline,e.starts,{membership} AS groups
-                FROM events e WHERE e.archived=0 AND (:admin OR ({EVENT_SIDE}='MEM' AND
-                (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
-                 WHERE event_id=e.id AND user_id=:uid AND status='present'))))
-                AND ((:admin AND creator_id=:uid) OR EXISTS (SELECT 1 FROM event_assignees
-                    WHERE event_id=e.id AND user_id=:uid)
-                OR EXISTS (SELECT 1 FROM interests WHERE event_id=e.discord_id AND user_id=:uid)
-                OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
-                OR EXISTS (SELECT 1 FROM event_credits WHERE event_id=e.id AND user_id=:uid))
-            """,
-                {"uid": uid, "admin": self.admin},
+                WITH personal AS (
+                    SELECT e.id,e.title,e.state,e.deadline,e.starts,{membership} AS groups,
+                        (e.creator_id=:uid AND :admin) AS created,
+                        EXISTS (SELECT 1 FROM event_assignees
+                            WHERE event_id=e.id AND user_id=:uid) AS assigned,
+                        (EXISTS (SELECT 1 FROM interests
+                                 WHERE event_id=e.discord_id AND user_id=:uid)
+                         OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
+                         OR EXISTS (SELECT 1 FROM event_credits
+                                    WHERE event_id=e.id AND user_id=:uid)
+                         OR EXISTS (SELECT 1 FROM contribution_grants
+                                    WHERE event_id=e.id AND user_id=:uid)) AS participating
+                    FROM events e WHERE e.archived=0 AND (:admin OR ({EVENT_SIDE}='MEM' AND
+                        (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
+                            WHERE event_id=e.id AND user_id=:uid AND status='present'))))
+                )
+                SELECT * FROM personal WHERE created OR assigned OR participating
+                """,
+                params,
             )
             for row in rows:
                 row["display_state"] = "planning" if row["state"] == "live" else row["state"]
                 row["label"] = EVENT_STATES[row["state"]]
+                row["relation"] = " · ".join(
+                    label
+                    for flag, label in (
+                        ("created", "создано мной"),
+                        ("assigned", "я в ответственных"),
+                        ("participating", "я участвую"),
+                    )
+                    if row[flag]
+                )
         else:
             rows = await self.bot.db.rows(
                 f"""
-                SELECT t.id,t.title,t.state,t.conclusion,t.deadline,e.starts,
+                SELECT t.id,t.title,t.state,t.conclusion,t.deadline,
+                       CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
-                        WHERE task_id=t.id AND user_id=:uid) AS assigner
+                        WHERE task_id=t.id AND user_id=:uid) AS assigner,
+                       EXISTS (SELECT 1 FROM task_assignees
+                        WHERE task_id=t.id AND user_id=:uid) AS assigned
                 FROM tasks t JOIN events e ON e.id=t.event_id
                 WHERE t.archived=0 AND e.archived=0 AND (
                     (:admin AND t.creator_id=:uid) OR EXISTS (
                         SELECT 1 FROM task_assignees a WHERE a.task_id=t.id
                         AND (a.user_id=:uid OR (:admin AND a.assigned_by=:uid))))
-            """,
-                {"uid": uid, "admin": self.admin},
+                """,
+                params,
             )
             for row in rows:
                 stage = task_stage(row)
@@ -159,71 +186,138 @@ class MyWorkspace(ResultsView):
                     "canceled": "canceled",
                 }[stage]
                 row["label"] = TASK_STATE_LABELS[stage]
-        import json
-
+                row["relation"] = "мне назначено" if row["assigned"] else "в моей работе"
+                if row["assigner"]:
+                    row["relation"] += f" · назначил <@{row['assigner']}>"
         for row in rows:
-            row["group_ids"] = json.loads(row["groups"])
-        rows = filter_rows(rows, self)
+            row["group_ids"] = json.loads(row["groups"]) if self.admin else []
+            row["kind"] = kind
+        return rows
+
+    def summary(self, embed, tasks, events, deadlines):
+        for label, rows in (
+            ("📋 Мои задачи", tasks),
+            ("⏳ Ближайшие дедлайны", deadlines),
+            ("🧭 Я веду или создал", [r for r in events if r["assigned"] or r["created"]]),
+            ("🎟 Я участвую", [r for r in events if r["participating"]]),
+        ):
+            lines = []
+            for row in rows[:3]:
+                due = row["deadline"] or row["starts"]
+                when = f" · <t:{due}:d>" if due else ""
+                lines.append(f"**{escaped(row['title'])[:135]}**{when}")
+            embed.add_field(name=label, value="\n".join(lines) or "Пока нет", inline=False)
+
+    async def render(self):
+        from .dashboard import OrganizerDashboard, action
+
+        self.clear_items()
+        embed = discord.Embed(
+            title="🧭 Моя работа" if self.admin else "📋 Мои задачи и события",
+            color=0xA878FF if self.admin else 0x4DB6AC,
+        )
+        tasks = await self.records("task") if self.section != "event" else []
+        events = await self.records("event") if self.section != "task" else []
+        deadlines = sorted(
+            (
+                row
+                for row in tasks + events
+                if row["deadline"] is not None and row["display_state"] not in ("done", "canceled")
+            ),
+            key=lambda row: row["deadline"],
+        )
+        if self.section == "overview":
+            active = sorted(
+                (r for r in tasks if r["display_state"] not in ("done", "canceled")),
+                key=lambda r: (r["deadline"] is None, r["deadline"] or 0, r["id"]),
+            )
+            current_events = sorted(
+                events,
+                key=lambda r: (r["state"] in ("done", "canceled"), (r["starts"] or 2**62), r["id"]),
+            )
+            self.summary(embed, active, current_events, deadlines)
+        else:
+            rows = filter_rows(
+                {"task": tasks, "event": events, "due": deadlines}[self.section], self
+            )
+            self.add_records(embed, rows)
+
+        sections = [("Задачи", "📋", "task"), ("События", "🗓", "event")]
+        if self.admin:
+            sections = [("Сводка", "🧭", "overview"), *sections, ("Дедлайны", "⏳", "due")]
+        for label, emoji, section in sections:
+
+            async def flip(interaction, target=section):
+                self.check(interaction)
+                self.section, self.page = target, 0
+                self.group_filter = self.state_filter = None
+                self.sort = "due"
+                await replace_view(interaction, self)
+
+            button = action(self, label, emoji, 1, flip, primary=section == self.section)
+            button.disabled = section == self.section
+
+        if self.section != "overview":
+
+            async def open_filter(interaction):
+                self.check(interaction)
+                await interaction.response.send_modal(ListFilter(self, personal=True))
+
+            action(self, "Фильтры", "🔎", 1, open_filter)
+        if self.admin:
+
+            async def dashboard(interaction):
+                self.check(interaction)
+                await replace_view(interaction, OrganizerDashboard(self.bot, self.user_id))
+
+            action(self, "Панель организатора", "⚙️", 2, dashboard, primary=True)
+        elif self.return_to is not None:
+            add_back_button(self, self.return_to, label="В кабинет", row=2)
+        return embed
+
+    def add_records(self, embed, rows):
+        uid = self.user_id
         total = max(1, (len(rows) + 7) // 8)
         self.page = min(self.page, total - 1)
         shown = rows[self.page * 8 : self.page * 8 + 8]
-        embed = discord.Embed(
-            title="Моя работа" if self.admin else "Мои задачи и события",
-            description="Связанные события" if self.section == "event" else "Задачи и назначения",
-            color=0xA878FF,
-        )
-        self.clear_items()
         for row in shown:
-            date = row["deadline"] or row["starts"]
-            trailer = f" · <t:{date}:f>" if date else ""
-            if row.get("assigner"):
-                trailer += f" · назначил <@{row['assigner']}>"
+            due = row["deadline"] or row["starts"]
+            when = f" · <t:{due}:f>" if due else ""
             embed.add_field(
-                name=f"#{row['id']} · {row['title']}", value=row["label"] + trailer, inline=False
+                name=f"#{row['id']} · {escaped(row['title'])}"[:256],
+                value=f"{row['label']}{when} · {row['relation']}",
+                inline=False,
             )
         if not shown:
-            embed.description += "\nСписок пуст."
+            embed.description = "Список пуст."
         elif self.admin or self.section == "task":
             picker = discord.ui.Select(
                 placeholder="Открыть карточку",
                 row=0,
                 options=[
-                    discord.SelectOption(label=f"#{r['id']} {r['title']}"[:100], value=str(r["id"]))
+                    discord.SelectOption(
+                        label=f"#{r['id']} {r['title']}"[:100], value=f"{r['kind']}:{r['id']}"
+                    )
                     for r in shown
                 ],
             )
 
             async def open_item(interaction):
                 self.check(interaction)
-                item_id = int(picker.values[0])
-                if self.section == "event":
+                kind, item_id = picker.values[0].split(":")
+                if kind == "event":
                     require_organizer(self.bot, interaction, user_id=uid)
-                    view = TaskView(self.bot, uid, item_id, return_to=self)
+                    view = TaskView(self.bot, uid, int(item_id), return_to=self)
                 elif self.admin:
                     require_organizer(self.bot, interaction, user_id=uid)
-                    view = TaskSettings(self.bot, uid, item_id)
+                    view = TaskSettings(self.bot, uid, int(item_id))
                 else:
-                    view = MemberTask(self.bot, self.bot.config.guild_id, uid, item_id)
+                    view = MemberTask(
+                        self.bot, self.bot.config.guild_id, uid, int(item_id), member_only=True
+                    )
                 await replace_view(interaction, view)
 
             picker.callback = open_item
             self.add_item(picker)
-        self.page_controls(total)
-        for label, section in (("Задачи", "task"), ("События", "event")):
-            button = discord.ui.Button(label=label, row=1, disabled=section == self.section)
-
-            async def flip(interaction, key=section):
-                self.section, self.page = key, 0
-                await replace_view(interaction, self)
-
-            button.callback = flip
-            self.add_item(button)
-        filter_button = discord.ui.Button(label="Фильтры", row=1)
-
-        async def open_filter(interaction):
-            await interaction.response.send_modal(ListFilter(self, personal=True))
-
-        filter_button.callback = open_filter
-        self.add_item(filter_button)
+        self.page_controls(total, row=3)
         embed.set_footer(text=f"{self.page + 1}/{total} · всего {len(rows)}")
-        return embed

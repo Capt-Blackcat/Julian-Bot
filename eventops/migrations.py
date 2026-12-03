@@ -154,6 +154,7 @@ MIGRATIONS = {
             PRIMARY KEY(group_id,kind)
         )""",
     ),
+    30400: ("ALTER TABLE events ADD COLUMN reminder_offsets TEXT",),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

@@ -84,7 +84,7 @@ def member(role_ids=(), admin=False):
         ([], False, False),
         ([3], False, True),
         ([2], False, False),
-        ([], True, True),
+        ([], True, False),
         ([3], True, True),
     ],
 )

@@ -480,7 +480,7 @@ class Profiles:
 
     async def request(self, requester, owner, channel_id):
         if requester == owner:
-            raise UserError("Свою анкету можно открыть через /профиль показать.")
+            raise UserError("Свой профиль можно открыть через /профиль показать.")
         now = int(time.time())
         async with self.db.transaction() as conn:
             pending = await fetch_one(

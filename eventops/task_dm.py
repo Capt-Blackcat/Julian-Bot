@@ -10,7 +10,7 @@ from .domain import TASK_STATE_LABELS, UserError, assignee_ids, task_stage
 from .ui import error_reply, escaped, parse_deadline
 
 
-async def task_access(bot, task_id, user_id, guild_id):
+async def task_access(bot, task_id, user_id, guild_id, *, member_only=False):
     guild = bot.get_guild(guild_id) if guild_id == bot.config.guild_id else None
     if guild is None:
         raise UserError("Задача недоступна.")
@@ -19,7 +19,7 @@ async def task_access(bot, task_id, user_id, guild_id):
     except discord.HTTPException as exc:
         raise UserError("Задача недоступна.") from exc
     task = await bot.planner.task(task_id)
-    admin = not member.bot and staff(guild, member, bot.config.organizer_role_id)
+    admin = not (member_only or member.bot) and staff(guild, member, bot.config.organizer_role_id)
     if not task or member.bot or not (admin or user_id in assignee_ids(task)):
         raise UserError("Задача недоступна.")
     return task, admin
@@ -68,9 +68,10 @@ class OpenTask(
 
 
 class MemberTask(discord.ui.View):
-    def __init__(self, bot, guild_id, user_id, task_id):
+    def __init__(self, bot, guild_id, user_id, task_id, *, member_only=False):
         super().__init__(timeout=600)
         self.bot, self.guild_id, self.user_id, self.task_id = bot, guild_id, user_id, task_id
+        self.member_only = member_only
         self.revision = None
         for item in self.admin_items:
             self.remove_item(item)
@@ -95,7 +96,7 @@ class MemberTask(discord.ui.View):
         return task
 
     async def load_task(self):
-        task, admin = await task_access(self.bot, self.task_id, self.user_id, self.guild_id)
+        task, admin = await self.current_access()
         if not admin:
             raise UserError("Действие недоступно.")
         return task
@@ -103,10 +104,15 @@ class MemberTask(discord.ui.View):
     async def check(self, interaction):
         if interaction.user.id != self.user_id or interaction.guild_id not in (None, self.guild_id):
             raise UserError("Задача недоступна.")
-        return await task_access(self.bot, self.task_id, self.user_id, self.guild_id)
+        return await self.current_access()
+
+    async def current_access(self):
+        return await task_access(
+            self.bot, self.task_id, self.user_id, self.guild_id, member_only=self.member_only
+        )
 
     async def render(self):
-        task, admin = await task_access(self.bot, self.task_id, self.user_id, self.guild_id)
+        task, admin = await self.current_access()
         self.revision = task["revision"]
         for item in self.admin_items:
             if admin and item not in self.children:

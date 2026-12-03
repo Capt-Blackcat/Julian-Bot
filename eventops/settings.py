@@ -1,13 +1,12 @@
 """Первичная настройка экземпляра и сохранение выбранных владельцем значений."""
 
 from dataclasses import replace
-from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 
 from .access import require_owner, unsafe_permissions
 from .domain import UserError, record_change
+from .timezones import timezone
 from .ui import SafeView
 
 COVER_LIMIT = 8 * 1024 * 1024
@@ -15,9 +14,7 @@ SETTING_KEYS = {
     "organizer_role_id",
     "event_role_id",
     "timezone",
-    "default_time",
     "voice_channel_id",
-    "cover",
     "restriction_role_id",
 }
 
@@ -52,15 +49,9 @@ def validate_settings(guild, values):
             raise UserError("Для выдачи ролей Julian нужно право «Управлять ролями».")
     if values["timezone"]:
         try:
-            ZoneInfo(values["timezone"])
-        except (ValueError, ZoneInfoNotFoundError) as exc:
-            raise UserError("Укажи часовой пояс IANA, например Europe/Moscow или UTC.") from exc
-    if values["default_time"]:
-        try:
-            clock = datetime.strptime(values["default_time"], "%H:%M")
+            values["timezone"] = timezone(values["timezone"]).key
         except ValueError as exc:
-            raise UserError("Укажи время в формате ЧЧ:ММ.") from exc
-        values["default_time"] = clock.strftime("%H:%M")
+            raise UserError(str(exc)) from exc
     if values["voice_channel_id"]:
         channel = guild.get_channel(values["voice_channel_id"])
         if (
@@ -72,16 +63,14 @@ def validate_settings(guild, values):
 
 async def load_settings(bot):
     values = await bot.db.one(
-        "SELECT organizer_role_id,event_role_id,timezone,default_time,voice_channel_id,revision,"
-        "restriction_role_id,"
-        "length(cover) AS cover_bytes FROM instance WHERE id=1"
+        "SELECT organizer_role_id,event_role_id,timezone,voice_channel_id,revision,"
+        "restriction_role_id FROM instance WHERE id=1"
     )
     bot.config = replace(
         bot.config,
         organizer_role_id=values["organizer_role_id"] or bot.config.organizer_role_id,
         event_role_id=values["event_role_id"] or bot.config.event_role_id,
-        timezone=ZoneInfo(values["timezone"]) if values["timezone"] else bot.config.timezone,
-        default_time=values["default_time"],
+        timezone=timezone(values["timezone"]) if values["timezone"] else bot.config.timezone,
         voice_channel_id=values["voice_channel_id"],
     )
     bot.community.profiles.timezone = bot.config.timezone
@@ -95,15 +84,13 @@ def format_settings(values):
             + (
                 f"<@&{values['organizer_role_id']}>"
                 if values["organizer_role_id"]
-                else "владелец и администраторы"
+                else "владелец сервера"
             ),
             "Роль участника события · "
             + (f"<@&{values['event_role_id']}>" if values["event_role_id"] else "не выбрана"),
             f"Часовой пояс · {values['timezone']}",
-            "Время по умолчанию · " + (values["default_time"] or "не задано"),
             "Голосовой канал · "
             + (f"<#{values['voice_channel_id']}>" if values["voice_channel_id"] else "не выбран"),
-            "Обложка · " + ("сохранена" if values["cover_bytes"] else "не выбрана"),
         )
     )
 
@@ -141,9 +128,7 @@ async def save_settings(bot, guild, actor, revision, updates):
             f"UPDATE instance SET {fields},revision=revision+1 WHERE id=1",
             tuple(effective[key] for key in updates),
         )
-        detail = {k: {"was": current[k], "now": effective[k]} for k in updates if k != "cover"}
-        if "cover" in updates:
-            detail["cover_bytes"] = len(updates["cover"])
+        detail = {k: {"was": current[k], "now": effective[k]} for k in updates}
         await record_change(
             conn,
             actor,
@@ -185,9 +170,7 @@ def install_setup(bot, org):
         организаторы: discord.Role | None = None,
         ивентовая_роль: discord.Role | None = None,
         часовой_пояс: str | None = None,
-        время: str | None = None,
         голосовой: discord.VoiceChannel | None = None,
-        обложка: discord.Attachment | None = None,
     ):
         from .ui import require_organizer
 
@@ -198,16 +181,13 @@ def install_setup(bot, org):
                 ("organizer_role_id", организаторы.id if организаторы else None),
                 ("event_role_id", ивентовая_роль.id if ивентовая_роль else None),
                 ("timezone", часовой_пояс),
-                ("default_time", время),
                 ("voice_channel_id", голосовой.id if голосовой else None),
             )
             if v is not None
         }
-        if updates or обложка:
+        if updates:
             require_owner(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        if обложка:
-            updates["cover"] = await read_cover(обложка)
         current = await load_settings(bot)
         current.update(
             organizer_role_id=bot.config.organizer_role_id,
@@ -215,8 +195,6 @@ def install_setup(bot, org):
             timezone=str(bot.config.timezone),
         )
         values = current | updates
-        if обложка:
-            values["cover_bytes"] = len(updates["cover"])
         if updates:
             validate_settings(interaction.guild, values)
         content = format_settings(values)

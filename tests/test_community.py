@@ -14,6 +14,7 @@ from eventops.commands import install_commands
 from eventops.community import Community, private_log
 from eventops.community_ui import FeedbackForm, ProfileView, ReputationView, entry_view
 from eventops.domain import UserError
+from eventops.notifications import Notifier
 from eventops.roles import RoleSync
 
 
@@ -131,7 +132,7 @@ def community_env(db, planner):
         me=me,
         emojis=[],
         get_member=members.get,
-        fetch_member=AsyncMock(),
+        fetch_member=AsyncMock(side_effect=members.get),
         get_channel=channels.get,
         get_thread={12: thread}.get,
         get_channel_or_thread=(channels | {12: thread}).get,
@@ -287,7 +288,7 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert snapshot["characters"][0]["emoji"] == "🦇"
     assert snapshot["achievements"][0]["name"] == "Бессонный маппер"
     assert snapshot["kudos"][0]["author_id"] == owner.id
-    assert (await ProfileView(bot, member.id, snapshot).render()).title == "Профиль участника"
+    assert (await ProfileView(bot, member.id, snapshot).render()).title == "👤 Профиль участника"
     group_id = snapshot["all_groups"][0][0]
     await profiles.groups(member.id, [group_id], [], all_groups=[group_id])
     hidden = await profiles.snapshot(member.id)
@@ -315,7 +316,7 @@ async def test_profile_share_requires_owner_and_uses_original_channel(community_
     assert f"<@{member.id}>" in post["content"]
     assert post["allowed_mentions"].to_dict()["users"] == [member.id]
     assert "Новая тайна" not in str(post["embed"].to_dict())
-    assert all(field.name != "Персонажи" for field in post["embed"].fields)
+    assert all(not field.name.endswith("Персонажи") for field in post["embed"].fields)
 
 
 async def test_manual_stat_command_and_moderation_check_current_permissions(community_env, eid):
@@ -338,8 +339,6 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     panel = ReputationView(bot, member.id, owner.id)
     await panel.check(interaction)
     member.roles = []
-    await panel.check(interaction)
-    member.guild_permissions = discord.Permissions.none()
     with pytest.raises(UserError, match="роль организатора"):
         await panel.check(interaction)
 
@@ -388,3 +387,23 @@ async def test_character_quota_survives_deletion_and_normalizes_names(community_
         await service.character(42, "Солнце", "⭐", "")
     await service.character(42, "Ночь", "🌙", "", edit="Луна")
     assert [r["name"] for r in (await service.snapshot(42))["characters"]] == ["Ночь"]
+
+
+async def test_interest_dm_reports_actual_event_reminders(community_env):
+    bot, _, owner, member, *_ = community_env
+    bot.notifier = Notifier(bot)
+    start = int(time.time()) + 3 * DAY
+    event_id = await bot.planner.sync_native(
+        {"id": 810, "title": "Вечер", "starts": start, "ends": start + 300, "status": "scheduled"}
+    )
+    await bot.db.write("INSERT INTO role_events VALUES(810,'scheduled',?)", (start + 300,))
+    await bot.db.write("INSERT INTO interests VALUES(810,?)", (member.id,))
+    await bot.planner.set_event_reminders(event_id, owner.id, [45, 2880])
+    job = {"kind": "interest_dm", "subject_id": 810}
+    payload = {"granted": True, "blocked_until": None}
+    await bot.community.send_dm(member, job, payload)
+    embed = member.send.await_args.kwargs["embed"]
+    assert embed.title == "Вечер"
+    assert "Роль участника выдана. 🟢 Репутация: хорошая" in embed.description
+    assert "За 2 дня, 45 минут вас уведомят" in embed.description
+    assert "Ивентовый" not in embed.description

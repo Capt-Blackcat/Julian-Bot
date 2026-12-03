@@ -6,10 +6,11 @@ import discord
 
 from .access import staff
 from .access import staff_channel as private_log
-from .attendance import reputation_text
+from .attendance import reputation_name, reputation_text
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
+from .reminder_intervals import format_offsets
 from .ui import escaped, stamp
 
 log = logging.getLogger(__name__)
@@ -17,6 +18,24 @@ NO_PINGS = discord.AllowedMentions.none()
 FEEDBACK_LABELS = ("Общая", "Техника", "Сюжет", "Маппинг", "Организация")
 REVIEW_COMMENT_LIMIT = 900
 JOB_BATCH = 30
+
+
+def grant_notice(reputation, offsets):
+    emoji, status = reputation_name(reputation).split(" ", 1)
+    summary = (
+        f"Роль участника выдана. {emoji} Репутация: {status.lower()} · "
+        f"баланс {reputation['score']:+d} · непогашенных неявок {reputation['strikes']}."
+    )
+    reminder = (
+        f"За {format_offsets(offsets)} вас уведомят о начале события повторно, "
+        "все изменения также будут сообщены."
+        if offsets
+        else "Об изменениях события сообщим отдельно."
+    )
+    return (
+        f"{summary}\n\n{reminder} Пожалуйста, приходите вовремя, будем ждать на ивенте. "
+        "С любыми вопросами можете обратиться в чат."
+    )
 
 
 class DeliveryDelay(Exception):
@@ -283,6 +302,7 @@ class Community:
         )
 
     async def process_tasks(self, guild):
+        from .deliveries import verified_member
         from .task_dm import task_link
 
         jobs = await self.db.rows(
@@ -301,7 +321,7 @@ class Community:
             try:
                 task = await self.bot.planner.task(job["task_id"])
                 if task and str(job["user_id"]) in json.loads(task["assignments"]):
-                    member = await self.member(guild, job["user_id"])
+                    member = await verified_member(guild, job["user_id"])
                     if member:
                         actor = job["actor_id"]
                         due = (
@@ -441,7 +461,23 @@ class Community:
             ):
                 return "skipped"
             return await share_profile(self, channel, data["card"], requester=requester.id)
-        member = await self.member(guild, job["user_id"])
+        if kind == "roll_call_dm":
+            from .deliveries import verified_member
+
+            member = await verified_member(guild, job["user_id"])
+            if not member or not staff(guild, member, self.bot.config.organizer_role_id):
+                if job["user_id"] != guild.owner_id:
+                    async with self.db.transaction() as conn:
+                        await enqueue(
+                            conn,
+                            f"roll-call-dm:{subject}:{guild.owner_id}",
+                            kind,
+                            subject,
+                            guild.owner_id,
+                        )
+                return "skipped"
+        else:
+            member = await self.member(guild, job["user_id"])
         if not member:
             return "skipped"
         try:
@@ -536,9 +572,11 @@ class Community:
             )
 
     async def feedback_moderator(self, guild, closure, custom):
+        from .deliveries import verified_member
+
         picked = (custom or {}).get("approved_by") or closure.get("recorded_by") or guild.owner_id
         for uid in dict.fromkeys((picked, guild.owner_id)):
-            member = await self.member(guild, uid)
+            member = await verified_member(guild, uid)
             if member and staff(guild, member, self.bot.config.organizer_role_id):
                 return member
         return None
@@ -636,7 +674,7 @@ class Community:
             and channel.permissions_for(member).view_channel
         ):
             await channel.send(
-                f"<@{member.id}>, проверь доступ к роли «Ивентовый» через /профиль показать.",
+                f"<@{member.id}>, проверь доступ к роли участника через /профиль показать.",
                 allowed_mentions=discord.AllowedMentions(
                     users=[member], everyone=False, roles=False
                 ),
@@ -696,12 +734,31 @@ class Community:
             ):
                 return "skipped"
             title = "Изменения события · " + event["title"]
-            fields = {"title": "Название", "description": "Описание", "starts": "Начало"}
+            fields = {
+                "title": "Название",
+                "description": "Описание",
+                "starts": "Начало",
+                "ends": "Окончание",
+            }
             blurb = "\n".join(
-                f"{fields[k]} · " + (f"<t:{v}:F>" if k == "starts" else escaped(v))
+                f"{fields[k]} · "
+                + (
+                    f"<t:{v}:F>"
+                    if k in ("starts", "ends") and v is not None
+                    else escaped(v)
+                    if v is not None
+                    else "без времени"
+                )
                 for k, v in data.items()
                 if k in fields
             )
+            if data.get("reminders"):
+                offsets = await self.bot.notifier.subscription_offsets(event["discord_id"])
+                blurb = "Напоминания · " + (
+                    "за " + format_offsets(offsets) if offsets else "нет предстоящих"
+                )
+        elif kind == "event_cancelled":
+            title, blurb = "Событие отменено", escaped(data["title"])
         elif kind == "interest_dm":
             subscription = await self.db.one(
                 "SELECT 1 FROM interests i JOIN role_events e ON i.event_id=e.id "
@@ -720,10 +777,11 @@ class Community:
                 return "skipped"
             if current["blocked_until"]:
                 data["blocked_until"] = current["blocked_until"]
-                blurb = "Julian удерживает роль «Ивентовый».\n" + reputation_text(current)
+                blurb = "Роль участника временно недоступна.\n" + reputation_text(current)
+            elif data["granted"]:
+                blurb = grant_notice(current, await self.bot.notifier.subscription_offsets(subject))
             else:
-                blurb = "Роль «Ивентовый» выдана." if data["granted"] else "Твоя запись учтена."
-                blurb += "\n" + reputation_text(current)
+                blurb = "Твоя запись учтена.\n" + reputation_text(current)
         elif kind == "reputation_dm":
             title = "Репутация на сервере"
             if "reason" in data:
@@ -738,9 +796,9 @@ class Community:
             )
             if not row:
                 return "skipped"
-            title = "Запрос на публикацию твоей профиля"
+            title = "Запрос на публикацию твоего профиля"
             blurb = (
-                f"<@{row['requester']}> просит показать твою профиль в <#{row['channel_id']}>. "
+                f"<@{row['requester']}> просит показать твой профиль в <#{row['channel_id']}>. "
                 "При согласии Julian отправит профиль в этот канал и отметит запросившего. "
                 f"Ответить можно до <t:{row['expires']}:f>."
             )

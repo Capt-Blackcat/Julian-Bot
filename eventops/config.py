@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from .timezones import timezone
+
 
 @dataclass(frozen=True)
 class Config:
@@ -15,7 +17,6 @@ class Config:
     timezone: ZoneInfo
     database_path: Path
     reconcile_seconds: int = 600
-    default_time: str | None = None
     voice_channel_id: int | None = None
 
     @classmethod
@@ -43,7 +44,7 @@ class Config:
             ids["GUILD_ID"],
             ids["EVENT_ROLE_ID"],
             ids["ORGANIZER_ROLE_ID"],
-            ZoneInfo(os.getenv("TIMEZONE", "UTC")),
+            timezone(os.getenv("TIMEZONE", "UTC")),
             Path(os.getenv("DATABASE_PATH", "data/julian-iii.sqlite3")),
             seconds,
         )

@@ -1,0 +1,380 @@
+"""Private entry points for the organizer and member workspaces."""
+
+import json
+
+import discord
+
+from .access import require_owner
+from .attendance import reputation_name
+from .community import FEEDBACK_LABELS, postable_channel
+from .community_ui import CommunityView, ProfileGroups, ProfileView, ReputationView, profile_embed
+from .domain import UserError
+from .feedback_setup import FeedbackTemplate
+from .manage import GrepView
+from .profile_layout import SECTIONS, select_fields
+from .profiles import checked_emoji
+from .settings import format_settings, load_settings
+from .ui import (
+    EventsView,
+    GroupsView,
+    ResultsView,
+    SafeView,
+    add_back_button,
+    error_reply,
+    escaped,
+    replace_view,
+    require_organizer,
+    selected_people,
+)
+
+ADM_COLOR = 0xA878FF
+MEM_COLOR = 0x4DB6AC
+
+
+def dashboard_metrics(embed, first, second, third, fourth):
+    for name, value in (first, second):
+        embed.add_field(name=name, value=f"**{value}**")
+    embed.add_field(name="\u200b", value="\u200b")
+    for name, value in (third, fourth):
+        embed.add_field(name=name, value=f"**{value}**")
+
+
+def action(view, label, emoji, row, callback, *, primary=False):
+    button = discord.ui.Button(
+        label=label,
+        emoji=emoji,
+        row=row,
+        style=discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary,
+    )
+    button.callback = callback
+    view.add_item(button)
+    return button
+
+
+def follow(view, label, emoji, row, make_view, *, primary=False):
+    async def open_panel(interaction):
+        if isinstance(view, CommunityView):
+            await view.check(interaction)
+        else:
+            require_organizer(view.bot, interaction, user_id=view.user_id)
+        target = make_view()
+        await replace_view(interaction, target)
+
+    return action(view, label, emoji, row, open_panel, primary=primary)
+
+
+class OrganizerDashboard(SafeView):
+    async def render(self):
+        from .commands import AssignedView
+
+        bot, uid = self.bot, self.user_id
+        summary = await bot.db.one(
+            """SELECT
+               (SELECT count(*) FROM events
+                WHERE archived=0 AND state NOT IN ('done','canceled')) AS events,
+               (SELECT count(*) FROM tasks t JOIN events e ON e.id=t.event_id
+                WHERE t.archived=0 AND e.archived=0 AND t.state!='done'
+                AND e.state NOT IN ('done','canceled')) AS tasks,
+               (SELECT count(*) FROM tasks t JOIN events e ON e.id=t.event_id
+                WHERE t.archived=0 AND e.archived=0 AND t.state!='done' AND t.deadline<unixepoch()
+                AND e.state NOT IN ('done','canceled')) AS overdue,
+               (SELECT count(*) FROM reputation
+                WHERE strikes>0 OR blocked_until>unixepoch()) AS strikes"""
+        )
+        embed = discord.Embed(title="Панель организатора", color=ADM_COLOR)
+        dashboard_metrics(
+            embed,
+            ("🗓 Активные события", summary["events"]),
+            ("📋 Открытые задачи", summary["tasks"]),
+            ("⏳ Просрочено", summary["overdue"]),
+            ("⚖️ С неявками или ограничением", summary["strikes"]),
+        )
+        embed.set_footer(text="ADM · доступ организаторов")
+        self.clear_items()
+        for label, emoji, row, factory in (
+            ("События", "🗓", 0, lambda: EventsView(bot, uid, "", return_to=self)),
+            ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, uid, return_to=self)),
+            ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
+            ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),
+            ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),
+            ("Отзывы", "💬", 1, lambda: ReviewDashboard(self)),
+            ("Настройки", "⚙️", 2, lambda: SettingsDashboard(self)),
+            ("Журнал", "📖", 2, lambda: GrepView(bot, uid, {})),
+        ):
+            follow(self, label, emoji, row, factory)
+        return embed
+
+
+class SettingsDashboard(SafeView):
+    def __init__(self, parent):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent = parent
+
+    async def render(self):
+        self.clear_items()
+        values = await load_settings(self.bot)
+        values.update(
+            organizer_role_id=self.bot.config.organizer_role_id,
+            event_role_id=self.bot.config.event_role_id,
+            timezone=str(self.bot.config.timezone),
+        )
+
+        async def open_setup(interaction):
+            from .setup_wizard import SetupWizard
+
+            require_owner(self.bot, interaction)
+            await replace_view(interaction, SetupWizard(self.bot, self.user_id))
+
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        embed = discord.Embed(
+            title="⚙️ Настройки сервера", description=format_settings(values), color=ADM_COLOR
+        )
+        if guild and guild.owner_id == self.user_id:
+            action(self, "Мастер настройки", "🧭", 0, open_setup, primary=True)
+        else:
+            embed.set_footer(text="Настройки меняет владелец сервера")
+        add_back_button(self, self.parent, label="К панели", row=2)
+        return embed
+
+
+class OrganizerCatalog(ResultsView):
+    def __init__(self, parent):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent = parent
+        self.selected = None
+
+    def choose(self, rows, *, placeholder):
+        total = max(1, (len(rows) + 7) // 8)
+        self.page = min(self.page, total - 1)
+        shown = rows[self.page * 8 : self.page * 8 + 8]
+        if shown:
+            picker = discord.ui.Select(
+                placeholder=placeholder,
+                row=0,
+                options=[
+                    discord.SelectOption(
+                        label=f"#{r['id']} {r['name']}"[:100],
+                        value=str(r["id"]),
+                        default=r["id"] == self.selected,
+                    )
+                    for r in shown
+                ],
+            )
+
+            async def select(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                self.selected = int(picker.values[0])
+                await replace_view(interaction, self)
+
+            picker.callback = select
+            self.add_item(picker)
+        self.page_controls(total)
+        add_back_button(self, self.parent, label="К панели", row=1)
+        return shown
+
+
+class AchievementCatalog(OrganizerCatalog):
+    async def render(self):
+        rows = await self.bot.db.rows(
+            "SELECT a.id,a.name,a.emoji,(SELECT count(*) FROM achievement_grants g "
+            "WHERE g.achievement_id=a.id) AS grants FROM achievements a "
+            "WHERE a.archived=0 ORDER BY a.name_key"
+        )
+        self.clear_items()
+        shown = self.choose(rows, placeholder="Выбрать ачивку")
+        embed = discord.Embed(
+            title="🏆 Ачивки",
+            color=ADM_COLOR,
+            description="\n".join(
+                f"{r['emoji']} **{escaped(r['name'])}** · выдано {r['grants']}" for r in shown
+            )
+            or "Каталог пока пуст.",
+        )
+
+        async def make(interaction):
+            require_organizer(self.bot, interaction, user_id=self.user_id)
+            await interaction.response.send_modal(AchievementForm(self))
+
+        action(self, "Создать", "➕", 1, make, primary=True)
+        selected = next((r for r in shown if r["id"] == self.selected), None)
+        if selected:
+            embed.set_footer(text=f"Выбрана: {selected['name']}")
+
+            async def grant(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await interaction.response.send_modal(AchievementForm(self, selected))
+
+            action(self, "Выдать", "🏅", 1, grant)
+        return embed
+
+
+class AchievementForm(discord.ui.Modal):
+    def __init__(self, view, chosen=None):
+        super().__init__(title="Выдать ачивку" if chosen else "Новая ачивка", timeout=600)
+        self.view, self.chosen = view, chosen
+        if chosen:
+            self.recipient = discord.ui.UserSelect()
+            self.add_item(discord.ui.Label(text="Участник", component=self.recipient))
+        else:
+            self.name = discord.ui.TextInput(max_length=80)
+            self.emoji = discord.ui.TextInput(max_length=64)
+            self.add_item(discord.ui.Label(text="Название", component=self.name))
+            self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
+
+    async def on_submit(self, interaction):
+        view = self.view
+        require_organizer(view.bot, interaction, user_id=view.user_id)
+        await interaction.response.defer()
+        profiles = view.bot.community.profiles
+        if self.chosen:
+            (user_id,) = selected_people(interaction, self.recipient.values)
+            current = await view.bot.db.one(
+                "SELECT name FROM achievements WHERE id=? AND archived=0", (self.chosen["id"],)
+            )
+            if not current:
+                raise UserError("Ачивка недоступна.")
+            await profiles.grant(current["name"], user_id, view.user_id)
+        else:
+            icon = checked_emoji(str(self.emoji), interaction.guild)
+            view.selected = await profiles.achievement(str(self.name), icon, view.user_id)
+        await interaction.edit_original_response(embed=await view.render(), view=view)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class ReviewDashboard(OrganizerCatalog):
+    async def render(self):
+        rows = await self.bot.db.rows(
+            "SELECT e.id,e.title AS name,count(f.id) AS reviews FROM event_closures c "
+            "JOIN events e ON e.id=c.event_id LEFT JOIN feedback f ON f.event_id=e.id "
+            "WHERE e.archived=0 GROUP BY e.id "
+            "ORDER BY coalesce(e.starts,c.closed_at) DESC,e.id DESC"
+        )
+        self.clear_items()
+        shown = self.choose(rows, placeholder="Сводка по событию")
+        embed = discord.Embed(
+            title="💬 Отзывы",
+            color=ADM_COLOR,
+            description="\n".join(
+                f"**{escaped(r['name'])}** · {r['reviews']} отзывов" for r in shown
+            )
+            or "Сводка появится после закрытия первого события.",
+        )
+        selected = next((r for r in shown if r["id"] == self.selected), None)
+        if selected and selected["reviews"]:
+            ratings = await self.bot.db.rows(
+                "SELECT ratings FROM feedback WHERE event_id=?", (self.selected,)
+            )
+            scores = list(zip(*(json.loads(row["ratings"]) for row in ratings), strict=True))
+            embed.add_field(
+                name=escaped(selected["name"])[:256],
+                value=" · ".join(
+                    f"{label} **{sum(values) / len(values):.1f}/5**"
+                    for label, values in zip(FEEDBACK_LABELS, scores, strict=True)
+                )
+                if scores
+                else "Отзывов пока нет.",
+                inline=False,
+            )
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if guild and guild.owner_id == self.user_id:
+
+            async def template(interaction):
+                require_owner(self.bot, interaction)
+                await interaction.response.send_modal(FeedbackTemplate(self.bot, self.user_id))
+
+            action(self, "Шаблон", "⚙️", 1, template)
+        return embed
+
+
+class MemberCabinet(CommunityView):
+    async def render(self):
+        from .workspace import MyWorkspace
+
+        uid = self.user_id
+        snapshot = await self.bot.community.profiles.snapshot(uid)
+        self.clear_items()
+        reputation = snapshot["reputation"]
+        embed = discord.Embed(title="Личный кабинет", color=MEM_COLOR)
+        dashboard_metrics(
+            embed,
+            ("⚖️ Репутация", f"{reputation_name(reputation)} · {reputation['score']:+d}"),
+            ("🗓 Посещено", snapshot["counts"]["player"]),
+            ("🎭 Персонажи", len(snapshot["characters"])),
+            ("🏆 Достижения", len(snapshot["achievements"])),
+        )
+        embed.set_footer(text="MEM · видно только тебе")
+
+        def detail(tab):
+            view = ProfileView(self.bot, uid, snapshot, return_to=self)
+            view.tab = tab
+            return view
+
+        follow(self, "Профиль", "👤", 0, lambda: detail("events"))
+        follow(self, "Персонажи", "🎭", 0, lambda: detail("characters"))
+        follow(self, "Достижения", "🏆", 0, lambda: detail("achievements"))
+        follow(
+            self,
+            "Мои задачи",
+            "📋",
+            1,
+            lambda: MyWorkspace(self.bot, uid, admin=False, return_to=self),
+        )
+        follow(self, "Группы профиля", "⚙️", 1, lambda: ProfileGroups(self.bot, uid))
+        follow(self, "Опубликовать профиль", "📣", 2, lambda: PublishProfile(self), primary=True)
+        return embed
+
+
+class PublishProfile(CommunityView):
+    def __init__(self, parent):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent = parent
+        self.selected = ("репутация", "статистика", "ачивки")
+
+    async def render(self):
+        self.clear_items()
+        snapshot = select_fields(
+            await self.bot.community.profiles.snapshot(self.user_id),
+            [(section, []) for section in self.selected],
+        )
+        embed = profile_embed(snapshot)
+        embed.title = "📣 Предпросмотр публикации"
+        embed.set_footer(text="Выбери разделы и подтверди отправку в этот канал")
+        picker = discord.ui.Select(
+            placeholder="Разделы профиля",
+            min_values=1,
+            max_values=len(SECTIONS),
+            row=0,
+            options=[
+                discord.SelectOption(
+                    label=section.capitalize(), value=section, default=section in self.selected
+                )
+                for section in SECTIONS
+            ],
+        )
+
+        async def select(interaction):
+            await self.check(interaction)
+            self.selected = tuple(picker.values)
+            await replace_view(interaction, self)
+
+        async def confirm(interaction):
+            from .players import ConfirmProfile
+
+            await self.check(interaction)
+            if not postable_channel(interaction.channel, interaction.user, sending=True):
+                raise UserError("Открой личный кабинет в канале, где можешь писать.")
+            await interaction.response.send_message(
+                f"Опубликовать выбранные разделы в <#{interaction.channel_id}>?",
+                embed=embed,
+                view=ConfirmProfile(self.bot, snapshot, interaction.channel_id, "channel"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        picker.callback = select
+        self.add_item(picker)
+        action(self, "Продолжить", "📣", 1, confirm, primary=True)
+        add_back_button(self, self.parent, label="В кабинет", row=1)
+        return embed
