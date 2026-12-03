@@ -148,6 +148,9 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
         id=1,
         unavailable=False,
         me=object(),
+        fetch_member=AsyncMock(
+            return_value=Mock(spec=discord.Member, id=43, bot=False, send=AsyncMock())
+        ),
         get_channel=lambda _: text_channel,
         get_role=lambda _: role,
     )
@@ -164,6 +167,10 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
     await notifier.process(now=due - 7 * 86400)
     await notifier.process(now=due - 7 * 86400 + 1)
     text_channel.send.assert_awaited_once()
+    guild.fetch_member.return_value.send.assert_awaited_once()
+    await db.write("INSERT INTO muted_event_reminders VALUES(700,43)")
+    await notifier.process(now=due - 20 * 60)
+    guild.fetch_member.return_value.send.assert_awaited_once()
     content = grant_notice({"score": 0, "strikes": 0, "blocked_until": None}, [20, 10080])
     assert content.startswith("Роль участника выдана. 🟢 Репутация: хорошая · баланс +0")
     assert "За 1 неделю, 20 минут вас уведомят" in content
@@ -191,7 +198,9 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
     legacy = Database(tmp_path / "old.sqlite")
     with monkeypatch.context() as legacy_schema:
         legacy_schema.delitem(MIGRATIONS, 30400)
-        legacy_schema.delitem(MIGRATIONS, 30401)
+        for version in list(MIGRATIONS):
+            if version >= 30401:
+                legacy_schema.delitem(MIGRATIONS, version)
         await legacy.open()
     try:
         assert (await legacy.one("PRAGMA user_version"))["user_version"] == 30301
@@ -206,7 +215,7 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
         await legacy.close()
     await legacy.open()
     try:
-        assert (await legacy.one("PRAGMA user_version"))["user_version"] == 30401
+        assert (await legacy.one("PRAGMA user_version"))["user_version"] == max(MIGRATIONS)
         assert await legacy.one("SELECT title,reminder_offsets FROM events WHERE id=4") == {
             "title": "Вечер",
             "reminder_offsets": None,

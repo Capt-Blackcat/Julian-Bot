@@ -29,10 +29,10 @@ def checked_offsets(offsets):
 log = logging.getLogger(__name__)
 TEXT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
 REMINDER_TYPES = {
-    "discord": "События Discord",
-    "internal": "Внутренние события",
-    "event_deadline": "Дедлайны событий",
-    "task_deadline": "Дедлайны задач",
+    "discord": "Начало события в Discord",
+    "internal": "Начало события только в календаре Julian",
+    "event_deadline": "Срок завершения подготовки события",
+    "task_deadline": "Срок выполнения задачи",
 }
 EVENT_REMINDERS = ("discord", "internal", "event_deadline")
 REMINDER_OFFSETS = {1440: "За день", 60: "За час", 15: "За 15 минут"}
@@ -312,7 +312,10 @@ class Notifier:
 
     async def dispatch_event_dm(self, guild, row, minutes, settings, now):
         for recipient in await self.db.rows(
-            "SELECT user_id FROM interests WHERE event_id=? ORDER BY user_id", (row["subject_id"],)
+            "SELECT user_id FROM interests WHERE event_id=? AND NOT EXISTS "
+            "(SELECT 1 FROM muted_event_reminders m WHERE m.native_id=interests.event_id AND "
+            "m.user_id=interests.user_id) ORDER BY user_id",
+            (row["subject_id"],),
         ):
             user_id = recipient["user_id"]
             await self.send_reminder(
@@ -387,6 +390,15 @@ class Notifier:
                 if rules:
                     if custom is not None:
                         rules = [rule | {"offsets": custom} for rule in rules]
+                    if kind == "discord":
+                        due = [
+                            o
+                            for rule in rules
+                            for o in rule["offsets"]
+                            if row["due"] - o * 60 <= now
+                        ]
+                        if due:
+                            await self.dispatch_event_dm(guild, row, min(due), settings, now)
                     await self.send_group_reminders(guild, kind, row, now, rules)
                     continue
                 active = settings if custom is None else settings | {"offsets": custom}
@@ -405,7 +417,7 @@ class Notifier:
                 minutes = min(due)
                 if channel_id:
                     await self.send_reminder(guild, kind, row, minutes, channel_id, active, now)
-                elif kind == "discord" and custom is not None:
+                if kind == "discord" and (channel_id or custom is not None):
                     await self.dispatch_event_dm(guild, row, minutes, active, now)
                 if kind == "task_deadline":
                     users = active.get("users", []) or (
@@ -494,9 +506,13 @@ class Notifier:
                     title = discord.utils.escape_mentions(
                         discord.utils.escape_markdown(row["title"])
                     )
+                    from .community_ui import entry_view
+
                     await member.send(
                         f"🔔 **{title}** · <t:{row['due']}:F>\n"
-                        + discord_event_url(guild.id, row["subject_id"]),
+                        + discord_event_url(guild.id, row["subject_id"])
+                        + "\nКнопка отключает напоминания только об этом событии.",
+                        view=entry_view(row["subject_id"], ("mute_event", "Отключить напоминания")),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     await self.db.write(

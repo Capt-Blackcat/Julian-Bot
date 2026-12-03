@@ -7,7 +7,7 @@ import discord
 from .access import require_owner
 from .community import forum_tag, private_log
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, record_change, require_event
+from .domain import UserError, fetch_one, record_change, require_event
 from .ui import SafeView, escaped, require_organizer
 
 
@@ -188,12 +188,6 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
             required=True,
         )
         self.history = channel_select([discord.ChannelType.text], saved.get("history"))
-        self.topic = discord.ui.TextInput(
-            max_length=100,
-            required=False,
-            default=saved.get("topic"),
-            placeholder="Например, «Обсуждение встречи»",
-        )
         self.anonymous = discord.ui.Checkbox(default=bool(saved.get("anonymous", True)))
         self.comment = discord.ui.Checkbox(default=bool(saved.get("comment_required", False)))
         for title, control, hint in (
@@ -207,7 +201,6 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
                 self.history,
                 "Оставьте пустым, чтобы отправлять журнал организатору в ЛС.",
             ),
-            ("Название обсуждения", self.topic, "Пустое поле подставляет название события."),
             (
                 "Скрывать имя автора по умолчанию",
                 self.anonymous,
@@ -234,6 +227,20 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
         channel = interaction.guild.get_channel(selected_channel(self.channel))
         history = selected_channel(self.history)
         if isinstance(channel, discord.ForumChannel) and channel.available_tags:
+            if not channel.flags.require_tag:
+                await interaction.response.defer(ephemeral=True)
+                retained = (
+                    self.old_tag
+                    if any(t.id == self.old_tag for t in channel.available_tags)
+                    else None
+                )
+                await self.save(interaction, channel.id, history, retained)
+                await interaction.followup.send(
+                    "При желании выберите тег форума.",
+                    view=TemplateTag(self, channel, history),
+                    ephemeral=True,
+                )
+                return
             await interaction.response.send_message(
                 "Какой тег присваивать обсуждению?",
                 view=TemplateTag(self, channel, history),
@@ -256,10 +263,18 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
                     channel,
                     history,
                     tag_id,
-                    str(self.topic).strip() or None,
+                    None,
                     int(self.anonymous.value),
                     int(self.comment.value),
                 ),
+            )
+            await conn.execute(
+                "UPDATE jobs SET status='queued',retry_at=0,attempts=0 "
+                "WHERE kind='review_setup' AND status IN ('blocked','queued') "
+                "AND subject_id IN (SELECT event_id FROM event_closures WHERE recorded_at IS "
+                "NOT NULL "
+                "AND feedback_thread IS NULL AND closed_at+(SELECT feedback_days FROM "
+                "instance)*86400>unixepoch())"
             )
             await record_change(
                 conn,
@@ -290,7 +305,6 @@ def install_feedback_setup(bot, org):
         обсуждение: discord.TextChannel | discord.ForumChannel | None = None,
         закрытый_лог: discord.TextChannel | None = None,
         тег: str | None = None,
-        заголовок: str | None = None,
         анонимно: bool = True,
         комментарий: bool = False,
         повторить: bool = False,
@@ -340,7 +354,7 @@ def install_feedback_setup(bot, org):
         history = закрытый_лог.id if закрытый_лог else None
         tag = forum_tag(обсуждение, тег)
         validate_channels(interaction.guild, bot, обсуждение.id, history, tag.id if tag else None)
-        topic = clean_entry(заголовок, 100, "Заголовок") if заголовок else None
+        topic = None
         await interaction.followup.send(
             f"Событие #{событие} · {escaped(event['title'])}\n"
             f"Обсуждение · <#{обсуждение.id}>. Лог · "

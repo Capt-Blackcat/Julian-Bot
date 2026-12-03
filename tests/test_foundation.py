@@ -136,7 +136,13 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         group = await bot.db.one("SELECT name,side FROM groups WHERE id=?", (wizard.group_id,))
         assert group == {"name": "Календарь команды", "side": "ADM"}
         for step, label in enumerate(
-            ("Выбрать роли", "Голосовой", "Изменить пояс", "События группы", "Шаблон отзывов"),
+            (
+                "Выбрать роли",
+                "Голосовой",
+                "Изменить пояс",
+                "Начало события только в календаре Julian",
+                "Шаблон отзывов",
+            ),
             start=1,
         ):
             wizard.step = step

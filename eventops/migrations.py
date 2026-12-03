@@ -166,6 +166,22 @@ MIGRATIONS = {
            '["Общая","Техника","Сюжет","Маппинг","Организация"]'
            FROM event_closures JOIN events ON events.id=event_closures.event_id""",
     ),
+    30402: (
+        """CREATE TABLE muted_event_reminders (
+            native_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(native_id,user_id)
+        )""",
+        """INSERT OR IGNORE INTO jobs(key,kind,subject_id,data)
+           SELECT 'review-setup:'||event_id,'review_setup',event_id,'{}' FROM event_closures
+           WHERE recorded_at IS NOT NULL AND feedback_thread IS NULL
+           AND closed_at+(SELECT feedback_days FROM instance WHERE id=1)*86400>unixepoch()
+           AND EXISTS(SELECT 1 FROM attendance a WHERE a.event_id=event_closures.event_id
+                      AND a.status='present')""",
+        """UPDATE jobs SET status='queued',retry_at=0,attempts=0 WHERE kind='review_setup'
+           AND status IN ('queued','blocked','skipped') AND subject_id IN
+           (SELECT event_id FROM event_closures WHERE recorded_at IS NOT NULL
+            AND feedback_thread IS NULL AND closed_at+
+            (SELECT feedback_days FROM instance WHERE id=1)*86400>unixepoch())""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

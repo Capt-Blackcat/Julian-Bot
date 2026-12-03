@@ -555,7 +555,7 @@ class Community:
             raise DeliveryDelay
         if not private and not await self.feedback_moderator(guild, closure, custom):
             raise DeliveryDelay
-        name = (custom["topic"] if custom and custom["topic"] else event["title"])[:100]
+        name = event["title"][:100]
         intro = "Здесь появятся ответы участников."
         if isinstance(channel, discord.ForumChannel):
             try:
@@ -823,6 +823,8 @@ class Community:
                 blurb = grant_notice(current, await self.bot.notifier.subscription_offsets(subject))
             else:
                 blurb = "Твоя запись учтена.\n" + reputation_text(current)
+            view = entry_view(subject, ("mute_event", "Отключить напоминания"))
+            blurb += "\nКнопка отключает только напоминания о начале этого события."
         elif kind == "reputation_dm":
             title = "Репутация на сервере"
             if "reason" in data:

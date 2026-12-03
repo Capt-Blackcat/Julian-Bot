@@ -262,6 +262,13 @@ class Attendance:
                 "UPDATE event_closures SET recorded_at=?,recorded_by=? WHERE event_id=?",
                 (now, actor, event_id),
             )
+            if present and not closed["feedback_thread"]:
+                await enqueue(conn, f"review-setup:{event_id}", "review_setup", event_id)
+                await conn.execute(
+                    "UPDATE jobs SET status='queued',retry_at=0,attempts=0 WHERE key=? "
+                    "AND status IN ('queued','blocked','skipped')",
+                    (f"review-setup:{event_id}",),
+                )
             if closed["feedback_thread"]:
                 for user_id in sorted(present):
                     await enqueue(
@@ -298,6 +305,11 @@ class Attendance:
                 now,
                 additional=bool(row["additional"]),
             )
+
+            if status == "present" and closed["feedback_thread"]:
+                await enqueue(
+                    conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
+                )
 
     async def reset(self, user_id, actor, days, reason, *, now=None):
         if not 0 <= days <= 90:

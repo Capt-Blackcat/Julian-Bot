@@ -438,6 +438,47 @@ def profile_embed(snapshot):
     return embed
 
 
+class CharacterEditor(Form, title="Персонаж"):
+    def __init__(self, card, previous):
+        super().__init__()
+        self.card, self.previous = card, previous
+        for key, label, limit, example in (
+            ("name", "Имя", 50, "Имя персонажа"),
+            ("emoji", "Тотем", 64, "Например, 🦊"),
+            ("story", "Слово", 350, "Что рассказать о персонаже?"),
+        ):
+            field = discord.ui.TextInput(
+                default=(previous or {}).get(key),
+                max_length=limit,
+                required=key != "story",
+                placeholder=example,
+            )
+            setattr(self, key + "_input", field)
+            self.add_item(discord.ui.Label(text=label, component=field))
+
+    async def on_submit(self, interaction):
+        from .access import require_home
+        from .profiles import checked_emoji
+
+        card = self.card
+        require_home(card.bot, interaction)
+        await card.check(interaction)
+        if card.snapshot["user_id"] != interaction.user.id:
+            raise UserError("Открой свой профиль.")
+        emoji = checked_emoji(str(self.emoji_input), interaction.guild)
+        await interaction.response.defer()
+        await card.bot.community.profiles.character(
+            card.user_id,
+            str(self.name_input),
+            emoji,
+            str(self.story_input),
+            edit=self.previous["name"] if self.previous else None,
+        )
+        card.snapshot = await card.bot.community.profiles.snapshot(card.user_id)
+        card.selected = None
+        await card.redraw(interaction)
+
+
 class ProfileView(CommunityView):
     TABS = {
         "events": "События",
@@ -482,6 +523,25 @@ class ProfileView(CommunityView):
         if not self.tab:
             return embed
         records = self.snapshot[self.tab]
+        if (
+            self.tab == "characters"
+            and self.snapshot["user_id"] == self.user_id
+            and not self.allow_dm
+        ):
+
+            def editor(label, previous):
+                button = discord.ui.Button(label=label, emoji="✏️", row=2)
+
+                async def open_editor(interaction):
+                    await self.check(interaction)
+                    await interaction.response.send_modal(CharacterEditor(self, previous))
+
+                button.callback = open_editor
+                self.add_item(button)
+
+            editor("Создать персонажа", None)
+            if self.selected is not None:
+                editor("Редактировать", records[self.selected])
         if not records:
             embed.set_footer(text=f"{self.TABS[self.tab]} · пока пусто")
             return embed
@@ -766,6 +826,17 @@ class CommunityButton(
             return
         if interaction.guild_id is not None:
             raise UserError("Открой это сообщение в ЛС с Julian.")
+        if self.action == "mute_event":
+            await bot.db.write(
+                "INSERT OR IGNORE INTO muted_event_reminders SELECT event_id,user_id "
+                "FROM interests WHERE event_id=? AND user_id=?",
+                (self.subject, interaction.user.id),
+            )
+            await interaction.response.send_message(
+                "Напоминания об этом событии отключены. Запись на событие сохранена.",
+                ephemeral=True,
+            )
+            return
         if self.action == "attendance":
             await interaction.response.defer(ephemeral=True, thinking=True)
             await open_attendance(bot, interaction, self.subject)

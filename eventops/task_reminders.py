@@ -72,15 +72,19 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
 
 
 class ReminderForm(discord.ui.Modal, title="Напоминания о задачах"):
-    def __init__(self, bot, user_id, *, task_id=None, group_id=None, wizard=None):
+    def __init__(self, bot, user_id, *, task_id=None, group_id=None, wizard=None, saved=None):
         super().__init__(timeout=600)
         self.bot, self.user_id, self.task_id, self.group_id = bot, user_id, task_id, group_id
         self.wizard = wizard
+        saved = saved or {}
         choices = [("off", "Выключено"), ("custom", "Свои интервалы")]
         if task_id:
             choices.append(("group", "Наследовать настройки группы"))
         self.mode = discord.ui.Select(
-            options=[discord.SelectOption(label=v, value=k) for k, v in choices]
+            options=[
+                discord.SelectOption(label=v, value=k, default=k == ("custom" if saved else "off"))
+                for k, v in choices
+            ]
         )
         self.group = discord.ui.TextInput(
             placeholder="Номер группы, например 3", required=False, max_length=19
@@ -90,14 +94,24 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
             max_values=3,
             required=False,
             options=[
-                discord.SelectOption(label=label, value=str(k))
+                discord.SelectOption(
+                    label=label, value=str(k), default=k in saved.get("offsets", [])
+                )
                 for k, label in REMINDER_OFFSETS.items()
             ],
         )
         self.channel = discord.ui.ChannelSelect(
-            min_values=0, required=False, channel_types=[discord.ChannelType.text]
+            default_values=[discord.Object(saved["channel_id"])] if saved.get("channel_id") else [],
+            min_values=0,
+            required=False,
+            channel_types=[discord.ChannelType.text],
         )
-        self.user = discord.ui.UserSelect(min_values=0, max_values=25, required=False)
+        self.user = discord.ui.UserSelect(
+            default_values=[discord.Object(i) for i in saved.get("users", [])],
+            min_values=0,
+            max_values=25,
+            required=False,
+        )
         self.add_item(discord.ui.Label(text="Режим", component=self.mode))
         if task_id:
             self.add_item(discord.ui.Label(text="ID группы для наследования", component=self.group))

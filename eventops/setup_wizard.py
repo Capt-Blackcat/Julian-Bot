@@ -176,6 +176,11 @@ class SetupWizard(SafeView):
             embed.add_field(name="Сохранено", value=format_settings(self.values), inline=False)
             if self.values["restriction"]:
                 embed.add_field(name="Роль ограничения", value=f"<@&{self.values['restriction']}>")
+            template = await self.bot.db.one(
+                "SELECT channel,history FROM feedback_template WHERE id=1"
+            )
+            if template:
+                embed.add_field(name="Обсуждения отзывов", value=f"<#{template['channel']}>")
             self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
             self.modal("Пункты для оценки", CriteriaForm.build, emoji="⭐")
         self.navigation()
@@ -223,6 +228,11 @@ class SetupWizard(SafeView):
             )
             self.modal("Создать группу", GroupForm, emoji="📁")
             self.modal("Вид вклада", ContributionForm, emoji="🏅")
+            embed.description += (
+                "\nИмпорт добавляет в эту группу календаря Julian события, "
+                "созданные прямо в Discord. Выбор действует при следующей синхронизации новых "
+                "событий."
+            )
             native = next((r for r in rows if r["id"] == self.values["native_group_id"]), None)
             if native:
                 embed.add_field(
@@ -230,7 +240,7 @@ class SetupWizard(SafeView):
                 )
             if current and current["side"] == "MEM":
                 self.action(
-                    "Импортировать сюда",
+                    "Сохранять события Discord сюда",
                     self.set_import,
                     row=2,
                     disabled=current["id"] == self.values["native_group_id"],
@@ -256,19 +266,30 @@ class SetupWizard(SafeView):
                 if not schedules:
                     embed.add_field(name="События", value="Используются общие правила сервера.")
                 embed.add_field(
-                    name="Дедлайны задач",
+                    name="Сроки задач",
                     value=format_task_schedule(current["task_reminders"]),
                 )
-                self.modal("События группы", lambda wizard: GroupEventForm(wizard, current))
+                for kind in EVENT_REMINDERS:
+                    if kind == "discord" and current["side"] != "MEM":
+                        continue
+                    saved = next((r for r in schedules if r["kind"] == kind), {})
+                    self.modal(
+                        REMINDER_TYPES[kind],
+                        lambda w, k=kind, rule=saved: GroupEventForm(w, current, k, rule),
+                    )
                 if schedules:
                     self.modal(
                         "Сбросить правило",
                         lambda wizard: ResetGroupRule(wizard, current, schedules),
                     )
                 self.modal(
-                    "Дедлайны задач",
+                    "Сроки задач",
                     lambda wizard: ReminderForm(
-                        wizard.bot, wizard.user_id, group_id=current["id"], wizard=wizard
+                        wizard.bot,
+                        wizard.user_id,
+                        group_id=current["id"],
+                        wizard=wizard,
+                        saved=json.loads(current["task_reminders"] or "{}"),
                     ),
                 )
             else:
@@ -560,40 +581,42 @@ class ResetGroupRule(WizardForm, title="Вернуть напоминания с
 
 
 class GroupEventForm(WizardForm, title="Напоминания о событиях группы"):
-    def __init__(self, wizard, group):
+    def __init__(self, wizard, group, kind, saved):
         super().__init__(wizard)
+        self.title = REMINDER_TYPES[kind]
         self.group_id = group["id"]
-        self.kind = self.field(
-            "О чём напоминать",
-            discord.ui.Select(
-                options=[
-                    discord.SelectOption(label=REMINDER_TYPES[k], value=k)
-                    for k in EVENT_REMINDERS
-                    if k != "discord" or group["side"] == "MEM"
-                ]
-            ),
-        )
+        self.kind = kind
         self.channel = self.field(
             "Куда отправлять напоминания",
-            channel_select([discord.ChannelType.text, discord.ChannelType.news], required=True),
+            channel_select(
+                [discord.ChannelType.text, discord.ChannelType.news],
+                saved.get("channel_id"),
+                required=True,
+            ),
             "В этом канале появятся сообщения о событиях выбранной группы.",
         )
         self.unit = self.field("Единица для чисел без подписи", interval_unit())
         self.intervals = self.field(
             "За сколько напоминать",
-            discord.ui.TextInput(required=True, max_length=240, placeholder=EXAMPLE),
+            discord.ui.TextInput(
+                required=True,
+                max_length=240,
+                placeholder=EXAMPLE,
+                default=", ".join(str(n) + " мин" for n in json.loads(saved.get("offsets", "[]")))
+                or None,
+            ),
             "Можно перечислить несколько значений через запятую.",
         )
         self.role = self.field(
             "Роль для упоминания",
-            role_select(),
+            role_select(saved.get("role_id")),
             "Для старта Discord Julian использует настроенную роль участия.",
         )
 
     async def on_submit(self, interaction):
         wizard = self.wizard
         wizard.check(interaction)
-        kind = self.kind.values[0]
+        kind = self.kind
         channel = selected_channel(self.channel)
         await interaction.response.defer()
         await save_group_reminder(
