@@ -5,7 +5,7 @@ import discord
 import pytest
 
 from eventops.domain import UserError
-from eventops.factions import change, create, sync_roles
+from eventops.factions import INVITE, REMOVE, change, create, save_template, sync_roles
 
 
 async def test_invites_ranks_transfer_and_leave(db):
@@ -21,11 +21,13 @@ async def test_invites_ranks_transfer_and_leave(db):
     await join(3)
     with pytest.raises(UserError):
         await change(db, fid, 2, "rank", 2, "leader")
-    await change(db, fid, 1, "rank", 2, "recruit")
+    recruiter = await save_template(db, fid, 1, "Приём", INVITE)
+    await change(db, fid, 1, "rank", 2, recruiter)
     await change(db, fid, 2, "invite", 4)
     with pytest.raises(UserError):
         await change(db, fid, 2, "remove", 3)
-    await change(db, fid, 1, "rank", 2, "remove")
+    moderator = await save_template(db, fid, 1, "Модератор", REMOVE)
+    await change(db, fid, 1, "rank", 2, moderator)
     with pytest.raises(UserError):
         await change(db, fid, 4, "accept")
     await change(db, fid, 2, "remove", 3)

@@ -188,7 +188,10 @@ async def test_anonymous_feedback_only_posts_after_private_log(community_env, ei
     assert forum.create_thread.await_args.kwargs["name"] == "Закрытый турнир"
     assert (await service.review_info(eid))["feedback_thread"] == thread.id
     await service.process()
-    assert any(call.kwargs.get("view") for call in member.send.await_args_list)
+    review = next(call for call in member.send.await_args_list if call.kwargs.get("view"))
+    assert (
+        "Как прошло событие? Открой форму и поделись впечатлениями. Можно скрыть имя в обсуждении."
+    ) == review.kwargs["embed"].description
     other.send.assert_not_awaited()
     with pytest.raises(UserError, match="только участникам"):
         await service.feedback(eid, other.id, True, [5] * 5, "")
@@ -293,8 +296,9 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     await profiles.achievement("Бессонный маппер", "🌙", owner.id)
     await profiles.grant("Бессонный маппер", member.id, owner.id)
     await profiles.star(member.id, owner.id, "Отличная карта")
-    with pytest.raises(UserError, match="Сегодня"):
-        await profiles.star(second.id, owner.id, "Другой отзыв")
+    await profiles.star(second.id, owner.id, "Другой отзыв")
+    with pytest.raises(UserError, match="72 часа"):
+        await profiles.star(member.id, owner.id, "Ещё звезда")
     snapshot = await profiles.snapshot(member.id)
     assert snapshot["counts"]["player"] == snapshot["counts"]["mapper"] == 1
     assert snapshot["events"][0]["title"] == "Закрытый турнир"

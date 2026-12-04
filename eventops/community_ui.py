@@ -661,7 +661,7 @@ class FeedbackForm(Form, title="Впечатления о событии"):
             discord.ui.Label(
                 text="Имя автора",
                 component=self.identity,
-                description="Организаторы видят автора в закрытом журнале.",
+                description="Выберите, как подписать ответ в обсуждении события.",
             )
         )
         self.comment = discord.ui.TextInput(

@@ -4,7 +4,7 @@ import json
 
 import discord
 
-from .access import require_owner
+from .access import can_setup, require_setup
 from .domain import UserError, fetch_one, record_change
 from .feedback_setup import CriteriaForm, FeedbackTemplate
 from .notifications import (
@@ -73,7 +73,7 @@ class SetupWizard(SafeView):
         self.values = {}
 
     def check(self, interaction):
-        require_owner(self.bot, interaction)
+        require_setup(self.bot, interaction)
         if interaction.user.id != self.user_id:
             raise UserError("Открой свой мастер через /орг джул.")
 
@@ -86,12 +86,18 @@ class SetupWizard(SafeView):
         return True
 
     async def redraw(self, interaction):
+        if not can_setup(self.bot, interaction.user):
+            self.stop()
+            await interaction.edit_original_response(
+                content="Настройки сохранены. Мастер закрыт.", embed=None, view=None
+            )
+            return
         await interaction.edit_original_response(embed=await self.render(), view=self)
 
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.voice_channel_id,i.revision,i.native_group_id, "
+            "SELECT i.voice_channel_id,i.revision,i.native_group_id,i.setup_role_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -130,7 +136,8 @@ class SetupWizard(SafeView):
             await self.groups(embed)
         elif self.step == 1:
             embed.description = (
-                "**Организатор** даёт доступ к /орг. Сначала выдай её себе. "
+                "**Куратор бота** открывает мастер. Без выбранной роли мастер доступен всем.\n"
+                "**Организатор** открывает остальные рабочие команды. "
                 "В интеграциях Discord разреши /орг этой роли.\n"
                 "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
                 "Роль снимается, когда открытых записей больше нет.\n"
@@ -138,6 +145,7 @@ class SetupWizard(SafeView):
                 "а после её истечения снимает. Пока действует санкция, роль участия не выдаётся."
             )
             fields = (
+                ("Куратор бота", "setup_role_id"),
                 ("Организатор", "organizer_role_id"),
                 ("Участие", "event_role_id"),
                 ("Ограничение", "restriction"),
@@ -312,6 +320,7 @@ class SetupWizard(SafeView):
         group_id = self.group_id
         await interaction.response.defer()
         async with self.bot.db.transaction() as conn:
+            self.check(interaction)
             group = await fetch_one(
                 conn, "SELECT id FROM groups WHERE id=? AND side='MEM' AND archived=0", (group_id,)
             )
@@ -382,12 +391,16 @@ class WizardForm(discord.ui.Modal):
         self.add_item(discord.ui.Label(text=label, component=component, description=description))
         return component
 
+    async def defer_checked(self, interaction, **kwargs):
+        await interaction.response.defer(**kwargs)
+        self.wizard.check(interaction)
+
     async def update(self, interaction, updates):
         wizard = self.wizard
         wizard.check(interaction)
         if not updates:
             raise UserError("Выбери хотя бы одно изменение.")
-        await interaction.response.defer()
+        await self.defer_checked(interaction)
         await save_settings(wizard.bot, interaction.guild, wizard.user_id, self.revision, updates)
         await wizard.redraw(interaction)
 
@@ -413,7 +426,7 @@ class ContributionForm(WizardForm, title="Новый вид вклада"):
         wizard = self.wizard
         wizard.check(interaction)
         icon = checked_emoji(str(self.emoji), interaction.guild) if str(self.emoji).strip() else ""
-        await interaction.response.defer(ephemeral=True)
+        await self.defer_checked(interaction, ephemeral=True)
         await wizard.bot.community.profiles.set_contribution_type(
             str(self.name), icon, wizard.user_id
         )
@@ -441,7 +454,7 @@ class GroupForm(WizardForm, title="Новая группа"):
     async def on_submit(self, interaction):
         wizard = self.wizard
         wizard.check(interaction)
-        await interaction.response.defer()
+        await self.defer_checked(interaction)
         group = await wizard.bot.planner.add_group(
             str(self.name_input), self.side.values[0], actor=wizard.user_id
         )
@@ -458,8 +471,9 @@ class RolesForm(WizardForm, title="Роли Julian"):
                 (
                     "organizer_role_id",
                     "organizer_role_id",
-                    "Роль для управления (включая владельца)",
+                    "Организатор событий",
                 ),
+                ("setup_role_id", "setup_role_id", "Куратор бота"),
                 ("event_role_id", "event_role_id", "Участие по «Интересно»"),
                 ("restriction_role_id", "restriction", "Временное ограничение за неявки"),
             )
@@ -467,6 +481,8 @@ class RolesForm(WizardForm, title="Роли Julian"):
 
     async def on_submit(self, interaction):
         updates = {key: field.values[0].id for key, field in self.inputs.items() if field.values}
+        if self.wizard.values.get("setup_role_id") and not self.inputs["setup_role_id"].values:
+            updates["setup_role_id"] = None
         await self.update(interaction, updates)
 
 
@@ -526,6 +542,7 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
         destination(interaction.guild, channel, role, actor=interaction.user)
         await interaction.response.defer()
         async with wizard.bot.db.transaction() as conn:
+            wizard.check(interaction)
             await conn.execute(
                 "INSERT INTO announcement_defaults VALUES(1,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET channel_id=excluded.channel_id,"
@@ -570,7 +587,7 @@ class ResetGroupRule(WizardForm, title="Вернуть напоминания с
     async def on_submit(self, interaction):
         wizard = self.wizard
         wizard.check(interaction)
-        await interaction.response.defer()
+        await self.defer_checked(interaction)
         await save_group_reminder(
             wizard.bot.db,
             interaction.guild,
@@ -630,7 +647,7 @@ class GroupEventForm(WizardForm, title="Напоминания о события
         wizard.check(interaction)
         kind = self.kind
         channel = selected_channel(self.channel)
-        await interaction.response.defer()
+        await self.defer_checked(interaction)
         await save_group_reminder(
             wizard.bot.db,
             interaction.guild,

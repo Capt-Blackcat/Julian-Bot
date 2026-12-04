@@ -28,6 +28,7 @@ class EventBot(discord.Client):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.members = True
+        intents.dm_messages = True
         intents.guild_scheduled_events = True
         super().__init__(
             intents=intents,
@@ -90,8 +91,22 @@ class EventBot(discord.Client):
 
     async def on_ready(self):
         log.info("Ready as %s; configured guild=%s", self.user, self.config.guild_id)
-        if not self.get_guild(self.config.guild_id):
+        guild = self.get_guild(self.config.guild_id)
+        if not guild:
             log.error("Configured guild is missing: check GUILD_ID and invite the bot")
+        elif guild.chunked and not guild.unavailable:
+            from .factions import member_departed
+
+            for row in await self.db.rows("SELECT user_id FROM faction_members"):
+                uid = row["user_id"]
+                if guild.get_member(uid) is None:
+                    try:
+                        await guild.fetch_member(uid)
+                    except discord.NotFound:
+                        await member_departed(self.db, uid)
+                    except discord.HTTPException:
+                        log.warning("Could not verify faction membership for %s", uid)
+
         self.roles.requested = True
 
         async with self.db.transaction() as conn:
@@ -100,8 +115,28 @@ class EventBot(discord.Client):
             for row in await conn.execute_fetchall("SELECT id FROM factions"):
                 await queue(conn, row["id"])
 
+    async def on_message(self, message):
+        if (
+            message.guild is None
+            and not message.author.bot
+            and message.type in (discord.MessageType.default, discord.MessageType.reply)
+        ):
+            try:
+                await message.channel.send(
+                    "Я пока не читаю обращения в личных сообщениях. Напишите в чат на сервере.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.Forbidden:
+                pass
+
     async def on_resumed(self):
         self.roles.requested = True
+
+    async def on_raw_member_remove(self, payload):
+        if payload.guild_id == self.config.guild_id:
+            from .factions import member_departed
+
+            await member_departed(self.db, payload.user.id)
 
     async def on_member_join(self, member):
         if member.guild.id == self.config.guild_id:

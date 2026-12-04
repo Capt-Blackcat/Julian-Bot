@@ -15,7 +15,12 @@ def safe_role(bot, guild, role_id):
         not role
         or role.is_default()
         or role.managed
-        or role.id in (bot.config.organizer_role_id, bot.config.event_role_id)
+        or role.id
+        in (
+            bot.config.organizer_role_id,
+            bot.config.event_role_id,
+            getattr(bot.config, "setup_role_id", None),
+        )
         or unsafe_permissions(role.permissions)
         or role >= guild.me.top_role
         or not guild.me.guild_permissions.manage_roles

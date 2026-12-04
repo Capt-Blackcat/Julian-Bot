@@ -2,7 +2,7 @@
 
 import discord
 
-from .access import require_owner
+from .access import can_setup, require_setup
 from .attendance import reputation_name
 from .community import postable_channel, review_scores
 from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed
@@ -120,17 +120,17 @@ class SettingsDashboard(SafeView):
         async def open_setup(interaction):
             from .setup_wizard import SetupWizard
 
-            require_owner(self.bot, interaction)
+            require_setup(self.bot, interaction)
             await replace_view(interaction, SetupWizard(self.bot, self.user_id))
 
         guild = self.bot.get_guild(self.bot.config.guild_id)
         embed = discord.Embed(
             title="⚙️ Настройки сервера", description=format_settings(values), color=ADM_COLOR
         )
-        if guild and guild.owner_id == self.user_id:
+        if guild and can_setup(self.bot, guild.get_member(self.user_id)):
             action(self, "Мастер настройки", "🧭", 0, open_setup, primary=True)
         else:
-            embed.set_footer(text="Настройки меняет владелец сервера")
+            embed.set_footer(text="Мастер открывает куратор бота")
         add_back_button(self, self.parent, label="К панели", row=2)
         return embed
 
@@ -279,10 +279,10 @@ class ReviewDashboard(OrganizerCatalog):
                 inline=False,
             )
         guild = self.bot.get_guild(self.bot.config.guild_id)
-        if guild and guild.owner_id == self.user_id:
+        if guild and can_setup(self.bot, guild.get_member(self.user_id)):
 
             async def template(interaction):
-                require_owner(self.bot, interaction)
+                require_setup(self.bot, interaction)
                 await interaction.response.send_modal(await FeedbackTemplate.build(self))
 
             action(self, "Шаблон", "⚙️", 1, template)

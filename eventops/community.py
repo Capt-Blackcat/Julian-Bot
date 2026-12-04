@@ -137,7 +137,7 @@ class Community:
         role = guild.get_role(role_id)
         if (
             not role
-            or role.id in (guild.id, *reserved)
+            or role.id in (guild.id, getattr(self.bot.config, "setup_role_id", None), *reserved)
             or role.managed
             or role.permissions.value
             or role >= guild.me.top_role
@@ -741,7 +741,7 @@ class Community:
                     return "skipped"
                 blurb = (
                     "Как прошло событие? Открой форму и поделись впечатлениями. "
-                    "Можно скрыть имя в обсуждении. В закрытом логе организаторов имя сохраняется."
+                    "Можно скрыть имя в обсуждении."
                 )
                 view = entry_view(subject, ("feedback", "Оставить отзыв"))
             elif kind == "roll_call_dm":

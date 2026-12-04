@@ -1,5 +1,6 @@
 import discord
 
+from .access import can_setup, require_setup
 from .timezones import EXAMPLES
 from .ui import SafeView, organizer
 
@@ -7,7 +8,9 @@ FACTION_COMMANDS = (
     ("фракция мои", "Открыть фракции, создать новую или ответить на приглашение."),
     ("фракция состав", "Посмотреть участников фракции и их полномочия."),
     ("фракция пригласить", "Отправить приглашение в личный кабинет участника."),
-    ("фракция права", "Назначить руководство, приём, исключение или обычное членство."),
+    ("фракция шаблон", "Создать или изменить один из трёх шаблонов прав."),
+    ("фракция удалить_шаблон", "Снять права этого шаблона и удалить его."),
+    ("фракция права", "Назначить участнику один шаблон или выбрать «Без полномочий»."),
     ("фракция цвет", "Изменить цвет роли фракции."),
     ("фракция исключить", "Исключить участника и снять роль."),
     ("фракция выйти", "Покинуть фракцию."),
@@ -16,14 +19,14 @@ FACTION_COMMANDS = (
 HELP_SECTIONS = (
     (
         "С чего начать",
-        "После настройки для /орг нужна роль организатора, в том числе владельцу сервера.\n\n"
+        "Рабочие команды /орг требуют роли организатора. Для /орг джул действует роль куратора.\n\n"
         "**ADM** — внутренняя работа команды. **MEM** — события для участников, "
         "которые можно анонсировать в Discord.",
         (
             ("орг панель", "Сводка и быстрые переходы к разделам."),
             (
                 "орг джул",
-                "Владелец запускает мастер. Основное → Роли → Каналы → Часовой пояс → "
+                "Куратор бота запускает мастер. Основное → Роли → Каналы → Часовой пояс → "
                 "Уведомления → Завершение.",
             ),
             ("орг группы", "Открывает группы и их события."),
@@ -176,7 +179,10 @@ HELP_SECTIONS = (
             ("персонажи изменить", "Редактировать своего персонажа."),
             ("персонажи удалить", "Удалить своего персонажа."),
             ("ачивки", "Ваши ачивки и звёзды."),
-            ("профиль звезда", "Дарит участнику звёздочку с подписью. Один подарок в день."),
+            (
+                "профиль звезда",
+                "До пяти звёзд за 24 часа, одному участнику раз в 72 часа.",
+            ),
         ),
     ),
     (
@@ -233,7 +239,7 @@ MEMBER_FOLDERS = (
             ("персонажи изменить", "Редактирует существующую запись."),
             ("персонажи удалить", "Удаляет собственного персонажа."),
             ("ачивки", "Ваши ачивки и полученные звёзды."),
-            ("профиль звезда", "Одна звезда другому участнику в сутки."),
+            ("профиль звезда", "До пяти звёзд за 24 часа, одному участнику раз в 72 часа."),
         ),
     ),
     (
@@ -255,7 +261,7 @@ class MemberHelpView(SafeView):
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id, private=False)
 
-    async def render(self, page=0):
+    async def render(self, page=0, *, member=None):
         self.clear_items()
         label, entries = MEMBER_FOLDERS[page]
         embed = discord.Embed(title=f"Julian · {label}", color=0xA878FF)
@@ -271,11 +277,23 @@ class MemberHelpView(SafeView):
 
         async def change(interaction):
             await interaction.response.edit_message(
-                embed=await self.render(int(menu.values[0])), view=self
+                embed=await self.render(int(menu.values[0]), member=interaction.user), view=self
             )
 
         menu.callback = change
         self.add_item(menu)
+        if member is not None and can_setup(self.bot, member):
+            button = discord.ui.Button(label="Настройка Julian", emoji="⚙️")
+
+            async def setup(interaction):
+                from .setup_wizard import SetupWizard
+
+                require_setup(self.bot, interaction)
+                wizard = SetupWizard(self.bot, self.user_id)
+                await interaction.response.edit_message(embed=await wizard.render(), view=wizard)
+
+            button.callback = setup
+            self.add_item(button)
         return embed
 
 

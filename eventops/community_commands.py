@@ -5,6 +5,7 @@ from .access import organizer, require_home, require_owner
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
+    CommunityView,
     ProfileView,
     ReputationView,
     open_attendance,
@@ -24,6 +25,39 @@ from .profiles import (
 def require_human(member):
     if member.bot:
         raise UserError("Выбери участника сервера.")
+
+
+class StarConfirmation(CommunityView):
+    def __init__(self, bot, actor, recipient, message):
+        super().__init__(bot, actor)
+        self.recipient = recipient
+        self.message = message
+        self.used = False
+
+    async def claim(self, interaction):
+        await self.check(interaction)
+        require_home(self.bot, interaction)
+        if self.used:
+            raise UserError("Это подтверждение уже закрыто.")
+        self.used = True
+
+    @discord.ui.button(label="Подарить звезду", emoji="⭐", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction, button):
+        await self.claim(interaction)
+        await interaction.response.defer()
+        from .access import verified_member
+
+        if not await verified_member(interaction.guild, self.recipient):
+            raise UserError("Участник больше недоступен на сервере.")
+        await self.bot.community.profiles.star(self.recipient, self.user_id, self.message)
+        self.stop()
+        await interaction.edit_original_response(content="⭐ Звезда подарена.", view=None)
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, interaction, button):
+        await self.claim(interaction)
+        self.stop()
+        await interaction.response.edit_message(content="Отправка отменена.", view=None)
 
 
 def install_community_commands(bot, org, event, service):
@@ -297,7 +331,7 @@ def install_community_commands(bot, org, event, service):
             ephemeral=True,
         )
 
-    @profile.command(name="звезда", description="Подарить звёздочку другому участнику раз в день")
+    @profile.command(name="звезда", description="Подарить звезду участнику после подтверждения")
     async def star(
         interaction: discord.Interaction,
         участник: discord.Member,
@@ -305,9 +339,17 @@ def install_community_commands(bot, org, event, service):
     ):
         require_home(bot, interaction)
         require_human(участник)
-        await interaction.response.defer(ephemeral=True)
-        await bot.community.profiles.star(участник.id, interaction.user.id, подпись)
-        await interaction.followup.send("⭐ Звёздочка отправлена.", ephemeral=True)
+        if участник.id == interaction.user.id:
+            raise UserError("Выберите другого участника.")
+        view = StarConfirmation(bot, interaction.user.id, участник.id, подпись)
+        await interaction.response.send_message(
+            f"Подарить ⭐ участнику {участник.mention}?\n"
+            f"Подпись: {discord.utils.escape_markdown(подпись)}\n"
+            "До пяти звёзд за последние 24 часа. Одному участнику — раз в 72 часа.",
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @profile.command(name="помощь", description="Работа с профилями участников")
     async def profile_help(interaction: discord.Interaction):
@@ -317,7 +359,7 @@ def install_community_commands(bot, org, event, service):
             "**/персонажи список** — редактор. **/фракция мои** — приглашения.\n"
             "**/профиль поделиться** — отправить выбранные разделы после подтверждения. "
             "**/профиль запросить** — попросить разрешение показать чужой профиль.\n"
-            "**/профиль звезда** — подарить звёздочку с подписью, раз в день.\n"
+            "**/профиль звезда** — до пяти звёзд за 24 часа, одному участнику раз в 72 часа.\n"
             "Отметки о явке, назначения задач и приглашения к отзыву приходят в ЛС.",
             ephemeral=True,
         )

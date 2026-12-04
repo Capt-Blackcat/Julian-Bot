@@ -18,6 +18,7 @@ class Config:
     database_path: Path
     reconcile_seconds: int = 600
     voice_channel_id: int | None = None
+    setup_role_id: int | None = None
 
     @classmethod
     def from_env(cls):

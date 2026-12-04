@@ -3,7 +3,7 @@ from typing import Literal
 import discord
 from discord import app_commands
 
-from .access import require_home
+from .access import require_home, require_setup
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
 from .domain import TASK_STATES, UserError, group_key, task_stage
@@ -500,7 +500,7 @@ def install_commands(bot):
         require_home(bot, interaction)
         view = MemberHelpView(bot, interaction.user.id)
         await interaction.response.send_message(
-            embed=await view.render(), view=view, ephemeral=True
+            embed=await view.render(member=interaction.user), view=view, ephemeral=True
         )
 
     for name in ("помощь", "help"):
@@ -578,9 +578,18 @@ def install_commands(bot):
             raise app_commands.CheckFailure("Нужна роль организатора.")
         return True
 
+    async def check_setup(interaction):
+        try:
+            require_setup(bot, interaction)
+        except UserError as exc:
+            raise app_commands.CheckFailure(str(exc)) from exc
+        return True
+
     for command in org.walk_commands():
         if isinstance(command, app_commands.Command):
-            command.checks.insert(0, check_org)
+            command.checks.insert(
+                0, check_setup if command is org.get_command("джул") else check_org
+            )
     bot.tree.add_command(org)
     from .command_hints import describe_options
     from .faction_ui import install_factions

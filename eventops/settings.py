@@ -1,16 +1,17 @@
-"""Первичная настройка экземпляра и сохранение выбранных владельцем значений."""
+"""Первичная настройка экземпляра и доступ к ней."""
 
 from dataclasses import replace
 
 import discord
 
-from .access import require_owner, unsafe_permissions
+from .access import require_setup, unsafe_permissions
 from .domain import UserError, record_change
 from .timezones import timezone
 from .ui import SafeView
 
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
+    "setup_role_id",
     "organizer_role_id",
     "event_role_id",
     "timezone",
@@ -35,6 +36,11 @@ async def read_cover(attachment):
 def validate_settings(guild, values):
     organizer_id = values["organizer_role_id"]
     event_id = values["event_role_id"]
+    setup_id = values.get("setup_role_id")
+    if setup_id:
+        curator = guild.get_role(setup_id)
+        if not curator or curator.is_default() or curator.managed or setup_id == event_id:
+            raise UserError("Для куратора выберите обычную роль, отдельную от роли участия.")
     if organizer_id:
         organizer_role = guild.get_role(organizer_id)
         if not organizer_role or organizer_role.is_default() or organizer_role.managed:
@@ -64,7 +70,7 @@ def validate_settings(guild, values):
 async def load_settings(bot):
     values = await bot.db.one(
         "SELECT organizer_role_id,event_role_id,timezone,voice_channel_id,revision,"
-        "restriction_role_id FROM instance WHERE id=1"
+        "restriction_role_id,setup_role_id FROM instance WHERE id=1"
     )
     bot.config = replace(
         bot.config,
@@ -72,6 +78,7 @@ async def load_settings(bot):
         event_role_id=values["event_role_id"] or bot.config.event_role_id,
         timezone=timezone(values["timezone"]) if values["timezone"] else bot.config.timezone,
         voice_channel_id=values["voice_channel_id"],
+        setup_role_id=values["setup_role_id"],
     )
     bot.community.profiles.timezone = bot.config.timezone
     return values
@@ -80,6 +87,12 @@ async def load_settings(bot):
 def format_settings(values):
     return "\n".join(
         (
+            "Куратор бота · "
+            + (
+                f"<@&{values['setup_role_id']}>"
+                if values.get("setup_role_id")
+                else "мастер доступен всем участникам"
+            ),
             "Организаторы · "
             + (
                 f"<@&{values['organizer_role_id']}>"
@@ -114,6 +127,7 @@ async def save_settings(bot, guild, actor, revision, updates):
         if restriction and (
             restriction == effective["event_role_id"]
             or restriction == effective["organizer_role_id"]
+            or restriction == effective["setup_role_id"]
         ):
             raise UserError("Для ограничения нужна отдельная роль.")
         if "restriction_role_id" in updates:
@@ -122,8 +136,15 @@ async def save_settings(bot, guild, actor, revision, updates):
                 restriction,
                 reserved=(effective["event_role_id"], effective["organizer_role_id"]),
             )
-        reserved = (effective["organizer_role_id"], effective["event_role_id"], restriction)
-        if await conn.execute_fetchall("SELECT 1 FROM factions WHERE role_id IN (?,?,?)", reserved):
+        reserved = (
+            effective["organizer_role_id"],
+            effective["event_role_id"],
+            restriction,
+            effective["setup_role_id"],
+        )
+        if await conn.execute_fetchall(
+            "SELECT 1 FROM factions WHERE role_id IN (?,?,?,?)", reserved
+        ):
             raise UserError("Для системных настроек нужна роль, отдельная от роли фракции.")
         validate_settings(guild, effective)
         fields = ", ".join(f"{key}=?" for key in updates)
@@ -141,19 +162,20 @@ async def save_settings(bot, guild, actor, revision, updates):
             guild.id,
             detail,
         )
+    bot.config = replace(bot.config, setup_role_id=effective["setup_role_id"])
     await load_settings(bot)
     bot.roles.requested = True
 
 
 class SetupConfirmation(SafeView):
     def __init__(self, bot, actor, revision, updates):
-        super().__init__(bot, actor)
+        super().__init__(bot, actor, private=False)
         self.revision = revision
         self.updates = updates
 
     @discord.ui.button(label="Сохранить настройки", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
-        require_owner(self.bot, interaction)
+        require_setup(self.bot, interaction)
         if interaction.user.id != self.user_id:
             raise UserError("Открой собственную настройку.")
         await interaction.response.defer()
@@ -165,33 +187,30 @@ class SetupConfirmation(SafeView):
 
 
 def install_setup(bot, org):
-    @org.command(
-        name="джул", description="Посмотреть настройки или открыть мастер настройки сервера"
-    )
+    @org.command(name="джул", description="Открыть мастер настройки Julian")
     async def setup(
         interaction: discord.Interaction,
         организаторы: discord.Role | None = None,
+        куратор: discord.Role | None = None,
         ивентовая_роль: discord.Role | None = None,
         часовой_пояс: str | None = None,
         голосовой: discord.VoiceChannel | None = None,
     ):
-        from .ui import require_organizer
-
-        require_organizer(bot, interaction)
+        require_setup(bot, interaction)
         updates = {
             k: v
             for k, v in (
                 ("organizer_role_id", организаторы.id if организаторы else None),
+                ("setup_role_id", куратор.id if куратор else None),
                 ("event_role_id", ивентовая_роль.id if ивентовая_роль else None),
                 ("timezone", часовой_пояс),
                 ("voice_channel_id", голосовой.id if голосовой else None),
             )
             if v is not None
         }
-        if updates:
-            require_owner(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         current = await load_settings(bot)
+        require_setup(bot, interaction)
         current.update(
             organizer_role_id=bot.config.organizer_role_id,
             event_role_id=bot.config.event_role_id,
@@ -209,12 +228,6 @@ def install_setup(bot, org):
         else:
             from .setup_wizard import SetupWizard
 
-            if interaction.user.id == interaction.guild.owner_id:
-                view = SetupWizard(bot, interaction.user.id)
-                await interaction.followup.send(
-                    embed=await view.render(), view=view, ephemeral=True
-                )
-            else:
-                await interaction.followup.send(
-                    content + "\nМастер доступен владельцу сервера.", ephemeral=True
-                )
+            require_setup(bot, interaction)
+            view = SetupWizard(bot, interaction.user.id)
+            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)

@@ -4,7 +4,7 @@ import json
 
 import discord
 
-from .access import require_owner
+from .access import require_setup
 from .community import forum_tag, private_log
 from .community_db import enqueue
 from .domain import UserError, fetch_one, record_change, require_event
@@ -119,7 +119,7 @@ class CriteriaForm(discord.ui.Modal, title="Пункты для оценки"):
         return cls(wizard.bot, wizard.user_id, json.loads(row["review_criteria"]))
 
     async def on_submit(self, interaction):
-        require_owner(self.bot, interaction)
+        require_setup(self.bot, interaction)
         if interaction.user.id != self.actor:
             raise UserError("Открой собственную настройку.")
         names = [name.strip() for name in str(self.names).splitlines() if name.strip()]
@@ -130,6 +130,7 @@ class CriteriaForm(discord.ui.Modal, title="Пункты для оценки"):
         ):
             raise UserError("Укажи до пяти разных названий длиной до 45 символов.")
         async with self.bot.db.transaction() as conn:
+            require_setup(self.bot, interaction)
             await conn.execute(
                 "UPDATE instance SET review_criteria=? WHERE id=1",
                 (json.dumps(names, ensure_ascii=False),),
@@ -155,7 +156,7 @@ class CriteriaForm(discord.ui.Modal, title="Пункты для оценки"):
 
 class TemplateTag(SafeView):
     def __init__(self, form, channel, history):
-        super().__init__(form.bot, form.user)
+        super().__init__(form.bot, form.user, private=False)
         options = [
             discord.SelectOption(label=t.name, value=str(t.id), default=t.id == form.old_tag)
             for t in channel.available_tags
@@ -216,7 +217,7 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
         return cls(wizard.bot, wizard.user_id, saved or {})
 
     def check(self, interaction):
-        require_owner(self.bot, interaction)
+        require_setup(self.bot, interaction)
         if interaction.user.id != self.user:
             raise UserError("Открой собственную настройку.")
 
@@ -254,6 +255,7 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
         self.check(interaction)
         validate_channels(interaction.guild, self.bot, channel, history, tag_id)
         async with self.bot.db.transaction() as conn:
+            self.check(interaction)
             await conn.execute(
                 "INSERT INTO feedback_template VALUES(1,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET channel=excluded.channel,"
@@ -285,9 +287,15 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
                 interaction.guild_id,
                 {"discussion": channel, "history": history},
             )
-        await interaction.followup.send(
-            "Шаблон сохранён. Он применяется после сверки явки.", ephemeral=True
-        )
+        notice = "Шаблон сохранён. Он применяется после сверки явки."
+        if history:
+            perms = interaction.guild.get_channel(history).permissions_for(interaction.guild.me)
+            if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                notice += (
+                    " Для отправки журнала разрешите Julian видеть канал, "
+                    "отправлять сообщения и встраивать ссылки."
+                )
+        await interaction.followup.send(notice, ephemeral=True)
 
     async def on_error(self, interaction, error):
         from .ui import error_reply

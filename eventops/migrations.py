@@ -235,6 +235,57 @@ MIGRATIONS = {
             created INTEGER NOT NULL DEFAULT(unixepoch()), uncertain INTEGER NOT NULL DEFAULT 0
         )""",
     ),
+    30502: (
+        "ALTER TABLE instance ADD COLUMN setup_role_id INTEGER",
+        "ALTER TABLE kudos RENAME TO previous_kudos",
+        """CREATE TABLE kudos (
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, author_id INTEGER NOT NULL,
+            day TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL)""",
+        "INSERT INTO kudos SELECT rowid,user_id,author_id,day,message,created FROM previous_kudos",
+        "DROP TABLE previous_kudos",
+        "CREATE INDEX kudos_by_user ON kudos(user_id,created)",
+        "CREATE INDEX kudos_by_author ON kudos(author_id,created)",
+        "CREATE INDEX kudos_by_pair ON kudos(author_id,user_id,created)",
+        """CREATE TABLE faction_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, faction_id INTEGER NOT NULL
+            REFERENCES factions ON DELETE CASCADE, name TEXT NOT NULL, name_key TEXT NOT NULL,
+            flags INTEGER NOT NULL CHECK(flags BETWEEN 1 AND 31), UNIQUE(faction_id,name_key))""",
+        "ALTER TABLE faction_members ADD COLUMN template_id INTEGER "
+        "REFERENCES faction_templates(id) ON DELETE SET NULL",
+        # Keep a reversible record of conflicting pre-3.5.2 memberships.
+        """CREATE TABLE prior_faction_memberships AS SELECT faction_id,user_id,rank FROM (
+            SELECT m.*,row_number() OVER (PARTITION BY user_id ORDER BY
+                CASE rank WHEN 'owner' THEN 0 WHEN 'leader' THEN 1 WHEN 'member' THEN 3 ELSE 2 END,
+                m.rowid) AS priority FROM faction_members m) WHERE priority>1""",
+        "INSERT OR REPLACE INTO faction_sync(faction_id,user_id) "
+        "SELECT faction_id,user_id FROM prior_faction_memberships",
+        "DELETE FROM faction_members WHERE (faction_id,user_id) IN "
+        "(SELECT faction_id,user_id FROM prior_faction_memberships)",
+        """UPDATE faction_members SET rank='owner' WHERE rowid IN (SELECT row_id FROM
+            (SELECT rowid AS row_id, row_number() OVER (PARTITION BY faction_id ORDER BY
+                CASE rank WHEN 'leader' THEN 0 WHEN 'member' THEN 2 ELSE 1 END,rowid) AS priority
+             FROM faction_members WHERE faction_id NOT IN
+                (SELECT faction_id FROM faction_members WHERE rank='owner')) WHERE priority=1)""",
+        "CREATE UNIQUE INDEX one_faction_per_member ON faction_members(user_id)",
+        """INSERT INTO faction_templates(faction_id,name,name_key,flags)
+            SELECT DISTINCT faction_id,CASE rank WHEN 'leader' THEN 'Руководство'
+                WHEN 'recruit' THEN 'Приём' ELSE 'Исключение' END,
+            CASE rank WHEN 'leader' THEN 'руководство' WHEN 'recruit' THEN 'приём'
+                ELSE 'исключение' END,
+            CASE rank WHEN 'leader' THEN 15 WHEN 'recruit' THEN 1 ELSE 2 END
+            FROM faction_members WHERE rank NOT IN ('owner','member')""",
+        """UPDATE faction_members SET template_id=(SELECT t.id FROM faction_templates t
+            WHERE t.faction_id=faction_members.faction_id AND t.flags=CASE rank WHEN 'leader'
+            THEN 15 WHEN 'recruit' THEN 1 ELSE 2 END),rank='member'
+            WHERE rank NOT IN ('owner','member')""",
+        "DELETE FROM faction_invites WHERE user_id IN (SELECT user_id FROM faction_members) OR "
+        "NOT EXISTS(SELECT 1 FROM faction_members m WHERE m.user_id=inviter AND "
+        "m.faction_id=faction_invites.faction_id)",
+        "UPDATE factions SET name_key=char(0)||marker WHERE id NOT IN "
+        "(SELECT faction_id FROM faction_members)",
+        "INSERT OR REPLACE INTO faction_sync(faction_id,user_id) SELECT id,0 FROM factions "
+        "WHERE id NOT IN (SELECT faction_id FROM faction_members)",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

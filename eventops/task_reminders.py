@@ -120,9 +120,10 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
         self.add_item(discord.ui.Label(text="Адресаты ЛС", component=self.user))
 
     async def on_submit(self, interaction):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
         if self.wizard:
             self.wizard.check(interaction)
+        else:
+            require_organizer(self.bot, interaction, user_id=self.user_id)
         mode = self.mode.values[0]
         group = self.group_id
         if mode == "group":
@@ -147,6 +148,8 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
                 ):
                     raise UserError("Укажи закрытый канал организаторов для группы ADM.")
         await interaction.response.defer(ephemeral=True)
+        if self.wizard:
+            self.wizard.check(interaction)
         await save_schedule(
             self.bot.db,
             self.user_id,

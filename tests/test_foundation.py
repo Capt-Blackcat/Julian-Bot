@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -53,7 +54,7 @@ async def test_empty_install_side_boundaries_and_atomic_audit(tmp_path):
         await db.close()
 
 
-async def test_setup_checks_owner_revision_and_restart(tmp_path):
+async def test_setup_checks_actor_revision_and_restart(tmp_path):
     path = Path(tmp_path) / "julian.db"
     cfg = Config("fake", 7, 0, 0, ZoneInfo("UTC"), path)
     bot = EventBot(cfg)
@@ -64,21 +65,21 @@ async def test_setup_checks_owner_revision_and_restart(tmp_path):
         interaction = SimpleNamespace(
             guild=guild,
             guild_id=7,
-            user=SimpleNamespace(id=43),
+            user=Mock(spec=discord.Member, id=43, bot=False, roles=[]),
             response=SimpleNamespace(defer=AsyncMock()),
             edit_original_response=AsyncMock(),
         )
         view = SetupConfirmation(bot, 42, 0, {"timezone": "Berlin"})
         apply = view.children[0].callback
-        with pytest.raises(UserError, match="владельцу"):
+        with pytest.raises(UserError, match="собственную"):
             await apply(interaction)
         interaction.user.id = 42
         await apply(interaction)
         assert str(bot.config.timezone) == "Europe/Berlin"
         with pytest.raises(UserError, match="изменились"):
             await apply(interaction)
-        guild.owner_id = 43
-        with pytest.raises(UserError, match="владельцу"):
+        bot.config = replace(bot.config, setup_role_id=17)
+        with pytest.raises(UserError, match="Куратор"):
             await apply(interaction)
     finally:
         await bot.close()
@@ -129,9 +130,11 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         form.name_input._value = "Календарь команды"
         form.side._handle_submit(interaction, {"values": ["ADM"]}, {})
         guild.owner_id = 43
-        with pytest.raises(UserError, match="владельцу"):
+        bot.config = replace(bot.config, setup_role_id=17)
+        user.roles = []
+        with pytest.raises(UserError, match="Куратор"):
             await form.on_submit(interaction)
-        guild.owner_id = 42
+        user.roles = [discord.Object(id=17)]
         await form.on_submit(interaction)
         group = await bot.db.one("SELECT name,side FROM groups WHERE id=?", (wizard.group_id,))
         assert group == {"name": "Календарь команды", "side": "ADM"}

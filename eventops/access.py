@@ -66,32 +66,24 @@ def unsafe_permissions(permissions):
     return any(getattr(permissions, flag, False) is True for flag in flags)
 
 
-def staff_channel(guild, channel, organizer_role_id):
-    if not isinstance(channel, discord.TextChannel):
-        return False
-    if channel.permissions_for(guild.default_role).view_channel:
-        return False
-    for target, overwrite in channel.overwrites.items():
-        if overwrite.view_channel is not True:
-            continue
-        if isinstance(target, discord.Role):
-            if not (
-                target.id == organizer_role_id
-                or target.is_bot_managed()
-                and target.tags.bot_id == guild.me.id
-            ):
-                return False
-        elif isinstance(target, discord.Member):
-            if target.id != guild.me.id and not staff(guild, target, organizer_role_id):
-                return False
-        elif target.id != organizer_role_id and target.id != guild.me.id:
-            return False
-    for role in getattr(guild, "roles", ()):
-        if role.id in (guild.id, organizer_role_id) or role.permissions.administrator:
-            continue
-        if role.is_bot_managed() and role.tags.bot_id == guild.me.id:
-            continue
-        if channel.permissions_for(role).view_channel:
-            return False
-    perms = channel.permissions_for(guild.me)
-    return perms.view_channel and perms.send_messages and perms.embed_links
+def staff_channel(guild, channel, organizer_role_id=None):
+    """Discord's effective @everyone visibility includes category inheritance."""
+    return (
+        isinstance(channel, discord.TextChannel)
+        and not channel.permissions_for(guild.default_role).view_channel
+    )
+
+
+def can_setup(bot, member):
+    role_id = getattr(bot.config, "setup_role_id", None)
+    return (
+        isinstance(member, discord.Member)
+        and member.bot is not True
+        and (not role_id or any(role.id == role_id for role in member.roles))
+    )
+
+
+def require_setup(bot, interaction):
+    require_home(bot, interaction)
+    if not can_setup(bot, interaction.user):
+        raise UserError("Для настройки Julian нужна роль «Куратор бота».")

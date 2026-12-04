@@ -467,15 +467,30 @@ class Profiles:
         now = int(time.time()) if now is None else now
         day = datetime.fromtimestamp(now, self.timezone).date().isoformat()
         async with self.db.transaction() as conn:
+            if await fetch_one(
+                conn,
+                "SELECT 1 FROM kudos WHERE author_id=? AND user_id=? AND created>?",
+                (author, user_id, now - 3 * 86400),
+            ):
+                raise UserError("Одному участнику можно дарить звезду раз в 72 часа.")
+            if await fetch_one(
+                conn,
+                "SELECT 1 FROM kudos WHERE author_id=? AND created>? LIMIT 1 OFFSET 4",
+                (author, now - 86400),
+            ):
+                raise UserError("Вы уже подарили пять звёзд за последние 24 часа.")
             cur = await conn.execute(
-                "INSERT OR IGNORE INTO kudos(user_id,author_id,day,message,created) "
-                "VALUES(?,?,?,?,?)",
+                "INSERT INTO kudos(user_id,author_id,day,message,created) VALUES(?,?,?,?,?)",
                 (user_id, author, day, message, now),
             )
-            if not cur.rowcount:
-                raise UserError("Сегодня ты уже подарил звёздочку. Следующая доступна завтра.")
             await enqueue(
-                conn, f"star:{author}:{day}", "star", 0, user_id, message=message, actor=author
+                conn,
+                f"star:gift:{cur.lastrowid}",
+                "star",
+                0,
+                user_id,
+                message=message,
+                actor=author,
             )
 
     async def request(self, requester, owner, channel_id):

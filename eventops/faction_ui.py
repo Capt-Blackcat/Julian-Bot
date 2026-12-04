@@ -6,7 +6,7 @@ from discord import app_commands
 from .access import require_home
 from .community_ui import CommunityView, Form
 from .domain import UserError
-from .factions import RANKS, change, create
+from .factions import RIGHTS, change, create, save_template
 from .ui import escaped
 
 
@@ -23,20 +23,61 @@ class NewFaction(Form, title="Создать фракцию"):
     async def on_submit(self, interaction):
         await self.panel.check(interaction)
         require_home(self.panel.bot, interaction)
-        if not interaction.guild.me.guild_permissions.manage_roles:
-            raise UserError("Julian требуется право управления ролями.")
         await interaction.response.defer()
         await create(self.panel.bot.db, interaction.user.id, str(self.name_field), str(self.color))
         await self.panel.redraw(interaction)
+
+
+class TemplateForm(Form, title="Шаблон полномочий"):
+    def __init__(self, bot, actor, fid, template):
+        super().__init__()
+        self.bot, self.actor, self.fid = bot, actor, fid
+        self.template_id = (template or {}).get("id")
+        self.name_field = discord.ui.TextInput(
+            max_length=40, default=(template or {}).get("name"), placeholder="Например, координатор"
+        )
+        self.permissions = discord.ui.Select(
+            max_values=len(RIGHTS),
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=str(bit),
+                    default=bool((template or {}).get("flags", 0) & bit),
+                )
+                for bit, label in RIGHTS.items()
+            ],
+        )
+        self.add_item(discord.ui.Label(text="Название", component=self.name_field))
+        self.add_item(
+            discord.ui.Label(text="Что может участник с этим шаблоном?", component=self.permissions)
+        )
+
+    async def on_submit(self, interaction):
+        require_home(self.bot, interaction)
+        if self.actor != interaction.user.id:
+            raise UserError("Откройте собственную форму.")
+        await interaction.response.defer(ephemeral=True)
+        await save_template(
+            self.bot.db,
+            self.fid,
+            self.actor,
+            str(self.name_field),
+            sum(set(map(int, self.permissions.values))),
+            template_id=self.template_id,
+        )
+        await interaction.followup.send(
+            "Шаблон сохранён. Назначьте его через /фракция права.", ephemeral=True
+        )
 
 
 class FactionsPanel(CommunityView):
     async def render(self):
         uid = self.user_id
         rows = await self.bot.db.rows(
-            "SELECT f.id,f.name,f.role_id,m.rank FROM faction_members m "
+            "SELECT f.id,f.name,f.role_id,m.rank,t.name AS template FROM faction_members m "
+            "LEFT JOIN faction_templates t ON t.id=m.template_id "
             "JOIN factions f ON f.id=m.faction_id WHERE m.user_id=? UNION ALL "
-            "SELECT f.id,f.name,f.role_id,NULL FROM faction_invites i "
+            "SELECT f.id,f.name,f.role_id,NULL,NULL FROM faction_invites i "
             "JOIN factions f ON f.id=i.faction_id "
             "WHERE i.user_id=? ORDER BY name",
             (uid, uid),
@@ -45,16 +86,20 @@ class FactionsPanel(CommunityView):
         self.page = min(self.page, max(0, (len(rows) - 1) // 10))
         shown = rows[self.page * 10 : self.page * 10 + 10]
         embed = discord.Embed(
-            title="🏳️ Мои фракции",
+            title="🏳️ Моя фракция",
             colour=0x5865F2,
             description="Управление и список участников доступны через /фракция.",
         )
         for row in shown:
-            status = RANKS.get(row["rank"], "Приглашение")
+            status = (
+                ("Глава" if row["rank"] == "owner" else row["template"] or "Участник")
+                if row["rank"]
+                else "Приглашение"
+            )
             if row["rank"] and not row["role_id"]:
                 status += " · роль ожидает создания"
             embed.add_field(
-                name=f"#{row['id']} · {escaped(row['name'])}", value=status, inline=False
+                name=f"#{row['id']} · {escaped(row['name'])}", value=escaped(status), inline=False
             )
         if not shown:
             embed.description = "Здесь появятся приглашения. Также можно создать свою фракцию."
@@ -80,14 +125,15 @@ class FactionsPanel(CommunityView):
 
                 menu.callback = pick
                 self.add_item(menu)
-        button = discord.ui.Button(label="Создать фракцию", emoji="🏳️", row=2)
+        if not any(row["rank"] for row in rows):
+            button = discord.ui.Button(label="Создать фракцию", emoji="🏳️", row=2)
 
-        async def open_form(interaction):
-            await self.check(interaction)
-            await interaction.response.send_modal(NewFaction(self))
+            async def open_form(interaction):
+                await self.check(interaction)
+                await interaction.response.send_modal(NewFaction(self))
 
-        button.callback = open_form
-        self.add_item(button)
+            button.callback = open_form
+            self.add_item(button)
         if len(rows) > 10:
             for label, step in (("Назад", -1), ("Далее", 1)):
                 button = discord.ui.Button(
@@ -122,6 +168,7 @@ def install_factions(bot):
         messages = {
             "invite": "Приглашение доступно участнику в /фракция мои.",
             "rank": "Полномочия обновлены.",
+            "delete_template": "Шаблон удалён. Его полномочия сняты.",
             "color": "Новый цвет сохранён.",
             "remove": "Участник исключён.",
             "leave": "Вы вышли из фракции.",
@@ -133,14 +180,42 @@ def install_factions(bot):
     async def invite(interaction: discord.Interaction, фракция: int, участник: discord.Member):
         await apply(interaction, фракция, "invite", участник)
 
-    @group.command(name="права", description="Назначить полномочия участнику фракции")
-    @app_commands.choices(
-        уровень=[app_commands.Choice(name=v, value=k) for k, v in RANKS.items() if k != "owner"]
-    )
+    @group.command(name="права", description="Назначить один шаблон участнику или снять его")
     async def rank(
-        interaction: discord.Interaction, фракция: int, участник: discord.Member, уровень: str
+        interaction: discord.Interaction, фракция: int, участник: discord.Member, шаблон: int
     ):
-        await apply(interaction, фракция, "rank", участник, уровень)
+        await apply(interaction, фракция, "rank", участник, шаблон)
+
+    @group.command(name="шаблон", description="Создать или изменить шаблон прав своей фракции")
+    async def template(interaction: discord.Interaction, фракция: int, шаблон: int | None = None):
+        require_home(bot, interaction)
+        if not await bot.db.one(
+            "SELECT 1 FROM faction_members WHERE faction_id=? AND user_id=? AND rank='owner'",
+            (фракция, interaction.user.id),
+        ):
+            raise UserError("Редактор шаблонов доступен главе фракции.")
+        saved = (
+            await bot.db.one(
+                "SELECT * FROM faction_templates WHERE faction_id=? AND id=?", (фракция, шаблон)
+            )
+            if шаблон is not None
+            else None
+        )
+        if шаблон is not None and not saved:
+            raise UserError("Шаблон недоступен.")
+        await interaction.response.send_modal(
+            TemplateForm(bot, interaction.user.id, фракция, saved)
+        )
+
+    @group.command(
+        name="удалить_шаблон", description="Снять полномочия этого шаблона и удалить его"
+    )
+    async def delete_template(
+        interaction: discord.Interaction, фракция: int, шаблон: int, подтвердить: bool
+    ):
+        if not подтвердить:
+            raise UserError("Подтвердите удаление шаблона.")
+        await apply(interaction, фракция, "delete_template", value=шаблон)
 
     @group.command(name="цвет", description="Изменить цвет роли фракции")
     @app_commands.describe(цвет="Например, #3366CC или 3368652.")
@@ -182,12 +257,17 @@ def install_factions(bot):
         ):
             raise UserError("Состав доступен участникам фракции.")
         rows = await bot.db.rows(
-            "SELECT user_id,rank FROM faction_members WHERE faction_id=? "
+            "SELECT m.user_id,m.rank,t.name AS template FROM faction_members m "
+            "LEFT JOIN faction_templates t ON t.id=m.template_id WHERE m.faction_id=? "
             "ORDER BY user_id LIMIT 20 OFFSET ?",
             (фракция, (страница - 1) * 20),
         )
         await interaction.response.send_message(
-            "\n".join(f"<@{r['user_id']}> · {RANKS[r['rank']]}" for r in rows)
+            "\n".join(
+                f"<@{r['user_id']}> · "
+                + ("Глава" if r["rank"] == "owner" else escaped(r["template"] or "Участник"))
+                for r in rows
+            )
             or "Эта страница пуста.",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -207,12 +287,40 @@ def install_factions(bot):
             if str(current).casefold() in r["name"].casefold() or str(r["id"]) == str(current)
         ][:25]
 
-    for command in (invite, rank, color, remove, leave, transfer, roster):
+    async def templates(interaction, current):
+        if interaction.guild_id != bot.config.guild_id:
+            return []
+        rows = await bot.db.rows(
+            "SELECT t.id,t.name FROM faction_templates t JOIN faction_members m "
+            "ON m.faction_id=t.faction_id WHERE m.user_id=? AND m.faction_id=? ORDER BY t.name",
+            (interaction.user.id, getattr(interaction.namespace, "фракция", None)),
+        )
+        if interaction.command and interaction.command.qualified_name == rank.qualified_name:
+            rows.insert(0, {"id": 0, "name": "Без полномочий"})
+        return [
+            app_commands.Choice(name=r["name"], value=r["id"])
+            for r in rows
+            if str(current).casefold() in r["name"].casefold() or str(r["id"]) == str(current)
+        ]
+
+    for command in (rank, template, delete_template):
+        command.autocomplete("шаблон")(templates)
+    for command in (
+        invite,
+        rank,
+        color,
+        remove,
+        leave,
+        transfer,
+        roster,
+        template,
+        delete_template,
+    ):
         command.autocomplete("фракция")(mine)
         descriptions = {
             "фракция": "Выберите свою фракцию по названию.",
             "участник": "Участник сервера.",
-            "уровень": "Какие действия разрешить.",
+            "шаблон": "Выберите шаблон. В редакторе оставьте пустым для создания.",
             "страница": "Номер страницы списка.",
             "подтвердить": "Да — выполнить действие.",
         }

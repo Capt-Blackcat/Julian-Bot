@@ -10,13 +10,15 @@ import discord
 from .domain import UserError, clean_entry, fetch_one, group_key, record_change
 
 log = logging.getLogger(__name__)
-RANKS = {
-    "owner": "Основатель",
-    "leader": "Руководство",
-    "recruit": "Приём участников",
-    "remove": "Исключение участников",
-    "member": "Участник",
+INVITE, REMOVE, COLOR, ASSIGN, TRANSFER = 1, 2, 4, 8, 16
+RIGHTS = {
+    INVITE: "Приглашать",
+    REMOVE: "Исключать",
+    COLOR: "Менять цвет",
+    ASSIGN: "Назначать полномочия",
+    TRANSFER: "Передавать руководство",
 }
+ALL_RIGHTS = sum(RIGHTS)
 
 
 def parse_color(value):
@@ -40,10 +42,8 @@ async def create(db, actor, name, color):
     name = clean_entry(name, 60, "Фракция")
     color = parse_color(color)
     async with db.transaction() as conn:
-        if await fetch_one(
-            conn, "SELECT 1 FROM faction_members WHERE user_id=? AND rank='owner'", (actor,)
-        ):
-            raise UserError("Вы уже возглавляете фракцию.")
+        if await fetch_one(conn, "SELECT 1 FROM faction_members WHERE user_id=?", (actor,)):
+            raise UserError("Сначала выйдите из своей фракции.")
         if await fetch_one(conn, "SELECT 1 FROM factions WHERE name_key=?", (group_key(name),)):
             raise UserError("Это название фракции занято.")
         cur = await conn.execute(
@@ -51,27 +51,122 @@ async def create(db, actor, name, color):
             (name, group_key(name), color, "Julian-" + uuid4().hex),
         )
         fid = cur.lastrowid
-        await conn.execute("INSERT INTO faction_members VALUES(?,?,'owner')", (fid, actor))
+        await conn.execute(
+            "INSERT INTO faction_members(faction_id,user_id,rank) VALUES(?,?,'owner')", (fid, actor)
+        )
+        await conn.execute("DELETE FROM faction_invites WHERE user_id=?", (actor,))
         await queue(conn, fid)
         await queue(conn, fid, actor)
         await record_change(conn, actor, "create", "faction.create", "faction", fid, {"name": name})
         return fid
 
 
+async def membership(conn, uid):
+    return await fetch_one(
+        conn,
+        "SELECT m.*,coalesce(t.flags,0) flags FROM faction_members m LEFT JOIN faction_templates t "
+        "ON t.id=m.template_id AND t.faction_id=m.faction_id WHERE m.user_id=?",
+        (uid,),
+    )
+
+
+def allowed(member, permission):
+    return member and (member["rank"] == "owner" or member["flags"] & permission)
+
+
+async def save_template(db, fid, actor, name, flags, *, template_id=None):
+    name = clean_entry(name, 40, "Название шаблона")
+    if flags < 1 or flags & ~ALL_RIGHTS:
+        raise UserError("Выберите хотя бы одно доступное полномочие.")
+    async with db.transaction() as conn:
+        owner = await membership(conn, actor)
+        if not owner or owner["faction_id"] != fid or owner["rank"] != "owner":
+            raise UserError("Шаблоны создаёт и меняет глава фракции.")
+        rows = [
+            dict(r)
+            for r in await conn.execute_fetchall(
+                "SELECT id,name_key FROM faction_templates WHERE faction_id=?", (fid,)
+            )
+        ]
+        if any(r["name_key"] == group_key(name) and r["id"] != template_id for r in rows):
+            raise UserError("Шаблон с таким названием уже есть.")
+        if template_id is None:
+            if len(rows) >= 3:
+                raise UserError("Во фракции может быть до трёх шаблонов.")
+            cur = await conn.execute(
+                "INSERT INTO faction_templates(faction_id,name,name_key,flags) VALUES(?,?,?,?)",
+                (fid, name, group_key(name), flags),
+            )
+            template_id = cur.lastrowid
+        else:
+            cur = await conn.execute(
+                "UPDATE faction_templates SET name=?,name_key=?,flags=? "
+                "WHERE faction_id=? AND id=?",
+                (name, group_key(name), flags, fid, template_id),
+            )
+            if not cur.rowcount:
+                raise UserError("Шаблон недоступен.")
+        await clear_invalid_invites(conn, fid)
+        await record_change(
+            conn,
+            actor,
+            "edit",
+            "faction.template",
+            "faction",
+            fid,
+            {"template": template_id, "name": name, "flags": flags},
+        )
+        return template_id
+
+
+async def clear_invalid_invites(conn, fid):
+    await conn.execute(
+        "DELETE FROM faction_invites WHERE faction_id=? AND inviter NOT IN ("
+        "SELECT m.user_id FROM faction_members m LEFT JOIN faction_templates t "
+        "ON t.id=m.template_id WHERE m.faction_id=? AND (m.rank='owner' OR (t.flags & ?) != 0))",
+        (fid, fid, INVITE),
+    )
+
+
+async def leave_member(conn, fid, uid):
+    await conn.execute("DELETE FROM faction_members WHERE faction_id=? AND user_id=?", (fid, uid))
+    await queue(conn, fid, uid)
+    if not await fetch_one(conn, "SELECT 1 FROM faction_members WHERE faction_id=?", (fid,)):
+        # Keep the cleanup receipt until Discord removes the role; release the name immediately.
+        await conn.execute("DELETE FROM faction_invites WHERE faction_id=?", (fid,))
+        removed = await conn.execute(
+            "DELETE FROM factions WHERE id=? AND role_id IS NULL AND creating=0", (fid,)
+        )
+        if not removed.rowcount:
+            await conn.execute("UPDATE factions SET name_key=char(0)||marker WHERE id=?", (fid,))
+            await queue(conn, fid)
+
+
+async def member_departed(db, uid):
+    async with db.transaction() as conn:
+        await conn.execute("DELETE FROM faction_invites WHERE user_id=?", (uid,))
+        member = await membership(conn, uid)
+        if not member:
+            return
+        fid = member["faction_id"]
+        await leave_member(conn, fid, uid)
+        if member["rank"] == "owner":
+            await conn.execute(
+                "UPDATE faction_members SET rank='owner',template_id=NULL WHERE rowid=("
+                "SELECT m.rowid FROM faction_members m LEFT JOIN faction_templates t "
+                "ON m.template_id=t.id WHERE m.faction_id=? "
+                "ORDER BY ((coalesce(t.flags,0) & ?) != 0) DESC,m.rowid LIMIT 1)",
+                (fid, TRANSFER | ASSIGN),
+            )
+        await clear_invalid_invites(conn, fid)
+        await record_change(conn, uid, "edit", "faction.depart", "faction", fid, {})
+
+
 async def change(db, fid, actor, action, target=None, value=None):
     target = actor if target is None else target
     async with db.transaction() as conn:
-
-        async def rank(uid):
-            row = await fetch_one(
-                conn,
-                "SELECT rank FROM faction_members WHERE faction_id=? AND user_id=?",
-                (fid, uid),
-            )
-            return row["rank"] if row else None
-
-        current = await rank(actor)
-        other = await rank(target)
+        current = await membership(conn, actor)
+        other = await membership(conn, target)
         if action in ("accept", "decline"):
             invite = await fetch_one(
                 conn,
@@ -80,85 +175,97 @@ async def change(db, fid, actor, action, target=None, value=None):
             )
             if not invite or target != actor:
                 raise UserError("Приглашение недоступно.")
-            if action == "accept":
-                if await rank(invite["inviter"]) not in ("owner", "leader", "recruit"):
+            if action == "decline":
+                await conn.execute(
+                    "DELETE FROM faction_invites WHERE faction_id=? AND user_id=?", (fid, actor)
+                )
+            else:
+                inviter = await membership(conn, invite["inviter"])
+                if current:
+                    raise UserError("Сначала выйдите из своей фракции.")
+                if not inviter or inviter["faction_id"] != fid or not allowed(inviter, INVITE):
                     raise UserError("Пригласивший больше не может принимать участников.")
                 await conn.execute(
-                    "INSERT OR IGNORE INTO faction_members VALUES(?,?,'member')", (fid, actor)
+                    "INSERT INTO faction_members(faction_id,user_id,rank) VALUES(?,?,'member')",
+                    (fid, actor),
                 )
+                await conn.execute("DELETE FROM faction_invites WHERE user_id=?", (actor,))
                 await queue(conn, fid, actor)
-            await conn.execute(
-                "DELETE FROM faction_invites WHERE faction_id=? AND user_id=?", (fid, actor)
-            )
-        elif action == "invite" and current in ("owner", "leader", "recruit") and not other:
+        elif not current or current["faction_id"] != fid:
+            raise UserError("Управление доступно участникам этой фракции.")
+        elif action == "invite" and allowed(current, INVITE):
+            if other:
+                raise UserError("Этот участник уже состоит во фракции.")
             await conn.execute(
                 "INSERT INTO faction_invites VALUES(?,?,?) ON CONFLICT(faction_id,user_id) "
                 "DO UPDATE SET inviter=excluded.inviter",
                 (fid, target, actor),
             )
-        elif (
-            action == "rank"
-            and current in ("owner", "leader")
-            and other
-            and other != "owner"
-            and actor != target
-        ):
-            if value not in RANKS or value == "owner" or current == "leader" and other == "leader":
-                raise UserError("Нельзя изменить эти полномочия.")
-            await conn.execute(
-                "UPDATE faction_members SET rank=? WHERE faction_id=? AND user_id=?",
-                (value, fid, target),
-            )
-        elif action == "color" and current in ("owner", "leader"):
+        elif action == "color" and allowed(current, COLOR):
             await conn.execute("UPDATE factions SET color=? WHERE id=?", (parse_color(value), fid))
             await queue(conn, fid)
-        elif action == "transfer" and current == "owner" and other and target != actor:
-            await conn.execute(
-                "UPDATE faction_members SET rank='leader' WHERE faction_id=? AND user_id=?",
+        elif action == "delete_template" and current["rank"] == "owner":
+            cur = await conn.execute(
+                "DELETE FROM faction_templates WHERE faction_id=? AND id=?", (fid, value)
+            )
+            if not cur.rowcount:
+                raise UserError("Шаблон недоступен.")
+        elif action == "leave" and actor == target:
+            if current["rank"] == "owner" and await fetch_one(
+                conn,
+                "SELECT 1 FROM faction_members WHERE faction_id=? AND user_id!=?",
                 (fid, actor),
-            )
-            await conn.execute(
-                "UPDATE faction_members SET rank='owner' WHERE faction_id=? AND user_id=?",
-                (fid, target),
-            )
-        elif (action == "leave" and current and target == actor) or (
-            action == "remove"
-            and current in ("owner", "leader", "remove")
-            and other
-            and other != "owner"
-            and target != actor
-            and (
-                current == "owner"
-                or (other != "leader" and (current == "leader" or other == "member"))
-            )
-        ):
-            if (
-                current == "owner"
-                and action == "leave"
-                and await fetch_one(
-                    conn,
-                    "SELECT 1 FROM faction_members WHERE faction_id=? AND user_id!=?",
-                    (fid, actor),
-                )
             ):
                 raise UserError("Перед выходом передайте руководство другому участнику.")
+            await leave_member(conn, fid, actor)
+        elif not other or other["faction_id"] != fid or other["rank"] == "owner" or target == actor:
+            raise UserError("Выберите другого участника своей фракции.")
+        elif action == "transfer" and allowed(current, TRANSFER):
             await conn.execute(
-                "DELETE FROM faction_members WHERE faction_id=? AND user_id=?", (fid, target)
+                "UPDATE faction_members SET rank='member',template_id=NULL "
+                "WHERE faction_id=? AND rank='owner'",
+                (fid,),
             )
-            await queue(conn, fid, target)
-            if action == "leave" and current == "owner":
-                await conn.execute("DELETE FROM faction_invites WHERE faction_id=?", (fid,))
-                await queue(conn, fid)
+            await conn.execute(
+                "UPDATE faction_members SET rank='owner',template_id=NULL WHERE user_id=?",
+                (target,),
+            )
+        elif action == "rank" and allowed(current, ASSIGN):
+            template = (
+                await fetch_one(
+                    conn,
+                    "SELECT flags FROM faction_templates WHERE faction_id=? AND id=?",
+                    (fid, value),
+                )
+                if value
+                else None
+            )
+            if value and not template:
+                raise UserError("Шаблон недоступен.")
+            if current["rank"] != "owner" and (
+                other["flags"] & (ASSIGN | TRANSFER)
+                or ((template or {}).get("flags", 0) | other["flags"]) & ~current["flags"]
+            ):
+                raise UserError("Эти полномочия назначает глава фракции.")
+            await conn.execute(
+                "UPDATE faction_members SET template_id=? WHERE user_id=?", (value or None, target)
+            )
+        elif action == "remove" and allowed(current, REMOVE):
+            if (
+                current["rank"] != "owner"
+                and other["flags"]
+                and (
+                    not allowed(current, ASSIGN)
+                    or other["flags"] & (ASSIGN | TRANSFER)
+                    or other["flags"] & ~current["flags"]
+                )
+            ):
+                raise UserError("Этого участника может исключить глава фракции.")
+            await leave_member(conn, fid, target)
         else:
-            raise UserError("Проверьте свои полномочия и членство выбранного участника.")
-        if action in ("rank", "leave", "remove") and await rank(target) not in (
-            "owner",
-            "leader",
-            "recruit",
-        ):
-            await conn.execute(
-                "DELETE FROM faction_invites WHERE faction_id=? AND inviter=?", (fid, target)
-            )
+            raise UserError("У вас нет полномочий для этого действия.")
+        if action in ("rank", "leave", "remove", "transfer", "delete_template"):
+            await clear_invalid_invites(conn, fid)
         await record_change(
             conn,
             actor,
@@ -220,7 +327,14 @@ async def sync_one(bot, guild, row, uid):
     if not role:
         if uid or row["creating"] > time.time() - 300 and not row["role_id"]:
             raise UserError("Ожидается подтверждение создания роли.")
-        await db.write("UPDATE factions SET creating=unixepoch(),role_id=NULL WHERE id=?", (fid,))
+        async with db.transaction() as conn:
+            claim = await conn.execute(
+                "UPDATE factions SET creating=unixepoch(),role_id=NULL WHERE id=? "
+                "AND EXISTS(SELECT 1 FROM faction_members WHERE faction_id=?)",
+                (fid, fid),
+            )
+            if not claim.rowcount:
+                return
         try:
             role = await guild.create_role(
                 name=row["marker"],
@@ -248,6 +362,7 @@ async def sync_one(bot, guild, row, uid):
             guild.id,
             bot.config.organizer_role_id,
             bot.config.event_role_id,
+            getattr(bot.config, "setup_role_id", None),
             (settings or {}).get("restriction_role"),
         )
         or role.managed
