@@ -10,7 +10,7 @@ from uuid import uuid4
 import discord
 from discord import app_commands
 
-from .access import organizer, require_home, staff, staff_channel
+from .access import organizer, require_home, staff, staff_channel, verified_member
 from .domain import UserError, assignee_ids, group_key, record_change
 from .notifications import destination
 from .ui import SafeView, error_reply, escaped, matching_events, require_organizer, selected_channel
@@ -65,14 +65,6 @@ async def enqueue_delivery(db, operation, actor, targets):
             object_id,
             {"recipients": len(targets), "operation": operation},
         )
-
-
-async def verified_member(guild, user_id):
-    try:
-        member = await guild.fetch_member(user_id)
-    except discord.NotFound:
-        return None
-    return None if member.bot else member
 
 
 async def delivery_body(bot, guild, row):

@@ -21,11 +21,14 @@ from .domain import (
     task_stage,
 )
 from .notifications import (
+    EVENT_REMINDERS,
     REMINDER_OFFSETS,
     REMINDER_TYPES,
     TEXT_CHANNEL_TYPES,
+    delivery_select,
     destination,
     discord_event_url,
+    event_destination,
     event_offsets,
 )
 from .reminder_intervals import EXAMPLE, format_offsets
@@ -106,16 +109,28 @@ def require_organizer(bot, interaction, *, user_id=None):
         raise UserError("Это чужая форма. Открой свою.")
 
 
+def acknowledgement_lost(error):
+    return isinstance(error, discord.InteractionResponded) or (
+        isinstance(error, discord.HTTPException) and error.code in (40060, 10062)
+    )
+
+
 async def error_reply(interaction, error):
+    if acknowledgement_lost(error):
+        return
     if isinstance(error, UserError):
         message = str(error)
     else:
         log.error("Discord interaction failed", exc_info=(type(error), error, error.__traceback__))
-        message = "Упс, я споткнулся. Подробности в журнале бота или в /орг сервис статус."
-    if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
-    else:
-        await interaction.response.send_message(message, ephemeral=True)
+        message = "Действие не завершено. Подробности в журнале бота."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except (discord.HTTPException, discord.InteractionResponded) as exc:
+        if not acknowledgement_lost(exc):
+            raise
 
 
 def short(value):
@@ -1100,10 +1115,12 @@ class PublishConfirmation(SafeView):
         self.location = location
         self.cover = cover
         self.post = post
+        self.confirming_interaction = None
         self.used = False
 
     def render(self):
         channel_id, role_id = self.post
+        mention = f"с упоминанием <@&{role_id}>" if role_id else "без упоминания"
         venue = f"<#{self.voice_id}>" if self.voice_id else escaped(self.location)
         description = escaped(self.event["description"])
         return discord.Embed(
@@ -1113,8 +1130,7 @@ class PublishConfirmation(SafeView):
                 "Julian также отправит пост в указанный канал.\n\n"
                 f"**{escaped(self.event['title'])}** · <t:{self.scheduled_start}:F>\n"
                 f"Голосовой канал · {venue}\n"
-                f"Пост в <#{channel_id}> с упоминанием <@&{role_id}>."
-                + (f"\n\n{description}" if description else "")
+                f"Пост в <#{channel_id}> {mention}." + (f"\n\n{description}" if description else "")
             ),
             color=0xA878FF,
         )
@@ -1123,9 +1139,18 @@ class PublishConfirmation(SafeView):
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
         if self.used:
+            if self.confirming_interaction == interaction.id:
+                return
             raise UserError("Подтверждение уже обработано.")
+        self.confirming_interaction = interaction.id
         self.used = True
-        await interaction.response.defer()
+        try:
+            await interaction.response.defer()
+        except (discord.HTTPException, discord.InteractionResponded) as exc:
+            self.used = False
+            if acknowledgement_lost(exc):
+                return
+            raise
         try:
             channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
             from .settings import read_cover
@@ -1213,49 +1238,64 @@ class ReminderSettingsModal(discord.ui.Modal):
                 description=(
                     "Без выбора Julian возьмёт канал поста или его сохранённый канал."
                     if native
-                    else "В этот канал попадут названия и время."
+                    else "В общем канале для событий ADM видны только время и тип напоминания."
                 ),
             )
         )
-        if not native:
-            self.role = discord.ui.RoleSelect(
-                min_values=0,
-                required=False,
-                default_values=[
-                    discord.SelectDefaultValue(
-                        id=settings["role_id"], type=discord.SelectDefaultValueType.role
-                    )
-                ]
-                if settings["role_id"]
-                else [],
+        self.role = discord.ui.RoleSelect(
+            min_values=0,
+            required=False,
+            default_values=[
+                discord.SelectDefaultValue(
+                    id=settings["role_id"], type=discord.SelectDefaultValueType.role
+                )
+            ]
+            if settings["role_id"]
+            else [],
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Роль участников",
+                component=self.role,
+                description="Для событий Discord без выбора используется роль участия.",
             )
+        )
+        if kind in EVENT_REMINDERS:
+            self.delivery = delivery_select(settings.get("send_dm", False))
+            self.add_item(
+                discord.ui.Label(
+                    text="Доставка",
+                    component=self.delivery,
+                    description="ЛС о событии Discord получают записавшиеся с нужной ролью.",
+                )
+            )
+        if not native:
             self.user = discord.ui.UserSelect(
                 min_values=0,
                 required=False,
                 default_values=default_users([settings["user_id"]]) if settings["user_id"] else [],
             )
-            self.add_item(discord.ui.Label(text="Роль для упоминания", component=self.role))
             self.add_item(discord.ui.Label(text="Участник для упоминания", component=self.user))
 
     async def on_submit(self, interaction):
         require_organizer(self.bot, interaction, user_id=self.user_id)
         channel_id = selected_channel(self.channel)
         native = self.kind == "discord"
-        role_id = None if native or not self.role.values else self.role.values[0].id
+        role_id = self.role.values[0].id if self.role.values else None
         users = [] if native else selected_people(interaction, self.user.values)
+        audience = role_id or (self.bot.config.event_role_id if native else None)
+        if audience == interaction.guild_id:
+            raise UserError("Выберите отдельную роль участников.")
         if channel_id:
-            destination(
-                interaction.guild,
-                channel_id,
-                self.bot.config.event_role_id if native else role_id,
-                actor=interaction.user,
-            )
+            resolve = event_destination if self.kind in EVENT_REMINDERS else destination
+            resolve(interaction.guild, channel_id, audience, actor=interaction.user)
         await self.bot.notifier.configure(
             self.kind,
             list(map(int, self.offsets.values)),
             channel_id=channel_id,
             role_id=role_id,
             user_id=users[0] if users else None,
+            send_dm=self.kind in EVENT_REMINDERS and self.delivery.values == ["both"],
         )
         await interaction.response.send_message("Настройки напоминаний сохранены.", ephemeral=True)
 

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import discord
 
@@ -15,8 +16,10 @@ from .domain import (
     audit,
     changed_event_details,
     clean,
+    fetch_one,
     require_event,
 )
+from .publication import UnconfirmedPublication, link_receipt, reason, recover_receipt
 
 log = logging.getLogger(__name__)
 DISCORD_EVENT_TITLE_LIMIT = 100
@@ -81,6 +84,8 @@ class RoleSync:
         return role
 
     async def apply_user(self, guild, user_id):
+        if not self.bot.config.event_role_id:
+            return
         role = self.role(guild)
         now = int(time.time())
         wanted = await self.db.one(
@@ -281,7 +286,7 @@ class RoleSync:
             if not guild or guild.unavailable:
                 return False
             try:
-                role = self.role(guild)
+                role = self.role(guild) if self.bot.config.event_role_id else None
                 revision = self.revision
                 events = await guild.fetch_scheduled_events()
                 snapshots = []
@@ -297,9 +302,10 @@ class RoleSync:
                                 interests.append((event.id, user.id))
                 # Also find stale role holders after DB loss or events ending while offline.
                 holders = set()
-                async for member in guild.fetch_members(limit=None):
-                    if any(r.id == role.id for r in member.roles) and not member.bot:
-                        holders.add(member.id)
+                if role:
+                    async for member in guild.fetch_members(limit=None):
+                        if any(r.id == role.id for r in member.roles) and not member.bot:
+                            holders.add(member.id)
                 if revision != self.revision:
                     self.requested = True
                     return False
@@ -354,7 +360,11 @@ class RoleSync:
                 self.initialized = True
                 self.requested = False
                 failed = False
-                desired = {user for _, user in interests} - {row["user_id"] for row in blocked}
+                desired = (
+                    {user for _, user in interests} - {row["user_id"] for row in blocked}
+                    if role
+                    else set()
+                )
                 for user_id in holders ^ desired:
                     try:
                         granted = await self.apply_user(guild, user_id)
@@ -447,14 +457,13 @@ class RoleSync:
             if patch:
                 self.requested = True
 
-    def publication_options(self, event, location, actor, channel_id):
+    def publication_options(self, event, location, channel_id):
         if event["side"] != "MEM":
             raise UserError("Публикация в Discord доступна для событий групп MEM.")
         if channel_id is not None and location is not None:
             raise UserError("Выбери голосовой канал или внешнее место.")
         if location is not None:
             location = clean(location, 100, "Место или ссылка")
-        event_id = event["id"]
         replaced_id = event["discord_id"] if event["state"] == "canceled" else None
         if event["discord_id"] and replaced_id is None:
             raise UserError("Это событие уже связано с нативным событием Discord.")
@@ -484,12 +493,41 @@ class RoleSync:
             start_time=datetime.fromtimestamp(event["starts"], UTC),
             end_time=end_time,
             privacy_level=discord.PrivacyLevel.guild_only,
-            reason=f"Анонс события #{event_id}; организатор {actor}",
             **venue,
         )
         if event["description"]:
             options["description"] = event["description"]
         return guild, options, replaced_id
+
+    async def resolve_publication(self, event_id):
+        """Read a pending receipt under the publication lock, without creating an event."""
+        async with self.lock:
+            return await self.resolve_pending(event_id)
+
+    async def resolve_pending(self, event_id):
+        prior = await self.db.one(
+            "SELECT * FROM publication_requests WHERE event_id=?", (event_id,)
+        )
+        if prior is None:
+            return None
+        native_id = prior["native_id"]
+        if native_id is None:
+            if not prior["uncertain"]:
+                raise UserError("Публикация уже выполняется. Дождитесь результата.")
+            native_id = await recover_receipt(self.announcement_guild(), prior)
+        if native_id:
+            await self.db.write(
+                "UPDATE publication_requests SET native_id=? WHERE token=?",
+                (native_id, prior["token"]),
+            )
+            await link_receipt(self.db, prior | {"native_id": native_id})
+            self.requested = True
+            return native_id
+        await self.db.write(
+            "DELETE FROM publication_requests WHERE token=? AND native_id IS NULL",
+            (prior["token"],),
+        )
+        return None
 
     async def announce(
         self,
@@ -503,80 +541,76 @@ class RoleSync:
         expected=None,
         scheduled_start=None,
     ):
-        # Hold the gateway importer until the event and its announcement are linked.
         async with self.lock:
+            recovered = await self.resolve_pending(event_id)
+            if recovered is not None:
+                return recovered
             async with self.db.transaction() as conn:
                 event = await require_event(conn, event_id)
-            if expected and any(event[key] != value for key, value in expected.items()):
-                raise UserError("Событие изменилось. Проверь его и вызови команду ещё раз.")
-            schedule = event
-            if scheduled_start is not None:
-                schedule = event | {
-                    "starts": scheduled_start,
-                    "ends": scheduled_start + 1,
-                    "open_end": 1,
-                }
-            guild, options, replaced_id = self.publication_options(
-                schedule, location, actor, channel_id
-            )
+                if expected and any(event[key] != value for key, value in expected.items()):
+                    raise UserError("Событие изменилось. Проверьте карточку и повторите команду.")
+                schedule = (
+                    event
+                    if scheduled_start is None
+                    else event
+                    | {"starts": scheduled_start, "ends": scheduled_start + 1, "open_end": 1}
+                )
+                guild, options, replaced_id = self.publication_options(
+                    schedule, location, channel_id
+                )
+                token = uuid4().hex
+                claim = await conn.execute(
+                    "INSERT INTO publication_requests(event_id,token,actor,previous_id,"
+                    "title,starts,ends,open_end,channel_id,role_id) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(event_id) DO NOTHING",
+                    (
+                        event_id,
+                        token,
+                        actor,
+                        replaced_id,
+                        schedule["title"],
+                        schedule["starts"],
+                        schedule["ends"],
+                        schedule["open_end"],
+                        *(post or (None, None)),
+                    ),
+                )
+                if not claim.rowcount:
+                    raise UserError("Публикация уже выполняется. Дождитесь результата.")
+                request = await fetch_one(
+                    conn, "SELECT * FROM publication_requests WHERE token=?", (token,)
+                )
+            options["reason"] = reason(request)
             if image is not None:
                 options["image"] = image
             try:
                 native = await guild.create_scheduled_event(**options)
             except ValueError as exc:
+                await self.db.write("DELETE FROM publication_requests WHERE token=?", (token,))
                 if image is not None:
                     raise UserError("Для обложки нужен файл PNG, JPEG, GIF или WebP.") from exc
                 raise
             except discord.HTTPException as exc:
-                raise event_request_error(exc) from exc
-            try:
-                async with self.db.transaction() as conn:
-                    current = await require_event(conn, event_id)
-                    if current["discord_id"] != replaced_id or (
-                        replaced_id is not None and current["state"] != "canceled"
-                    ):
-                        raise UserError("Событие уже было анонсировано.")
-                    if replaced_id is not None:
-                        await conn.execute(
-                            "INSERT INTO superseded_events(discord_id) VALUES(?)", (replaced_id,)
-                        )
-                    state = "planning" if replaced_id is not None else current["state"]
-                    await conn.execute(
-                        "UPDATE events SET discord_id=?,state=?,starts=?,ends=?,open_end=? "
-                        "WHERE id=?",
-                        (
-                            native.id,
-                            state,
-                            schedule["starts"],
-                            schedule["ends"],
-                            schedule["open_end"],
-                            event_id,
-                        ),
+                if 400 <= exc.status < 500:
+                    await self.db.write("DELETE FROM publication_requests WHERE token=?", (token,))
+                else:
+                    await self.db.write(
+                        "UPDATE publication_requests SET uncertain=1 WHERE token=?", (token,)
                     )
-                    detail = {"id": native.id}
-                    if replaced_id is not None:
-                        detail["previous_discord_id"] = replaced_id
-                    await audit(conn, event_id, actor, "event.announce", detail)
-                    if post is not None:
-                        await conn.execute(
-                            "INSERT INTO event_announcements(native_id,event_id,channel_id,role_id)"
-                            " VALUES(?,?,?,?)",
-                            (native.id, event_id, *post),
-                        )
-                        await conn.execute(
-                            "INSERT INTO announcement_defaults(id,channel_id,role_id) "
-                            "VALUES(1,?,?) ON CONFLICT(id) DO NOTHING",
-                            post,
-                        )
-            except Exception:
-                # Compensate a failed local link so retrying cannot create an orphan duplicate.
-                try:
-                    await native.delete(reason="Не удалось сохранить привязку анонса")
-                except discord.HTTPException:
-                    log.exception("Unlinked native event %s must be removed manually", native.id)
-                raise
-            await self.bot.planner.sync_native(native_data(native))
+                raise event_request_error(exc) from exc
+            except (OSError, UnconfirmedPublication) as exc:
+                await self.db.write(
+                    "UPDATE publication_requests SET uncertain=1 WHERE token=?", (token,)
+                )
+                raise UserError(
+                    "Ответ Discord потерян. Повторите подтверждение для сверки публикации."
+                ) from exc
+            await self.db.write(
+                "UPDATE publication_requests SET native_id=? WHERE token=?", (native.id, token)
+            )
+            await link_receipt(self.db, request | {"native_id": native.id})
             self.requested = True
+            await self.bot.planner.sync_native(native_data(native))
             return native.id
 
     async def cancel_event(self, event_id, actor):

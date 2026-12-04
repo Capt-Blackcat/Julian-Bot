@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import discord
 import pytest
 
+from eventops.community_ui import CommunityButton
 from eventops.domain import UserError
 from eventops.notifications import Notifier, save_group_reminder
 from eventops.task_reminders import save_schedule
@@ -182,7 +183,98 @@ async def test_group_event_reminders_override_defaults_without_duplicates(notifi
     assert channels[12].send.await_args.kwargs["allowed_mentions"].to_dict()["roles"] == [7]
     adm = await planner.add_group("Закрытая группа", "ADM", actor=42)
     guild.default_role = SimpleNamespace(id=guild.id)
-    with pytest.raises(UserError, match="закрытый канал"):
-        await save_group_reminder(
-            notifier.db, guild, actor, 3, 6, adm["id"], "internal", channel_id=12, offsets=[60]
+    await save_group_reminder(
+        notifier.db, guild, actor, 3, 6, adm["id"], "internal", channel_id=12, offsets=[60]
+    )
+    await planner.create_event(
+        "Закрытая подготовка",
+        NOW + 3600,
+        None,
+        None,
+        42,
+        42,
+        group_id=adm["id"],
+        description="Только организаторам",
+    )
+    notifier.bot.config.organizer_role_id = 3
+    await notifier.process(now=NOW)
+    public = channels[12].send.await_args.args[0]
+    assert "Закрытая подготовка" not in public and str(NOW + 3600) in public
+    assert channels[12].send.await_count == 2
+
+
+@pytest.mark.parametrize("kind", ["internal", "discord"])
+async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
+    notifications, db, planner, kind
+):
+    notifier, channels = notifications
+    guild = notifier.guild()
+    audience = guild.get_role(7)
+    people = [guild.get_member(i) for i in (42, 43, 44)]
+    for member in people:
+        member.roles = [audience]
+        member.send = AsyncMock()
+    audience.members = people
+    # The gateway still has the old role for 43; the authoritative member no longer does.
+    current_43 = Mock(spec=discord.Member, id=43, bot=False, roles=[], send=AsyncMock())
+    guild.fetch_member = AsyncMock(
+        side_effect=lambda uid: current_43 if uid == 43 else guild.get_member(uid)
+    )
+    due = NOW + 3600
+    group = (await planner.group("Ивент"))["id"]
+    if kind == "discord":
+        eid = await planner.sync_native(
+            dict(id=991, title="Встреча", starts=due, ends=due + 300, status="scheduled")
         )
+        await db.write("INSERT INTO role_events VALUES(991,'scheduled',?)", (due + 300,))
+        for uid in (42, 43):
+            await db.write("INSERT INTO interests VALUES(991,?)", (uid,))
+    else:
+        eid = await planner.create_event(
+            "Встреча", due, None, "Ивент", 42, 42, description="Подготовка"
+        )
+    notifier.bot.config.event_role_id = None
+
+    async def rule(personal):
+        await save_group_reminder(
+            db,
+            guild,
+            people[0],
+            3,
+            None,
+            group,
+            kind,
+            channel_id=11,
+            offsets=[60, 30, 15],
+            role_id=7 if personal else None,
+            send_dm=personal,
+        )
+
+    await rule(False)
+    await notifier.process(now=NOW)
+    channels[11].send.assert_awaited_once()
+    assert not channels[11].send.await_args.kwargs["allowed_mentions"].to_dict().get("roles")
+    guild.fetch_member.assert_not_awaited()
+    for member in people:
+        member.send.assert_not_awaited()
+    await rule(True)
+    await notifier.process(now=due - 1800)
+    await notifier.process(now=due - 1800)
+    people[0].send.assert_awaited_once()
+    current_43.send.assert_not_awaited()
+    assert people[2].send.await_count == (0 if kind == "discord" else 1)
+    view = people[0].send.await_args.kwargs["view"]
+    assert view.children[0].custom_id == f"julian:community:mute_reminders:{eid}"
+    click = SimpleNamespace(
+        guild_id=None,
+        user=people[0],
+        client=notifier.bot,
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    await CommunityButton(view.children[0], "mute_reminders", eid).open_entry(click)
+    await Notifier(notifier.bot).process(now=due - 900)
+    people[0].send.assert_awaited_once()
+    assert channels[11].send.await_count == 3
+    assert people[2].send.await_count == (0 if kind == "discord" else 2)
+    if kind == "discord":
+        assert await db.one("SELECT 1 FROM interests WHERE event_id=991 AND user_id=42")

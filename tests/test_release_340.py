@@ -136,7 +136,7 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
     await db.write("INSERT INTO interests VALUES(700,43)")
     group_id = (await planner.event(event_id))["group_ids"]
     await db.write(
-        "INSERT INTO group_event_reminders VALUES(?,'discord',11,'[30, 1440]',NULL)",
+        "INSERT INTO group_event_reminders VALUES(?,'discord',11,'[30, 1440]',NULL,1)",
         (json.loads(group_id)[0],),
     )
     text_channel = Mock(spec=discord.TextChannel, type=discord.ChannelType.text, send=AsyncMock())
@@ -148,8 +148,15 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
         id=1,
         unavailable=False,
         me=object(),
+        get_member=lambda _: None,
         fetch_member=AsyncMock(
-            return_value=Mock(spec=discord.Member, id=43, bot=False, send=AsyncMock())
+            return_value=Mock(
+                spec=discord.Member,
+                id=43,
+                bot=False,
+                roles=[SimpleNamespace(id=6)],
+                send=AsyncMock(),
+            )
         ),
         get_channel=lambda _: text_channel,
         get_role=lambda _: role,
@@ -209,6 +216,9 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
         )
         await legacy.write("INSERT INTO events(id,title,open_end) VALUES(4,'Вечер',1)")
         await legacy.write("INSERT INTO event_groups VALUES(4,8)")
+        await legacy.write("INSERT INTO announcement_defaults VALUES(1,11,7)")
+        await legacy.write("INSERT INTO event_announcements VALUES(99,4,11,7,'failed',235,3)")
+        await legacy.write("INSERT INTO reminder_settings VALUES('discord',11,'[30]',7,NULL)")
         await legacy.write("INSERT INTO event_closures(event_id,frozen_at) VALUES(4,1)")
         await legacy.write("INSERT INTO group_event_reminders VALUES(8,'internal',11,'[60]',NULL)")
     finally:
@@ -220,7 +230,24 @@ async def test_upgrade_331_keeps_events_and_inherits_group_rules(tmp_path, monke
             "title": "Вечер",
             "reminder_offsets": None,
         }
-        assert await legacy.one("SELECT offsets FROM group_event_reminders") == {"offsets": "[60]"}
+        assert await legacy.one("SELECT offsets,send_dm FROM group_event_reminders") == {
+            "offsets": "[60]",
+            "send_dm": 0,
+        }
+        assert await legacy.one("SELECT role_id,send_dm FROM reminder_settings") == {
+            "role_id": 7,
+            "send_dm": 1,
+        }
+        assert await legacy.one("SELECT * FROM announcement_defaults") == {
+            "id": 1,
+            "channel_id": 11,
+            "role_id": 7,
+        }
+        assert await legacy.one("SELECT status,next_attempt,attempts FROM event_announcements") == {
+            "status": "failed",
+            "next_attempt": 235,
+            "attempts": 3,
+        }
         assert (
             len(
                 json.loads(
@@ -245,8 +272,15 @@ async def test_custom_discord_reminders_fall_back_to_current_subscriber_dm(db, p
     await db.write("INSERT INTO role_events VALUES(701,'scheduled',?)", (due + 300,))
     await planner.set_event_reminders(event_id, 42, [20, 10])
     await db.write("INSERT INTO interests VALUES(701,43)")
-    member = Mock(spec=discord.Member, bot=False, id=43, send=AsyncMock())
-    guild = SimpleNamespace(id=1, unavailable=False, fetch_member=AsyncMock(return_value=member))
+    member = Mock(
+        spec=discord.Member, bot=False, id=43, roles=[SimpleNamespace(id=6)], send=AsyncMock()
+    )
+    guild = SimpleNamespace(
+        id=1,
+        unavailable=False,
+        get_member=lambda _: None,
+        fetch_member=AsyncMock(return_value=member),
+    )
     notifier = Notifier(
         SimpleNamespace(
             db=db, config=SimpleNamespace(guild_id=1, event_role_id=6), get_guild=lambda _: guild

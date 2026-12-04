@@ -1141,6 +1141,14 @@ class Planner:
             if old and old["state"] in ("canceled", "done"):
                 # Terminal native events can still emit a delete after completion.
                 return old["id"]
+            if not old and await fetch_one(
+                conn,
+                "SELECT 1 FROM publication_requests WHERE native_id=? OR (native_id IS NULL "
+                "AND created>=unixepoch()-180 AND title=? AND starts=?)",
+                (native["id"], native["title"], native["starts"]),
+            ):
+                # Defer this import. Only the ID returned by Discord can bind a planner card.
+                return None
             stage = states[native["status"]]
             if (
                 old

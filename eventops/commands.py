@@ -8,7 +8,13 @@ from .community_commands import install_community_commands
 from .deliveries import install_delivery
 from .domain import TASK_STATES, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
-from .notifications import REMINDER_TYPES, destination, event_offsets, post_preferences
+from .notifications import (
+    REMINDER_TYPES,
+    destination,
+    discord_event_url,
+    event_offsets,
+    post_preferences,
+)
 from .reminder_intervals import format_offsets
 from .settings import install_setup
 from .ui import (
@@ -223,9 +229,27 @@ def install_commands(bot):
         пост_роль: discord.Role | None = None,
     ):
         await privileged(bot, interaction)
+        recovered = await bot.roles.resolve_publication(событие)
         entry = await bot.planner.event(событие)
         if not entry:
             raise UserError("Событие не найдено или архивировано.")
+        native_id = recovered or (entry["discord_id"] if entry["state"] != "canceled" else None)
+        if native_id:
+            post = await bot.db.one(
+                "SELECT channel_id FROM event_announcements WHERE native_id=?", (native_id,)
+            )
+            link = discord_event_url(interaction.guild_id, native_id)
+            text = f"Событие #{событие} уже опубликовано. {link}"
+            if post:
+                state = await bot.notifier.post_announcement(native_id)
+                if state == "sent":
+                    text += f"\nПост отправлен в <#{post['channel_id']}>."
+                elif state in ("sending", "pending"):
+                    text += f"\nПост в очереди для <#{post['channel_id']}>."
+                else:
+                    text += f"\nПроверьте доставку поста в <#{post['channel_id']}>."
+            await saved(interaction, text)
+            return
         voice_id = канал.id if канал else getattr(bot.config, "voice_channel_id", None)
         requested = parse_event_datetime(начало, bot.config.timezone) if начало else entry["starts"]
         scheduled = entry | {
@@ -233,14 +257,14 @@ def install_commands(bot):
             "ends": requested + 1 if requested else None,
             "open_end": 1,
         }
-        bot.roles.publication_options(scheduled, None, interaction.user.id, voice_id)
+        bot.roles.publication_options(scheduled, None, voice_id)
         post = await post_preferences(
             bot.db,
             channel_id=пост_канал.id if пост_канал else None,
             role_id=пост_роль.id if пост_роль else None,
         )
-        if None in post:
-            raise UserError("При первой публикации выбери пост_канал и пост_роль.")
+        if post[0] is None:
+            raise UserError("Выбери текстовый канал для поста в поле пост_канал.")
         destination(interaction.guild, *post, actor=interaction.user)
         view = PublishConfirmation(
             bot,
@@ -264,8 +288,8 @@ def install_commands(bot):
         channel_id, role_id = await post_preferences(
             bot.db, channel_id=канал.id if канал else None, role_id=роль.id if роль else None
         )
-        if channel_id is None or role_id is None:
-            raise UserError("Канал и роль поста можно задать здесь или при первом анонсе.")
+        if channel_id is None:
+            raise UserError("Выбери канал для поста здесь или при первом анонсе.")
         if канал or роль:
             destination(interaction.guild, channel_id, role_id, actor=interaction.user)
             await bot.db.write(
@@ -274,7 +298,8 @@ def install_commands(bot):
                 "role_id=excluded.role_id",
                 (channel_id, role_id),
             )
-        await saved(interaction, f"Пост-анонс в <#{channel_id}> с упоминанием <@&{role_id}>.")
+        mention = f"с упоминанием <@&{role_id}>" if role_id else "без упоминания"
+        await saved(interaction, f"Пост-анонс в <#{channel_id}> {mention}.")
 
     @event.command(name="удалить", description="Убрать неопубликованное событие в архив")
     async def delete_event(interaction: discord.Interaction, событие: int, подтвердить: bool):
@@ -401,13 +426,19 @@ def install_commands(bot):
                 continue
             intervals = format_offsets(settings["offsets"])
             channel = f"<#{settings['channel_id']}>" if settings["channel_id"] else "канал поста"
-            role_id = bot.config.event_role_id if kind == "discord" else settings["role_id"]
+            role_id = settings["role_id"] or (
+                bot.config.event_role_id if kind == "discord" else None
+            )
+            mode = "канал и ЛС" if settings["send_dm"] else "только канал"
             mentions = [f"<@&{role_id}>"] if role_id else []
             if settings["user_id"]:
                 mentions.append(f"<@{settings['user_id']}>")
             embed.add_field(
                 name=label,
-                value=f"{intervals} · {channel}\nУпоминания · {', '.join(mentions) or 'пусто'}",
+                value=(
+                    f"{intervals} · {channel} · {mode}\n"
+                    f"Упоминания · {', '.join(mentions) or 'пусто'}"
+                ),
                 inline=False,
             )
         await interaction.followup.send(embed=embed, ephemeral=True)

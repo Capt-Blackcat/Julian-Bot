@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "discord-event-ops"
-version = "3.5.0"
+version = "3.5.1"
 description = "Discord scheduled-event roles and private organizer workflow"
 requires-python = ">=3.12"
-dependencies = ["discord.py==2.7.1", "aiosqlite==0.22.1", "python-dotenv==1.2.2", "tzdata>=2025.1"]
+dependencies = ["discord.py==2.7.1", "aiohttp>=3.7.4,<4", "aiosqlite==0.22.1", "python-dotenv==1.2.2", "tzdata>=2025.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.12,<1"]

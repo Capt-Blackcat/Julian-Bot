@@ -333,7 +333,7 @@ class Community:
         )
 
     async def process_tasks(self, guild):
-        from .deliveries import verified_member
+        from .access import verified_member
         from .task_dm import task_link
 
         jobs = await self.db.rows(
@@ -493,7 +493,7 @@ class Community:
                 return "skipped"
             return await share_profile(self, channel, data["card"], requester=requester.id)
         if kind == "roll_call_dm":
-            from .deliveries import verified_member
+            from .access import verified_member
 
             member = await verified_member(guild, job["user_id"])
             if not member or not staff(guild, member, self.bot.config.organizer_role_id):
@@ -589,7 +589,7 @@ class Community:
             )
 
     async def feedback_moderator(self, guild, closure, custom):
-        from .deliveries import verified_member
+        from .access import verified_member
 
         picked = (custom or {}).get("approved_by") or closure.get("recorded_by") or guild.owner_id
         candidates = [picked, guild.owner_id]
@@ -796,7 +796,9 @@ class Community:
                 if k in fields
             )
             if data.get("reminders"):
-                offsets = await self.bot.notifier.subscription_offsets(event["discord_id"])
+                offsets = await self.bot.notifier.subscription_offsets(
+                    event["discord_id"], member=member
+                )
                 blurb = "Напоминания · " + (
                     "за " + format_offsets(offsets) if offsets else "нет предстоящих"
                 )
@@ -822,7 +824,9 @@ class Community:
                 data["blocked_until"] = current["blocked_until"]
                 blurb = "Роль участника временно недоступна.\n" + reputation_text(current)
             elif data["granted"]:
-                blurb = grant_notice(current, await self.bot.notifier.subscription_offsets(subject))
+                blurb = grant_notice(
+                    current, await self.bot.notifier.subscription_offsets(subject, member=member)
+                )
             else:
                 blurb = "Твоя запись учтена.\n" + reputation_text(current)
             view = entry_view(subject, ("mute_event", "Отключить напоминания"))

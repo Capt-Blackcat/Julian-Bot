@@ -301,7 +301,7 @@ class EditTask(discord.ui.Modal, title="Поля задачи"):
         self.add_item(self.people)
 
     async def on_submit(self, interaction):
-        from .deliveries import verified_member
+        from .access import verified_member
 
         task = await self.view.admin_check(interaction)
         guild = self.view.bot.get_guild(self.view.guild_id)

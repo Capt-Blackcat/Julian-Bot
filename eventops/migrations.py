@@ -203,6 +203,38 @@ MIGRATIONS = {
             user_id INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
             retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(faction_id,user_id))""",
     ),
+    30501: (
+        "ALTER TABLE announcement_defaults RENAME TO previous_announcement_defaults",
+        """CREATE TABLE announcement_defaults (
+            id INTEGER PRIMARY KEY CHECK(id=1), channel_id INTEGER NOT NULL, role_id INTEGER)""",
+        "INSERT INTO announcement_defaults SELECT id,channel_id,role_id "
+        "FROM previous_announcement_defaults",
+        "DROP TABLE previous_announcement_defaults",
+        "ALTER TABLE event_announcements RENAME TO previous_event_announcements",
+        """CREATE TABLE event_announcements (
+            native_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id),
+            channel_id INTEGER NOT NULL, role_id INTEGER, status TEXT NOT NULL DEFAULT 'pending',
+            next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)""",
+        "INSERT INTO event_announcements SELECT native_id,event_id,channel_id,role_id,"
+        "status,next_attempt,attempts FROM previous_event_announcements",
+        "DROP TABLE previous_event_announcements",
+        "ALTER TABLE reminder_settings ADD COLUMN send_dm INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(send_dm IN (0,1))",
+        "ALTER TABLE group_event_reminders ADD COLUMN send_dm INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(send_dm IN (0,1))",
+        "UPDATE reminder_settings SET send_dm=1 WHERE kind='discord'",
+        "UPDATE group_event_reminders SET send_dm=1 WHERE kind='discord'",
+        """CREATE TABLE muted_planner_reminders (
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, PRIMARY KEY(event_id,user_id))""",
+        """CREATE TABLE publication_requests (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id), token TEXT NOT NULL UNIQUE,
+            actor INTEGER NOT NULL, previous_id INTEGER, native_id INTEGER UNIQUE,
+            title TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL,
+            open_end INTEGER NOT NULL, channel_id INTEGER, role_id INTEGER,
+            created INTEGER NOT NULL DEFAULT(unixepoch()), uncertain INTEGER NOT NULL DEFAULT 0
+        )""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

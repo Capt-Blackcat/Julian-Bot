@@ -73,7 +73,7 @@ async def test_close_once_and_correct_an_excused_absence(db, planner):
     ]
     with closing(sqlite3.connect(db.path)) as separate:
         assert separate.execute("SELECT count(*) FROM attendance").fetchone()[0] == 6
-    assert len(await db.rows("PRAGMA database_list")) == 1
+    assert [row["name"] for row in await db.rows("PRAGMA database_list") if row["file"]] == ["main"]
 
 
 def person(user_id):
@@ -412,6 +412,7 @@ async def test_interest_dm_reports_actual_event_reminders(community_env):
     await bot.db.write("INSERT INTO role_events VALUES(810,'scheduled',?)", (start + 300,))
     await bot.db.write("INSERT INTO interests VALUES(810,?)", (member.id,))
     await bot.planner.set_event_reminders(event_id, owner.id, [45, 2880])
+    member.roles = [SimpleNamespace(id=bot.config.event_role_id)]
     job = {"kind": "interest_dm", "subject_id": 810}
     payload = {"granted": True, "blocked_until": None}
     await bot.community.send_dm(member, job, payload)

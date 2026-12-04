@@ -41,6 +41,7 @@ def task_ui(db, planner, eid):
         ),
     )
     interaction = SimpleNamespace(
+        id=9100,
         guild_id=1,
         guild=SimpleNamespace(
             id=1,
@@ -503,7 +504,10 @@ async def test_edit_calendar_event_from_its_prefilled_card(task_ui, planner, eid
     assert (await planner.event(eid))["title"] == "Новый турнир"
 
 
-async def test_publication_requires_confirmation_then_posts_and_remembers_settings(task_ui):
+@pytest.mark.parametrize("mention_role", [True, False])
+async def test_publication_requires_confirmation_then_posts_and_remembers_settings(
+    task_ui, mention_role
+):
     view, interaction, _, channel = task_ui
     bot = view.bot
     now = int(time.time())
@@ -536,7 +540,11 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
         spec=discord.Attachment, id=124, size=100, read=AsyncMock(return_value=b"GIF89atest")
     )
     options = dict(
-        событие=view.event_id, канал=voice, обложка=cover, пост_канал=channel, пост_роль=role
+        событие=view.event_id,
+        канал=voice,
+        обложка=cover,
+        пост_канал=channel,
+        пост_роль=role if mention_role else None,
     )
     await command.callback(interaction, **options)
     preview = interaction.followup.send.await_args.kwargs
@@ -548,15 +556,30 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
 
     await command.callback(interaction, **options)
     prompt = interaction.followup.send.await_args.kwargs["view"]
+    interaction.response.defer.side_effect = discord.HTTPException(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        {"code": 40060, "message": "Interaction has already been acknowledged."},
+    )
+    await prompt.confirm.callback(interaction)
+    cover.read.assert_not_awaited()
+    interaction.guild.create_scheduled_event.assert_not_awaited()
+    interaction.response.defer.side_effect = None
     await prompt.confirm.callback(interaction)
     cover.read.assert_awaited_once()
     interaction.guild.create_scheduled_event.assert_awaited_once()
     assert "https://discord.com/events/1/456" in channel.send.await_args.args[0]
-    assert channel.send.await_args.kwargs["allowed_mentions"].to_dict()["roles"] == [55]
+    mentions = channel.send.await_args.kwargs["allowed_mentions"].to_dict()
+    assert mentions.get("roles", []) == ([55] if mention_role else [])
+    channel.send.assert_awaited_once()
     assert await bot.db.one("SELECT channel_id,role_id FROM announcement_defaults") == {
         "channel_id": 123,
-        "role_id": 55,
+        "role_id": 55 if mention_role else None,
     }
+    await prompt.confirm.callback(interaction)
+    await command.callback(interaction, событие=view.event_id)
+    assert "уже опубликовано" in interaction.followup.send.await_args.args[0]
+    interaction.guild.create_scheduled_event.assert_awaited_once()
+    channel.send.assert_awaited_once()
     changed_role = Mock(spec=discord.Role, id=56, mention="<@&56>", mentionable=True)
     interaction.guild.get_role = {55: role, 56: changed_role}.get
     await group.get_command("настройки_поста").callback(interaction, роль=changed_role)
@@ -872,12 +895,13 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     await submit_fields(
         form,
         interaction,
-        [{"values": items} for items in (["1440", "15"], ["123"], ["55"], ["43"])],
+        [{"values": items} for items in (["1440", "15"], ["123"], ["55"], ["both"], ["43"])],
         channel=channel,
         people=(assignee,),
         role=role,
     )
     settings = await bot.notifier.settings("internal")
+    assert settings["send_dm"]
     assert settings["offsets"] == [15, 1440] and settings["channel_id"] == 123
     assert settings["role_id"] == 55 and settings["user_id"] == 43
     task_id = await planner.add_task(view.event_id, "Новая задача", None, None, None, 42)

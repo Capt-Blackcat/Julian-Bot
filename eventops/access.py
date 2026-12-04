@@ -5,6 +5,14 @@ import discord
 from .domain import UserError
 
 
+async def verified_member(guild, user_id):
+    try:
+        member = await guild.fetch_member(user_id)
+    except discord.NotFound:
+        return None
+    return None if member.bot else member
+
+
 def staff(guild, member, organizer_role_id):
     if not organizer_role_id:
         return member.id == guild.owner_id

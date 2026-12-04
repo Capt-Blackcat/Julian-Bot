@@ -10,8 +10,10 @@ from .community import Community
 from .community_ui import CommunityButton
 from .db import Database
 from .deliveries import process_delivery
-from .domain import Planner
+from .domain import Planner, UserError
+from .instance import acquire_instance
 from .notifications import Notifier
+from .publication import link_receipt, publication_trace
 from .recovery import prune_audit
 from .roles import RoleSync
 from .settings import load_settings
@@ -27,7 +29,12 @@ class EventBot(discord.Client):
         intents.guilds = True
         intents.members = True
         intents.guild_scheduled_events = True
-        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        super().__init__(
+            intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
+            http_trace=publication_trace(),
+        )
+        self.instance_lock = None
         self.config = config
         self.db = Database(config.database_path, guild_id=config.guild_id)
         self.planner = Planner(self.db)
@@ -40,7 +47,16 @@ class EventBot(discord.Client):
         install_commands(self)
 
     async def setup_hook(self):
+        self.instance_lock = acquire_instance(self.user.id, self.config.guild_id)
         await self.db.open()
+        await self.db.write("UPDATE publication_requests SET uncertain=1 WHERE native_id IS NULL")
+        for receipt in await self.db.rows(
+            "SELECT * FROM publication_requests WHERE native_id IS NOT NULL"
+        ):
+            try:
+                await link_receipt(self.db, receipt)
+            except UserError as exc:
+                log.warning("Publication receipt for event %s: %s", receipt["event_id"], exc)
         await load_settings(self)
         self.add_view(PublicPanel(self))
         self.add_dynamic_items(CommunityButton, OpenTask)
@@ -65,7 +81,12 @@ class EventBot(discord.Client):
                 except asyncio.CancelledError:
                     pass
         await self.db.close()
-        await super().close()
+        try:
+            await super().close()
+        finally:
+            if self.instance_lock is not None:
+                self.instance_lock.close()
+                self.instance_lock = None
 
     async def on_ready(self):
         log.info("Ready as %s; configured guild=%s", self.user, self.config.guild_id)
@@ -131,8 +152,6 @@ class EventBot(discord.Client):
         try:
             now = time.monotonic()
             await self.roles.start_due()
-            if not self.config.event_role_id:
-                return
             if self.roles.requested or now - self.last_reconcile >= self.config.reconcile_seconds:
                 await self.roles.reconcile()
                 self.last_reconcile = time.monotonic()

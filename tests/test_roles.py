@@ -7,8 +7,14 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from discord.http import HTTPClient, Route
 
+from eventops.db import Database
 from eventops.domain import Planner, UserError
+from eventops.instance import acquire_instance
+from eventops.publication import UnconfirmedPublication, publication_trace
 from eventops.roles import RoleSync
 
 
@@ -399,6 +405,167 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     with pytest.raises(UserError, match="уже связано"):
         await sync.announce(eid, "Discord voice", 42)
     guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_publication_claim_survives_concurrent_import_and_confirmation(db):
+    guild = Guild([])
+    writer = sync_for(db, guild)
+    native = NativeEvent(101)
+    native.name = "Встреча"
+    starts = int(native.start_time.timestamp())
+    eid = await writer.bot.planner.create_event(
+        native.name, starts, starts + 600, "Ивент", 42, 42, description="Подготовка"
+    )
+    task = await writer.bot.planner.add_task(eid, "Подготовить", 42, None, None, 42)
+    peer_db = Database(db.path)
+    await peer_db.open()
+    try:
+        peer = sync_for(peer_db, guild)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def create(**options):
+            entered.set()
+            await release.wait()
+            return native
+
+        guild.create_scheduled_event = AsyncMock(side_effect=create)
+        running = asyncio.create_task(writer.announce(eid, "Площадка", 42, post=(11, None)))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await peer.event_changed(native)
+            with pytest.raises(UserError, match="выполняется"):
+                await peer.announce(eid, "Площадка", 43)
+            assert await db.rows("SELECT id FROM events") == [{"id": eid}]
+        finally:
+            release.set()
+            assert await running == 101
+        lookalike = NativeEvent(102)
+        lookalike.name, lookalike.start_time = native.name, native.start_time
+        await peer.event_changed(lookalike)
+        await peer.event_changed(native)
+        assert [
+            r["discord_id"] for r in await db.rows("SELECT discord_id FROM events ORDER BY id")
+        ] == [101, 102]
+        assert (await writer.bot.planner.tasks(eid))[0]["id"] == task
+        assert await db.rows("SELECT event_id,channel_id,role_id FROM event_announcements") == [
+            {"event_id": eid, "channel_id": 11, "role_id": None}
+        ]
+        assert await db.rows("SELECT event_id FROM audit WHERE action='event.announce'") == [
+            {"event_id": eid}
+        ]
+        guild.create_scheduled_event.assert_awaited_once()
+    finally:
+        await peer_db.close()
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_exact_native_receipt_reconciles_only_untouched_import(db, edited):
+    native = NativeEvent(505)
+    guild = Guild([native])
+    sync = sync_for(db, guild)
+    starts = int(native.start_time.timestamp())
+    eid = await sync.bot.planner.create_event(
+        native.name, starts, starts + 600, "Ивент", 42, 42, description="Карточка"
+    )
+    # A previous importer wrote this independent row before the creation reply was linked.
+    await sync.event_changed(native)
+    imported = (await db.one("SELECT id FROM events WHERE discord_id=505"))["id"]
+    if edited:
+        await sync.bot.planner.add_task(imported, "Не потерять", 42, None, None, 42)
+    guild.create_scheduled_event = AsyncMock(return_value=native)
+    if edited:
+        for _ in range(2):
+            with pytest.raises(UserError, match="собственные данные"):
+                await sync.announce(eid, "Площадка", 42)
+        assert await sync.bot.planner.tasks(imported)
+        assert (await db.one("SELECT native_id FROM publication_requests"))["native_id"] == 505
+    else:
+        await sync.announce(eid, "Площадка", 42)
+        assert await db.rows("SELECT id FROM events WHERE archived=0") == [{"id": eid}]
+        assert (await db.one("SELECT archived,discord_id FROM events WHERE id=?", (imported,))) == {
+            "archived": 1,
+            "discord_id": None,
+        }
+        assert (await sync.bot.planner.event(eid))["discord_id"] == 505
+    guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_lost_create_reply_recovers_by_unique_audit_reason(db):
+    guild = Guild([])
+    guild.me.guild_permissions.view_audit_log = True
+    sync = sync_for(db, guild)
+    start = int(time.time()) + 600
+    eid = await sync.bot.planner.create_event(
+        "Встреча", start, start + 600, "Ивент", 42, 42, description="Подготовка"
+    )
+    guild.create_scheduled_event = AsyncMock(side_effect=TimeoutError())
+    with pytest.raises(UserError, match="Ответ Discord потерян"):
+        await sync.announce(eid, "Площадка", 42, post=(11, None))
+    audit_reason = guild.create_scheduled_event.await_args.kwargs["reason"]
+    native = NativeEvent(501)
+    guild.events = [native]
+
+    async def audit_logs(**kwargs):
+        assert kwargs["user"] is guild.me
+        yield SimpleNamespace(reason="другое событие", target=SimpleNamespace(id=777))
+        yield SimpleNamespace(reason=audit_reason, target=native)
+
+    guild.audit_logs = audit_logs
+    restarted = sync_for(db, guild)
+    assert await restarted.announce(eid, "Площадка", 42) == native.id
+    assert (await db.one("SELECT native_id FROM event_announcements"))["native_id"] == native.id
+    assert not await db.rows("SELECT * FROM publication_requests")
+    guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_discord_http_does_not_repeat_uncertain_event_creation(monkeypatch):
+    calls = []
+
+    async def user(request):
+        return web.json_response({"id": "1"})
+
+    async def create(request):
+        calls.append(request.method)
+        return web.json_response({"message": "Gateway failure"}, status=502)
+
+    app = web.Application()
+    app.router.add_get("/users/@me", user)
+    app.router.add_post("/guilds/1/scheduled-events", create)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(Route, "BASE", str(server.make_url("/")).rstrip("/"))
+        client = HTTPClient(asyncio.get_running_loop(), http_trace=publication_trace())
+        try:
+            await client.static_login("local-test")
+            with pytest.raises(UnconfirmedPublication):
+                await client.request(
+                    Route("POST", "/guilds/{guild_id}/scheduled-events", guild_id=1), json={}
+                )
+            assert calls == ["POST"]
+        finally:
+            await client.close()
+
+
+async def test_channel_only_reconciliation_without_managing_roles(db):
+    guild = Guild([NativeEvent(501, users=[42])])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    sync.bot.config.event_role_id = None
+    guild.fail_members = True
+    assert await sync.reconcile()
+    assert await db.rows("SELECT user_id FROM interests WHERE event_id=501") == [{"user_id": 42}]
+    assert await db.one("SELECT id FROM events WHERE discord_id=501")
+    assert member.calls == []
+
+
+def test_second_local_instance_blocked_until_first_closes(tmp_path):
+    lock = acquire_instance(10, 20, tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="уже запущен"):
+            acquire_instance(10, 20, tmp_path)
+        acquire_instance(10, 21, tmp_path).close()
+    finally:
+        lock.close()
+    acquire_instance(10, 20, tmp_path).close()
 
 
 async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(db):

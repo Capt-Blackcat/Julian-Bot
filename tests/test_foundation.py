@@ -154,5 +154,23 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
             await button.callback(interaction)
             form = interaction.response.send_modal.await_args.args[0]
             assert 0 < len(form.to_dict()["components"]) <= 5
+            if step == 4:
+                channel = Mock(spec=discord.TextChannel, id=55, type=discord.ChannelType.text)
+                channel.permissions_for.return_value = discord.Permissions(
+                    view_channel=True, send_messages=True
+                )
+                guild.me = object()
+                guild.get_channel = {55: channel}.get
+                form.channel._handle_submit(interaction, {"values": ["55"]}, {})
+                form.unit._handle_submit(interaction, {"values": ["мин"]}, {})
+                form.delivery._handle_submit(interaction, {"values": ["channel"]}, {})
+                form.intervals._value = "15"
+                await form.on_submit(interaction)
+                assert await bot.db.one(
+                    "SELECT channel_id,send_dm,role_id FROM group_event_reminders "
+                    "WHERE group_id=? AND kind='internal'",
+                    (wizard.group_id,),
+                ) == {"channel_id": 55, "send_dm": 0, "role_id": None}
+                assert "только канал" in (await wizard.render()).fields[0].value
     finally:
         await bot.close()

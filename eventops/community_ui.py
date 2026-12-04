@@ -776,6 +776,15 @@ class CommunityButton(
             return
         if interaction.guild_id is not None:
             raise UserError("Открой это сообщение в ЛС с Julian.")
+        if self.action == "mute_reminders":
+            await bot.db.write(
+                "INSERT OR IGNORE INTO muted_planner_reminders SELECT id,? FROM events WHERE id=?",
+                (interaction.user.id, self.subject),
+            )
+            await interaction.response.send_message(
+                "Личные напоминания об этом событии отключены.", ephemeral=True
+            )
+            return
         if self.action == "mute_event":
             await bot.db.write(
                 "INSERT OR IGNORE INTO muted_event_reminders SELECT event_id,user_id "

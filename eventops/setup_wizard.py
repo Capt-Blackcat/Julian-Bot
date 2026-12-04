@@ -11,6 +11,7 @@ from .notifications import (
     EVENT_REMINDERS,
     REMINDER_OFFSETS,
     REMINDER_TYPES,
+    delivery_select,
     destination,
     event_offsets,
     save_group_reminder,
@@ -158,9 +159,10 @@ class SetupWizard(SafeView):
                 "SELECT channel_id,role_id FROM announcement_defaults WHERE id=1"
             )
             if post:
+                mention = f"<@&{post['role_id']}>" if post["role_id"] else "без упоминания"
                 embed.add_field(
                     name="Пост по умолчанию",
-                    value=f"<#{post['channel_id']}> · <@&{post['role_id']}>",
+                    value=f"<#{post['channel_id']}> · {mention}",
                     inline=False,
                 )
             self.modal("Голосовой", VoiceForm, emoji="🔊")
@@ -247,8 +249,8 @@ class SetupWizard(SafeView):
                 )
         else:
             embed.description = (
-                "Выбери группу. Для её событий можно задать канал, интервалы и упоминание. "
-                "При совпадении каналов Julian объединяет напоминания. "
+                "Выберите группу и тип события. Укажите общий канал и интервалы. "
+                "Можно также включить личные напоминания участникам с выбранной ролью. "
                 "Интервалы можно изменить в карточке конкретного события."
             )
             if current:
@@ -260,7 +262,8 @@ class SetupWizard(SafeView):
                     offsets = format_offsets(json.loads(rule["offsets"]))
                     embed.add_field(
                         name=REMINDER_TYPES[rule["kind"]],
-                        value=f"<#{rule['channel_id']}> · {offsets}",
+                        value=f"<#{rule['channel_id']}> · {offsets} · "
+                        + ("канал и ЛС" if rule["send_dm"] else "только канал"),
                         inline=False,
                     )
                 if not schedules:
@@ -510,16 +513,16 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
             ),
         )
         self.role = self.field(
-            "Роль для упоминания", role_select((post or {}).get("role_id"), required=True)
+            "Кого упомянуть",
+            role_select((post or {}).get("role_id")),
+            "Оставьте пустым, чтобы отправлять пост без упоминания.",
         )
 
     async def on_submit(self, interaction):
         wizard = self.wizard
         wizard.check(interaction)
         channel = selected_channel(self.channel)
-        if not self.role.values:
-            raise UserError("Выбери роль для анонса.")
-        role = self.role.values[0].id
+        role = self.role.values[0].id if self.role.values else None
         destination(interaction.guild, channel, role, actor=interaction.user)
         await interaction.response.defer()
         async with wizard.bot.db.transaction() as conn:
@@ -595,6 +598,11 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             ),
             "В этом канале появятся сообщения о событиях выбранной группы.",
         )
+        self.delivery = self.field(
+            "Доставка",
+            delivery_select(saved.get("send_dm", False)),
+            "В общем канале для событий ADM отображается только тип напоминания и время.",
+        )
         self.unit = self.field("Единица для чисел без подписи", interval_unit())
         self.intervals = self.field(
             "За сколько напоминать",
@@ -608,9 +616,13 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             "Можно перечислить несколько значений через запятую.",
         )
         self.role = self.field(
-            "Роль для упоминания",
+            "Роль участников",
             role_select(saved.get("role_id")),
-            "Для старта Discord Julian использует настроенную роль участия.",
+            (
+                "Для ЛС нужны запись на событие и эта роль. Пусто — роль участия Julian."
+                if kind == "discord"
+                else "Для события только в календаре Julian личное напоминание получит эта роль."
+            ),
         )
 
     async def on_submit(self, interaction):
@@ -630,5 +642,6 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             channel_id=channel,
             offsets=event_offsets(str(self.intervals), self.unit.values[0]) or (),
             role_id=self.role.values[0].id if self.role.values else None,
+            send_dm=self.delivery.values == ["both"],
         )
         await wizard.redraw(interaction)
