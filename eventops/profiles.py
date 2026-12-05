@@ -4,6 +4,9 @@ import time
 from datetime import datetime
 from unicodedata import category
 
+import discord
+import emoji as emoji_data
+
 from .attendance import DAY
 from .community_db import enqueue
 from .domain import (
@@ -30,29 +33,80 @@ DEAD_WARNING = "Погибшего персонажа нельзя воскре�
 ACHIEVEMENT_LIMIT = 60
 KUDOS_LIMIT = 120
 CUSTOM_EMOJI = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:(\d{15,22})>")
+EMOJI_CDN = re.compile(
+    r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/emojis/"
+    r"(\d{15,22})\.(?:png|webp|gif|jpg|jpeg|avif)(?:\?[^\s]*)?"
+)
+EMOJI_NAME = re.compile(r":([a-zA-Z0-9_+\-]+):")
+UNICODE_LINK = re.compile(r"\[([^\[\]]+)\]\(https://discord\.com/assets/[^()\s]+\)")
 
 
-def checked_emoji(emoji, guild):
-    emoji = emoji.strip()
-    custom = CUSTOM_EMOJI.fullmatch(emoji)
-    if custom:
-        match = next((item for item in guild.emojis if item.id == int(custom[1])), None)
-        if match and match.available:
-            return str(match)
-    elif (
-        1 <= len(emoji) <= 16
-        and any(category(ch) == "So" or ch == "\u20e3" for ch in emoji)
-        and all(
-            category(ch) in {"So", "Sk", "Mn", "Me"}
-            or ch == "\u200d"
-            or ("\U000e0020" <= ch <= "\U000e007f")
-            or (emoji.endswith("\u20e3") and ch in "0123456789#*")
-            for ch in emoji
+def unicode_emoji(value):
+    # Keep the previously accepted symbols and add proper Unicode emoji sequences.
+    return 0 < len(value) <= 64 and (
+        emoji_data.purely_emoji(value)
+        or (
+            any(category(ch) == "So" or ch == "\u20e3" for ch in value)
+            and all(
+                category(ch) in {"So", "Sk", "Mn", "Me"}
+                or ch == "\u200d"
+                or ("\U000e0020" <= ch <= "\U000e007f")
+                or (value.endswith("\u20e3") and ch in "0123456789#*")
+                for ch in value
+            )
         )
-    ):
-        return emoji
-    raise UserError("Выбери эмодзи Unicode или эмодзи с этого сервера.")
+    )
 
+
+async def checked_emoji(emoji, guild, bot):
+    value = emoji.strip()
+    if value.startswith("\\<"):
+        value = value[1:]
+    link = UNICODE_LINK.fullmatch(value)
+    if link:
+        value = link[1]
+    if unicode_emoji(value):
+        return value
+
+    custom = CUSTOM_EMOJI.fullmatch(value) or EMOJI_CDN.fullmatch(value)
+    shortcode = EMOJI_NAME.fullmatch(value)
+    emoji_id = int(custom[1]) if custom else None
+    name = shortcode[1].casefold() if shortcode else None
+    if name:
+        converted = emoji_data.emojize(f":{name}:", language="alias")
+        if unicode_emoji(converted):
+            return converted
+
+    if emoji_id is not None or name:
+
+        def matches(item):
+            return item.id == emoji_id if emoji_id is not None else item.name.casefold() == name
+
+        local = next((item for item in guild.emojis if matches(item)), None)
+        if local is not None:
+            if local.available:
+                return str(local)
+            raise UserError("Этот эмодзи сервера сейчас недоступен.")
+        # Only query the bot's own application, never other guilds or arbitrary URLs.
+        try:
+            if emoji_id is not None:
+                application = await bot.fetch_application_emoji(emoji_id)
+            else:
+                application = next(
+                    (item for item in await bot.fetch_application_emojis() if matches(item)),
+                    None,
+                )
+        except discord.NotFound:
+            application = None
+        except discord.HTTPException:
+            raise UserError("Не удалось проверить эмодзи приложения. Попробуй ещё раз.") from None
+        if application is not None:
+            return str(application)
+        raise UserError(
+            "Эмодзи не найден на этом сервере или в Julian. Чужие серверные эмодзи запрещены."
+        )
+
+    raise UserError("Вставь эмодзи, например 🔥, :fire: или <:name:123456789012345678>.")
 
 STAT_EVENTS = """
 WITH activity(event_id,kind) AS (

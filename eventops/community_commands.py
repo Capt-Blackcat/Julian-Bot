@@ -265,12 +265,12 @@ def install_community_commands(bot, org, event, service):
     async def character(
         interaction: discord.Interaction,
         имя: app_commands.Range[str, 1, NAME_LIMIT],
-        тотем: app_commands.Range[str, 1, 64],
+        тотем: app_commands.Range[str, 1, 256],
         слово: app_commands.Range[str, 0, STORY_LIMIT] = "",
     ):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        emoji = checked_emoji(тотем, interaction.guild)
+        emoji = await checked_emoji(тотем, interaction.guild, bot)
         await bot.community.profiles.character(interaction.user.id, имя, emoji, слово)
         await interaction.followup.send("Персонаж в профиле.", ephemeral=True)
 
@@ -293,7 +293,7 @@ def install_community_commands(bot, org, event, service):
     ):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        emoji = checked_emoji(тотем, interaction.guild)
+        emoji = await checked_emoji(тотем, interaction.guild, bot)
         await bot.community.profiles.character(
             interaction.user.id, имя, emoji, слово, edit=персонаж
         )
@@ -366,12 +366,12 @@ def install_community_commands(bot, org, event, service):
     async def new_achievement(
         interaction: discord.Interaction,
         название: app_commands.Range[str, 1, ACHIEVEMENT_LIMIT],
-        эмодзи: app_commands.Range[str, 1, 64],
+        эмодзи: app_commands.Range[str, 1, 256],
     ):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        icon = checked_emoji(эмодзи, interaction.guild)
+        icon = await checked_emoji(эмодзи, interaction.guild, bot)
         await bot.community.profiles.achievement(название, icon, interaction.user.id)
         await interaction.followup.send(
             "Ачивка готова. Выдай её через /с ачивка выдать.", ephemeral=True

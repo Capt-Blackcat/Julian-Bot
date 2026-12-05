@@ -444,7 +444,7 @@ class CharacterEditor(Form, title="Персонаж"):
         self.card, self.previous = card, previous
         for key, label, limit, example in (
             ("name", "Имя", 50, "Имя персонажа"),
-            ("emoji", "Тотем", 64, "Например, 🦊"),
+            ("emoji", "Тотем", 256, "Например, 🦊 или :fox:"),
             ("story", "Слово", 350, "Что рассказать о персонаже?"),
             ("quote", "Цитата", 240, "Фраза персонажа после события"),
         ):
@@ -478,10 +478,12 @@ class CharacterEditor(Form, title="Персонаж"):
         await card.check(interaction)
         if card.snapshot["user_id"] != interaction.user.id:
             raise UserError("Открой свой профиль.")
-        emoji = checked_emoji(
-            str(self.emoji_input), interaction.guild or card.bot.get_guild(card.bot.config.guild_id)
-        )
         await interaction.response.defer()
+        emoji = await checked_emoji(
+            str(self.emoji_input),
+            interaction.guild or card.bot.get_guild(card.bot.config.guild_id),
+            card.bot,
+        )
         await card.bot.community.profiles.character(
             card.user_id,
             str(self.name_input),

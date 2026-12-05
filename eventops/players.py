@@ -108,7 +108,7 @@ def install_player_panel(bot, org):
             await profiles.character(
                 участник.id,
                 новое_имя or имя,
-                checked_emoji(тотем, interaction.guild),
+                await checked_emoji(тотем, interaction.guild, bot),
                 слово,
                 edit=имя if действие == "изменить" else None,
                 actor=interaction.user.id,
@@ -144,7 +144,7 @@ def install_player_panel(bot, org):
                 raise UserError("Ачивка недоступна.")
             await p.achievement(
                 название or old["name"],
-                checked_emoji(эмодзи, interaction.guild) if эмодзи else old["emoji"],
+                await checked_emoji(эмодзи, interaction.guild, bot) if эмодзи else old["emoji"],
                 interaction.user.id,
                 achievement_id=ачивка,
                 archived=действие == "архивировать",
@@ -198,7 +198,7 @@ def install_player_panel(bot, org):
             if not name:
                 raise UserError("Укажи название типа вклада.")
             icon = (
-                checked_emoji(эмодзи, interaction.guild)
+                await checked_emoji(эмодзи, interaction.guild, bot)
                 if эмодзи
                 else (before or {}).get("emoji", "")
             )

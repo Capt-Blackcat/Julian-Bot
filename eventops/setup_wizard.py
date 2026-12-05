@@ -417,7 +417,9 @@ class ContributionForm(WizardForm, title="Новый вид вклада"):
         )
         self.emoji = self.field(
             "Значок",
-            discord.ui.TextInput(placeholder="Например, 🎤", required=False, max_length=64),
+            discord.ui.TextInput(
+                placeholder="Например, 🎤 или :microphone:", required=False, max_length=256
+            ),
         )
 
     async def on_submit(self, interaction):
@@ -425,8 +427,12 @@ class ContributionForm(WizardForm, title="Новый вид вклада"):
 
         wizard = self.wizard
         wizard.check(interaction)
-        icon = checked_emoji(str(self.emoji), interaction.guild) if str(self.emoji).strip() else ""
         await self.defer_checked(interaction, ephemeral=True)
+        icon = (
+            await checked_emoji(str(self.emoji), interaction.guild, wizard.bot)
+            if str(self.emoji).strip()
+            else ""
+        )
         await wizard.bot.community.profiles.set_contribution_type(
             str(self.name), icon, wizard.user_id
         )
