@@ -350,7 +350,7 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     )
     member.roles = [SimpleNamespace(id=3)]
     member.guild_permissions = discord.Permissions(administrator=True)
-    command = tree.get_command("орг").get_command("сервис").get_command("правка_статы")
+    command = tree.get_command("с").get_command("сервис").get_command("правка_статы")
     with pytest.raises(UserError, match="только владельцу"):
         await command.callback(interaction, eid, member, "player", True, "Проверка")
     panel = ReputationView(bot, member.id, owner.id)
@@ -456,7 +456,7 @@ async def test_custom_rubric_is_frozen_for_open_discussions(community_env, eid, 
 
 async def test_custom_dm_broadcast_checks_current_roles_before_sending(community_env):
     bot, guild, owner, member, other, *_ = community_env
-    group = discord.app_commands.Group(name="орг", description="Управление")
+    group = discord.app_commands.Group(name="с", description="Управление")
     install_delivery(bot, group)
     callback = group.get_command("рассылка").callback
     interaction = SimpleNamespace(

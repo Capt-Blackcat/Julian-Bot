@@ -304,9 +304,7 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
 
 
 def install_feedback_setup(bot, org):
-    @org.command(
-        name="отзывы", description="Настроить обсуждение и рассылку форм после сверки явки"
-    )
+    @org.command(name="отзывы", description="Отзывы после явки")
     async def configure(
         interaction: discord.Interaction,
         событие: int,

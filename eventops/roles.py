@@ -205,7 +205,7 @@ class RoleSync:
             (event_id,),
         )
         if closure and closure["recorded_at"] is not None:
-            raise UserError("Явка уже записана. Для правок открой /орг репутация список.")
+            raise UserError("Явка уже записана. Для правок открой /с репутация список.")
         if not event["discord_id"] or event["state"] == "done":
             event["unconfirmed_finish"] = bool(
                 event["discord_id"] and (not closure or closure["closed_at"] is None)
@@ -240,7 +240,7 @@ class RoleSync:
         async with self.lock:
             event, candidates, native = await self.completion_plan(event_id)
             if candidates != set(expected):
-                raise UserError("Список записи изменился. Открой /орг событие завершить ещё раз.")
+                raise UserError("Список записи изменился. Открой /с событие завершить ещё раз.")
             absent = set(absent)
             if not absent <= candidates or not set(excused) <= candidates or set(excused) & absent:
                 raise UserError("В списке отсутствующих есть участник вне списка записи.")
@@ -475,7 +475,7 @@ class RoleSync:
             raise UserError("Для анонса начало должно быть в будущем.")
         title = clean(event["title"], DISCORD_EVENT_TITLE_LIMIT, "Название события Discord")
         if channel_id is None and location is None:
-            raise UserError("В /орг событие анонсировать выбери голосовой канал.")
+            raise UserError("В /с событие анонсировать выбери голосовой канал.")
         end = None if event["open_end"] else event["ends"]
         if location is not None and end is None:
             raise UserError("У внешнего события должно быть окончание. Укажи его в событии.")

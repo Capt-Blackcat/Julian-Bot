@@ -116,7 +116,7 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         edit_original_response=AsyncMock(),
     )
     try:
-        command = bot.tree.get_command("орг").get_command("джул")
+        command = bot.tree.get_command("с").get_command("джул")
         await command.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
         wizard = reply["view"]

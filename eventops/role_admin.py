@@ -101,7 +101,7 @@ class ConfirmRole(SafeView):
 
 
 def install_roles(bot, org):
-    @org.command(name="роль", description="Управлять разрешёнными безопасными ролями")
+    @org.command(name="роль", description="Управление ролями")
     async def role(
         interaction: discord.Interaction,
         действие: Literal["разрешить", "запретить", "выдать", "снять"],

@@ -855,7 +855,7 @@ class EventActions(SafeView):
             title=f"Событие #{self.event_id} · {event['title']}"[:256],
             description=f"**{EVENT_STATES[event['state']]}**\n"
             f"Ведут событие · {display_people(event, limit=8)}\n"
-            f"Явка · /орг событие завершить событие:{self.event_id}",
+            f"Явка · /с событие завершить событие:{self.event_id}",
             color=0xA878FF,
         )
         self.clear_items()
@@ -1368,7 +1368,7 @@ class PublicPanel(discord.ui.View):
             "SELECT 1 FROM panels WHERE message_id=?", (interaction.message.id,)
         )
         if not row:
-            raise UserError("Плашка удалена из списка. Вызови /орг календарь.")
+            raise UserError("Плашка удалена из списка. Вызови /с календарь.")
         await send_month(self.bot, interaction)
 
     async def on_error(self, interaction, error, item):

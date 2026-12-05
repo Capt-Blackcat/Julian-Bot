@@ -1,4 +1,4 @@
-"""Первоначальная настройка из одного сообщения /орг джул."""
+"""Первоначальная настройка из одного сообщения /с джул."""
 
 import json
 
@@ -75,7 +75,7 @@ class SetupWizard(SafeView):
     def check(self, interaction):
         require_setup(self.bot, interaction)
         if interaction.user.id != self.user_id:
-            raise UserError("Открой свой мастер через /орг джул.")
+            raise UserError("Открой свой мастер через /с джул.")
 
     async def interaction_check(self, interaction):
         try:
@@ -138,7 +138,7 @@ class SetupWizard(SafeView):
             embed.description = (
                 "**Куратор бота** открывает мастер. Без выбранной роли мастер доступен всем.\n"
                 "**Организатор** открывает остальные рабочие команды. "
-                "В интеграциях Discord разреши /орг этой роли.\n"
+                "В интеграциях Discord разреши /с этой роли.\n"
                 "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
                 "Роль снимается, когда открытых записей больше нет.\n"
                 "**Ограничение** Julian выдаёт на время активной санкции за неявки, "
@@ -431,7 +431,7 @@ class ContributionForm(WizardForm, title="Новый вид вклада"):
             str(self.name), icon, wizard.user_id
         )
         await interaction.followup.send(
-            "Вид вклада добавлен. Выбери его в /орг событие вклад.", ephemeral=True
+            "Вид вклада добавлен. Выбери его в /с событие вклад.", ephemeral=True
         )
 
 

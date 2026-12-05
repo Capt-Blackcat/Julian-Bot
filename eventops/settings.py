@@ -114,7 +114,7 @@ async def save_settings(bot, guild, actor, revision, updates):
     async with bot.db.transaction() as conn:
         current = dict((await conn.execute_fetchall("SELECT * FROM instance WHERE id=1"))[0])
         if current["revision"] != revision:
-            raise UserError("Настройки изменились. Открой /орг джул ещё раз.")
+            raise UserError("Настройки изменились. Открой /с джул ещё раз.")
         effective = current | updates
         effective["organizer_role_id"] = (
             effective["organizer_role_id"] or bot.config.organizer_role_id
@@ -187,7 +187,7 @@ class SetupConfirmation(SafeView):
 
 
 def install_setup(bot, org):
-    @org.command(name="джул", description="Открыть мастер настройки Julian")
+    @org.command(name="джул", description="Мастер настройки Julian")
     async def setup(
         interaction: discord.Interaction,
         организаторы: discord.Role | None = None,

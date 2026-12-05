@@ -188,7 +188,7 @@ async def test_setup_command_and_help_follow_curator_role_after_restart(tmp_path
         edit_original_response=AsyncMock(),
     )
     try:
-        group = bot.tree.get_command("орг")
+        group = bot.tree.get_command("с")
         setup = group.get_command("джул")
         assert await setup._check_can_run(it)
         await bot.tree.get_command("помощь").callback(it)

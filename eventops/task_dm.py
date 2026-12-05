@@ -232,7 +232,7 @@ class MemberTask(discord.ui.View):
         await interaction.response.send_message(
             f"Для выбора ролей, пользователей и каналов открой "
             f"[сервер](https://discord.com/channels/{self.guild_id}) "
-            f"и введи **/орг задача открыть задача:{self.task_id}**.",
+            f"и введи **/с задача открыть задача:{self.task_id}**.",
             ephemeral=True,
         )
 

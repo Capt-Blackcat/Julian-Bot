@@ -71,14 +71,14 @@ class PlayerView(CommunityView):
 
 
 def install_player_panel(bot, org):
-    @org.command(name="игрок", description="Открыть управление профилем и репутацией участника")
+    @org.command(name="игрок", description="Профиль и репутация")
     async def player(interaction: discord.Interaction, участник: discord.Member):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         await PlayerView(bot, interaction.user.id, участник).open(interaction)
 
-    @org.command(name="персонаж", description="Управлять персонажами выбранного участника")
+    @org.command(name="персонаж", description="Персонажи участника")
     async def manage_character(
         interaction: discord.Interaction,
         участник: discord.Member,
@@ -115,9 +115,7 @@ def install_player_panel(bot, org):
             )
         await interaction.followup.send("Персонажи обновлены.", ephemeral=True)
 
-    @org.get_command("ачивка").command(
-        name="править", description="Переименовать, архивировать или снять ачивку"
-    )
+    @org.get_command("ачивка").command(name="править", description="Изменить или снять ачивку")
     async def manage_achievement(
         interaction: discord.Interaction,
         действие: Literal["изменить", "архивировать", "снять"],
@@ -153,7 +151,7 @@ def install_player_panel(bot, org):
             )
         await interaction.followup.send("Ачивки обновлены.", ephemeral=True)
 
-    @org.command(name="вклад", description="Управлять видами вклада и назначениями")
+    @org.command(name="вклад", description="Виды и учёт вклада")
     async def contribution(
         interaction: discord.Interaction,
         действие: Literal["список", "создать", "изменить", "архивировать", "назначить", "снять"],

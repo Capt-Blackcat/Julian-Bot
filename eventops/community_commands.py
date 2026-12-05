@@ -89,13 +89,13 @@ def install_community_commands(bot, org, event, service):
             if current.casefold() in label.casefold()
         ][:25]
 
-    @event.command(name="завершить", description="Закрыть событие и записать явку")
+    @event.command(name="завершить", description="Завершить и записать явку")
     async def finish(interaction: discord.Interaction, событие: int):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await open_attendance(bot, interaction, событие)
 
-    @event.command(name="отзывы", description="Проверить обсуждение и отзывы о событии")
+    @event.command(name="отзывы", description="Отзывы о событии")
     async def review_status(interaction: discord.Interaction, событие: int):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
@@ -119,7 +119,7 @@ def install_community_commands(bot, org, event, service):
         )
         await interaction.followup.send(text, ephemeral=True)
 
-    @event.command(name="вклад", description="Отметить работу над завершённым событием в группе")
+    @event.command(name="вклад", description="Учесть вклад в событие")
     async def credit(
         interaction: discord.Interaction,
         событие: int,
@@ -146,7 +146,7 @@ def install_community_commands(bot, org, event, service):
             )
         await interaction.followup.send("Вклад в событие обновлён.", ephemeral=True)
 
-    @service.command(name="сообщество", description="Подключить роль ограничения и сбор отзывов")
+    @service.command(name="сообщество", description="Ограничения и отзывы")
     async def configure(
         interaction: discord.Interaction,
         ограничение: discord.Role,
@@ -162,7 +162,7 @@ def install_community_commands(bot, org, event, service):
         )
         await interaction.followup.send("Настройки сообщества сохранены.", ephemeral=True)
 
-    @service.command(name="правка_статы", description="Вручную учесть или скрыть участие в профиле")
+    @service.command(name="правка_статы", description="Исправить статистику")
     async def edit_stats(
         interaction: discord.Interaction,
         событие: int,
@@ -206,7 +206,7 @@ def install_community_commands(bot, org, event, service):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @moderation.command(name="список", description="Открыть список неявок и ограничений")
+    @moderation.command(name="список", description="Неявки и ограничения")
     async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
@@ -215,9 +215,7 @@ def install_community_commands(bot, org, event, service):
             interaction
         )
 
-    @moderation.command(
-        name="исправить", description="Исправить явку, неявку или уважительную причину"
-    )
+    @moderation.command(name="исправить", description="Исправить отметку явки")
     @app_commands.choices(
         отметка=[
             app_commands.Choice(name=label, value=key) for key, label in ATTENDANCE_LABELS.items()
@@ -364,7 +362,7 @@ def install_community_commands(bot, org, event, service):
             ephemeral=True,
         )
 
-    @achievement.command(name="создать", description="Собрать ачивку из эмодзи и названия")
+    @achievement.command(name="создать", description="Создать ачивку")
     async def new_achievement(
         interaction: discord.Interaction,
         название: app_commands.Range[str, 1, ACHIEVEMENT_LIMIT],
@@ -376,10 +374,10 @@ def install_community_commands(bot, org, event, service):
         icon = checked_emoji(эмодзи, interaction.guild)
         await bot.community.profiles.achievement(название, icon, interaction.user.id)
         await interaction.followup.send(
-            "Ачивка готова. Выдай её через /орг ачивка выдать.", ephemeral=True
+            "Ачивка готова. Выдай её через /с ачивка выдать.", ephemeral=True
         )
 
-    @achievement.command(name="выдать", description="Назначить готовую ачивку участнику")
+    @achievement.command(name="выдать", description="Выдать ачивку")
     async def grant(
         interaction: discord.Interaction,
         участник: discord.Member,
