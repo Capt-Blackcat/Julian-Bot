@@ -137,7 +137,8 @@ class SetupWizard(SafeView):
         elif self.step == 1:
             embed.description = (
                 "**Куратор бота** открывает мастер. Без выбранной роли мастер доступен всем.\n"
-                "**Организатор** открывает остальные рабочие команды. "
+                "**Администратор сервера (ADM)** открывает все рабочие команды Julian. "
+                "Нужна выбранная роль, даже владельцу; право Administrator её не заменяет. "
                 "В интеграциях Discord разреши /с этой роли.\n"
                 "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
                 "Роль снимается, когда открытых записей больше нет.\n"
@@ -146,7 +147,7 @@ class SetupWizard(SafeView):
             )
             fields = (
                 ("Куратор бота", "setup_role_id"),
-                ("Организатор", "organizer_role_id"),
+                ("Администратор сервера (ADM)", "organizer_role_id"),
                 ("Участие", "event_role_id"),
                 ("Ограничение", "restriction"),
             )
@@ -477,7 +478,7 @@ class RolesForm(WizardForm, title="Роли Julian"):
                 (
                     "organizer_role_id",
                     "organizer_role_id",
-                    "Организатор событий",
+                    "Администратор сервера (ADM)",
                 ),
                 ("setup_role_id", "setup_role_id", "Куратор бота"),
                 ("event_role_id", "event_role_id", "Участие по «Интересно»"),

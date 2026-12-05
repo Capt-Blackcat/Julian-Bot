@@ -44,7 +44,7 @@ def validate_settings(guild, values):
     if organizer_id:
         organizer_role = guild.get_role(organizer_id)
         if not organizer_role or organizer_role.is_default() or organizer_role.managed:
-            raise UserError("Для организаторов нужна отдельная обычная роль сервера.")
+            raise UserError("Для администратора ADM нужна отдельная обычная роль сервера.")
     if event_id:
         role = guild.get_role(event_id)
         if not role or role.is_default() or role.managed or role.id == organizer_id:
@@ -93,7 +93,7 @@ def format_settings(values):
                 if values.get("setup_role_id")
                 else "мастер доступен всем участникам"
             ),
-            "Организаторы · "
+            "Администратор сервера (ADM) · "
             + (
                 f"<@&{values['organizer_role_id']}>"
                 if values["organizer_role_id"]
