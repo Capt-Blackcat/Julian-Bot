@@ -1,0 +1,433 @@
+import discord
+from discord import app_commands
+
+from .access import organizer, require_home, require_owner
+from .attendance import ATTENDANCE_LABELS, reputation_text
+from .community import postable_channel
+from .community_ui import (
+    CommunityView,
+    ProfileView,
+    ReputationView,
+    open_attendance,
+    require_staff,
+)
+from .domain import UserError
+from .profiles import (
+    ACHIEVEMENT_LIMIT,
+    CONTRIBUTIONS,
+    KUDOS_LIMIT,
+    NAME_LIMIT,
+    STORY_LIMIT,
+    checked_emoji,
+)
+
+
+def require_human(member):
+    if member.bot:
+        raise UserError("Выбери участника сервера.")
+
+
+class StarConfirmation(CommunityView):
+    def __init__(self, bot, actor, recipient, message):
+        super().__init__(bot, actor)
+        self.recipient = recipient
+        self.message = message
+        self.used = False
+
+    async def claim(self, interaction):
+        await self.check(interaction)
+        require_home(self.bot, interaction)
+        if self.used:
+            raise UserError("Это подтверждение уже закрыто.")
+        self.used = True
+
+    @discord.ui.button(label="Подарить звезду", emoji="⭐", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction, button):
+        await self.claim(interaction)
+        await interaction.response.defer()
+        from .access import verified_member
+
+        if not await verified_member(interaction.guild, self.recipient):
+            raise UserError("Участник больше недоступен на сервере.")
+        await self.bot.community.profiles.star(self.recipient, self.user_id, self.message)
+        self.stop()
+        await interaction.edit_original_response(content="⭐ Звезда подарена.", view=None)
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, interaction, button):
+        await self.claim(interaction)
+        self.stop()
+        await interaction.response.edit_message(content="Отправка отменена.", view=None)
+
+
+def install_community_commands(bot, org, event, service):
+    profile = app_commands.Group(name="профиль", description="Профили и репутация участников")
+    achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
+    reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
+    moderation = app_commands.Group(name="репутация", description="Модерация явки и репутации")
+
+    async def contribution_options(current, *, include_player=False, custom=True):
+        legacy = await bot.db.rows(
+            "SELECT kind FROM event_credits UNION SELECT kind FROM stat_corrections"
+        )
+        keys = {"organizer", "other", *(row["kind"] for row in legacy)}
+        if include_player:
+            keys.add("player")
+        else:
+            keys.discard("player")
+        choices = [(label, k) for k, label in CONTRIBUTIONS.items() if k in keys]
+        if custom:
+            choices.extend(
+                (row["name"], f"type:{row['id']}")
+                for row in await bot.db.rows(
+                    "SELECT id,name FROM contribution_types WHERE archived=0 ORDER BY name_key"
+                )
+            )
+        return [
+            app_commands.Choice(name=label, value=k)
+            for label, k in choices
+            if current.casefold() in label.casefold()
+        ][:25]
+
+    @event.command(name="завершить", description="Закрыть событие и записать явку")
+    async def finish(interaction: discord.Interaction, событие: int):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await open_attendance(bot, interaction, событие)
+
+    @event.command(name="отзывы", description="Проверить обсуждение и отзывы о событии")
+    async def review_status(interaction: discord.Interaction, событие: int):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        info = await bot.community.review_info(событие)
+        if not info:
+            raise UserError("Событие ещё не завершено через Julian или Discord.")
+        thread = f"<#{info['feedback_thread']}>" if info["feedback_thread"] else "ещё не создано"
+        labels = {
+            "queued": "в очереди",
+            "sending": "обрабатывается",
+            "sent": "готово",
+            "uncertain": "Discord не подтвердил создание",
+            "skipped": "пропущено",
+        }
+        text = (
+            f"Явка · {'записана' if info['recorded_at'] is not None else 'ждёт сверки'}\n"
+            f"Обсуждение · {thread}\nСтатус · {labels.get(info['status'], 'не запланировано')}\n"
+            f"Принято отзывов · {info['count']} · в обсуждении {info['posted']}\n"
+            f"Приглашения в ЛС · отправлено {info['invited']} · закрыты ЛС {info['closed_dm']}"
+        )
+        await interaction.followup.send(text, ephemeral=True)
+
+    @event.command(name="вклад", description="Отметить работу над завершённым событием в группе")
+    async def credit(
+        interaction: discord.Interaction,
+        событие: int,
+        участник: discord.Member,
+        роль: str,
+        учесть: bool = True,
+    ):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        require_human(участник)
+        await interaction.response.defer(ephemeral=True)
+        if (
+            роль.startswith("type:")
+            and роль[5:].isascii()
+            and роль[5:].isdecimal()
+            and len(роль[5:]) <= 18
+        ):
+            await bot.community.profiles.set_contribution(
+                событие, участник.id, int(роль[5:]), interaction.user.id, present=учесть
+            )
+        else:
+            await bot.community.profiles.event_credit(
+                событие, участник.id, роль, interaction.user.id, present=учесть
+            )
+        await interaction.followup.send("Вклад в событие обновлён.", ephemeral=True)
+
+    @service.command(name="сообщество", description="Подключить роль ограничения и сбор отзывов")
+    async def configure(
+        interaction: discord.Interaction,
+        ограничение: discord.Role,
+        обсуждения: discord.TextChannel | discord.ForumChannel,
+        лог_отзывов: discord.TextChannel,
+        подсказки: discord.TextChannel | None = None,
+        тег_форума: str | None = None,
+    ):
+        require_owner(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        await bot.community.configure(
+            interaction.guild, ограничение.id, обсуждения, лог_отзывов, подсказки, тег_форума
+        )
+        await interaction.followup.send("Настройки сообщества сохранены.", ephemeral=True)
+
+    @service.command(name="правка_статы", description="Вручную учесть или скрыть участие в профиле")
+    async def edit_stats(
+        interaction: discord.Interaction,
+        событие: int,
+        участник: discord.Member,
+        роль: str,
+        учесть: bool,
+        причина: app_commands.Range[str, 1, 240],
+    ):
+        require_owner(bot, interaction)
+        require_human(участник)
+        await interaction.response.defer(ephemeral=True)
+        await bot.community.profiles.correct_stat(
+            событие, участник.id, роль, interaction.user.id, учесть, причина
+        )
+        await interaction.followup.send("Ручная правка статистики записана.", ephemeral=True)
+
+    @credit.autocomplete("роль")
+    async def suggest_credit(interaction, current):
+        if not organizer(bot, interaction):
+            return []
+        return await contribution_options(current)
+
+    @edit_stats.autocomplete("роль")
+    async def suggest_stat(interaction, current):
+        if not organizer(bot, interaction) or interaction.user.id != interaction.guild.owner_id:
+            return []
+        return await contribution_options(current, include_player=True, custom=False)
+
+    @reputation.command(name="показать", description="Показать репутацию участника")
+    async def public_reputation(
+        interaction: discord.Interaction, участник: discord.Member | None = None
+    ):
+        require_home(bot, interaction)
+        target = участник or interaction.user
+        require_human(target)
+        await interaction.response.defer(ephemeral=True)
+        row = await bot.roles.attendance.reputation(target.id)
+        await interaction.followup.send(
+            f"<@{target.id}>\n{reputation_text(row)}",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @moderation.command(name="список", description="Открыть список неявок и ограничений")
+    async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await ReputationView(bot, interaction.user.id, участник.id if участник else None).open(
+            interaction
+        )
+
+    @moderation.command(
+        name="исправить", description="Исправить явку, неявку или уважительную причину"
+    )
+    @app_commands.choices(
+        отметка=[
+            app_commands.Choice(name=label, value=key) for key, label in ATTENDANCE_LABELS.items()
+        ]
+    )
+    async def fix_attendance(
+        interaction: discord.Interaction,
+        событие: int,
+        участник: discord.Member,
+        отметка: str,
+        причина: app_commands.Range[str, 1, 240],
+    ):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        require_human(участник)
+        await interaction.response.defer(ephemeral=True)
+        await bot.roles.attendance.correct(
+            событие, участник.id, interaction.user.id, отметка, причина
+        )
+        bot.roles.requested = True
+        await interaction.followup.send(
+            "Отметка исправлена, репутация пересчитана.", ephemeral=True
+        )
+
+    @profile.command(name="показать", description="Мой профиль или публичная репутация участника")
+    async def show(interaction: discord.Interaction, участник: discord.Member | None = None):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if участник and участник.id != interaction.user.id:
+            require_human(участник)
+            row = await bot.roles.attendance.reputation(участник.id)
+            embed = discord.Embed(
+                title="Репутация участника",
+                description=(
+                    f"<@{участник.id}>\n{reputation_text(row)}\n\n"
+                    "Полный профиль можно запросить через /профиль запросить."
+                ),
+                color=0xA878FF,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+        from .dashboard import MemberCabinet
+
+        await MemberCabinet(bot, interaction.user.id).open(interaction)
+
+    @profile.command(name="персонаж", description="Создать персонажа с именем и тотемом")
+    async def character(
+        interaction: discord.Interaction,
+        имя: app_commands.Range[str, 1, NAME_LIMIT],
+        тотем: app_commands.Range[str, 1, 64],
+        слово: app_commands.Range[str, 0, STORY_LIMIT] = "",
+    ):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        emoji = checked_emoji(тотем, interaction.guild)
+        await bot.community.profiles.character(interaction.user.id, имя, emoji, слово)
+        await interaction.followup.send("Персонаж в профиле.", ephemeral=True)
+
+    characters = app_commands.Group(name="персонажи", description="Мои персонажи")
+    characters.command(name="создать", description="Создать персонажа с именем и словом")(
+        character.callback
+    )
+
+    @characters.command(name="список", description="Открыть список своих персонажей")
+    async def character_list(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+        snapshot["layout"] = ["characters"]
+        await ProfileView(bot, interaction.user.id, snapshot).open(interaction)
+
+    @characters.command(name="изменить", description="Отредактировать своего персонажа")
+    async def edit_character(
+        interaction: discord.Interaction, персонаж: str, имя: str, тотем: str, слово: str = ""
+    ):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        emoji = checked_emoji(тотем, interaction.guild)
+        await bot.community.profiles.character(
+            interaction.user.id, имя, emoji, слово, edit=персонаж
+        )
+        await interaction.followup.send("Персонаж обновлён.", ephemeral=True)
+
+    @profile.command(name="убрать_персонажа", description="Удалить своего персонажа из профиля")
+    async def delete_character(
+        interaction: discord.Interaction,
+        имя: app_commands.Range[str, 1, NAME_LIMIT],
+    ):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        await bot.community.profiles.remove_character(interaction.user.id, имя)
+        await interaction.followup.send("Персонаж убран из профиля.", ephemeral=True)
+
+    @profile.command(
+        name="запросить", description="Спросить разрешение показать чужую профиль здесь"
+    )
+    async def request_profile(interaction: discord.Interaction, участник: discord.Member):
+        require_home(bot, interaction)
+        require_human(участник)
+        if not (
+            postable_channel(interaction.channel, interaction.user, sending=True)
+            and postable_channel(interaction.channel, участник)
+        ):
+            raise UserError("Выбери текстовый канал, который доступен вам обоим.")
+        await interaction.response.defer(ephemeral=True)
+        await bot.community.profiles.request(
+            interaction.user.id, участник.id, interaction.channel_id
+        )
+        await interaction.followup.send(
+            "Запрос в очереди на отправку в ЛС. Профиль появится здесь после согласия.",
+            ephemeral=True,
+        )
+
+    @profile.command(name="звезда", description="Подарить звезду участнику после подтверждения")
+    async def star(
+        interaction: discord.Interaction,
+        участник: discord.Member,
+        подпись: app_commands.Range[str, 1, KUDOS_LIMIT],
+    ):
+        require_home(bot, interaction)
+        require_human(участник)
+        if участник.id == interaction.user.id:
+            raise UserError("Выберите другого участника.")
+        view = StarConfirmation(bot, interaction.user.id, участник.id, подпись)
+        await interaction.response.send_message(
+            f"Подарить ⭐ участнику {участник.mention}?\n"
+            f"Подпись: {discord.utils.escape_markdown(подпись)}\n"
+            "До пяти звёзд за последние 24 часа. Одному участнику — раз в 72 часа.",
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @profile.command(name="помощь", description="Работа с профилями участников")
+    async def profile_help(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await interaction.response.send_message(
+            "**/профиль показать** — профиль или репутация выбранного участника.\n"
+            "**/персонажи список** — редактор. **/фракция мои** — приглашения.\n"
+            "**/профиль поделиться** — отправить выбранные разделы после подтверждения. "
+            "**/профиль запросить** — попросить разрешение показать чужой профиль.\n"
+            "**/профиль звезда** — до пяти звёзд за 24 часа, одному участнику раз в 72 часа.\n"
+            "Отметки о явке, назначения задач и приглашения к отзыву приходят в ЛС.",
+            ephemeral=True,
+        )
+
+    @achievement.command(name="создать", description="Собрать ачивку из эмодзи и названия")
+    async def new_achievement(
+        interaction: discord.Interaction,
+        название: app_commands.Range[str, 1, ACHIEVEMENT_LIMIT],
+        эмодзи: app_commands.Range[str, 1, 64],
+    ):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        icon = checked_emoji(эмодзи, interaction.guild)
+        await bot.community.profiles.achievement(название, icon, interaction.user.id)
+        await interaction.followup.send(
+            "Ачивка готова. Выдай её через /орг ачивка выдать.", ephemeral=True
+        )
+
+    @achievement.command(name="выдать", description="Назначить готовую ачивку участнику")
+    async def grant(
+        interaction: discord.Interaction,
+        участник: discord.Member,
+        название: app_commands.Range[str, 1, ACHIEVEMENT_LIMIT],
+    ):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        require_human(участник)
+        await interaction.response.defer(ephemeral=True)
+        await bot.community.profiles.grant(название, участник.id, interaction.user.id)
+        await interaction.followup.send("Ачивка в профиле участника.", ephemeral=True)
+
+    @grant.autocomplete("название")
+    async def achievement_names(interaction, current):
+        try:
+            require_home(bot, interaction)
+            await require_staff(bot, interaction)
+        except UserError:
+            return []
+        rows = await bot.db.rows(
+            "SELECT name,emoji FROM achievements "
+            "WHERE archived=0 AND instr(name_key,?)>0 ORDER BY name_key LIMIT 25",
+            (current.casefold().strip(),),
+        )
+        return [
+            app_commands.Choice(name=f"{row['emoji']} {row['name']}"[:100], value=row["name"])
+            for row in rows
+        ]
+
+    characters.command(name="удалить", description="Удалить своего персонажа")(
+        delete_character.callback
+    )
+    from .players import install_profile_constructor
+
+    install_profile_constructor(bot, profile)
+
+    @bot.tree.command(name="ачивки", description="Мои ачивки и звёзды")
+    async def my_achievements(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        from .profile_layout import select_fields
+
+        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+        await ProfileView(
+            bot, interaction.user.id, select_fields(snapshot, [("ачивки", []), ("звёзды", [])])
+        ).open(interaction)
+
+    for group in (achievement, moderation):
+        org.add_command(group)
+    for group in (profile, reputation, characters):
+        bot.tree.add_command(group)

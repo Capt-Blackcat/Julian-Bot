@@ -1,20 +1,31 @@
-from datetime import datetime
+from typing import Literal
 
 import discord
 from discord import app_commands
 
-from .domain import TASK_STATES, UserError, audit, group_key
-from .help import HelpView
-from .notifications import REMINDER_OFFSETS, REMINDER_TYPES, destination, post_preferences
+from .access import require_home, require_setup
+from .community_commands import install_community_commands
+from .deliveries import install_delivery
+from .domain import TASK_STATES, UserError, group_key, task_stage
+from .help import HelpView, MemberHelpView
+from .notifications import (
+    REMINDER_TYPES,
+    destination,
+    discord_event_url,
+    event_offsets,
+    post_preferences,
+)
+from .reminder_intervals import format_offsets
+from .settings import install_setup
 from .ui import (
     AuditView,
-    CalendarLauncher,
     EventsView,
     GroupsView,
     PublishConfirmation,
     ReminderSettingsModal,
     ResultsView,
     TaskSettings,
+    add_back_button,
     error_reply,
     escaped,
     event_number,
@@ -22,7 +33,9 @@ from .ui import (
     organizer,
     parse_deadline,
     parse_event_datetime,
+    replace_view,
     require_organizer,
+    selected_people,
     send_event_list,
     send_month,
     send_tasks,
@@ -35,7 +48,7 @@ async def privileged(bot, interaction):
     await interaction.response.defer(ephemeral=True)
 
 
-async def saved(interaction, text="Записал. Можно выдыхать."):
+async def saved(interaction, text="Сохранено."):
     await interaction.followup.send(text, ephemeral=True)
 
 
@@ -46,34 +59,22 @@ def confirmation_required(value):
 
 def install_commands(bot):
     disabled = discord.Permissions.none()
-    calendar = app_commands.Group(
-        name="календарь", description="Даты событий", default_permissions=disabled
-    )
     event = app_commands.Group(name="событие", description="События", default_permissions=disabled)
     task = app_commands.Group(name="задача", description="Задачи", default_permissions=disabled)
-    journal = app_commands.Group(name="журнал", description="Заметки", default_permissions=disabled)
     service = app_commands.Group(name="сервис", description="Сверка", default_permissions=disabled)
     group = app_commands.Group(name="группа", description="Группы", default_permissions=disabled)
     remind = app_commands.Group(
         name="напоминания", description="Настройки уведомлений", default_permissions=disabled
     )
     reminder_choices = [
-        app_commands.Choice(name=label, value=key) for key, label in REMINDER_TYPES.items()
+        app_commands.Choice(name=label, value=key)
+        for key, label in REMINDER_TYPES.items()
+        if key != "task_deadline"
     ]
 
-    @calendar.command(name="показать", description="Открыть сетку месяца для организаторов")
     async def show(interaction: discord.Interaction):
         await privileged(bot, interaction)
         await send_month(bot, interaction)
-
-    @calendar.command(name="плашка", description="Получить личную кнопку открытия календаря")
-    async def panel(interaction: discord.Interaction):
-        require_organizer(bot, interaction)
-        await interaction.response.send_message(
-            embed=discord.Embed(title="Календарь организаторов", color=0xA878FF),
-            view=CalendarLauncher(bot, interaction.user.id),
-            ephemeral=True,
-        )
 
     @event.command(name="список", description="Открыть список существующих событий")
     async def event_list(interaction: discord.Interaction):
@@ -97,16 +98,23 @@ def install_commands(bot):
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @group.command(name="добавить", description="Создать группу событий")
-    async def add_group(interaction: discord.Interaction, название: str):
+    async def add_group(
+        interaction: discord.Interaction,
+        название: str,
+        сторона: Literal["ADM", "MEM"],
+        импорт_discord: bool = False,
+    ):
         await privileged(bot, interaction)
-        entry = await bot.planner.add_group(название)
+        entry = await bot.planner.add_group(
+            название, сторона, actor=interaction.user.id, native_import=импорт_discord
+        )
         await saved(interaction, f"Группа **{escaped(entry['name'])}** доступна.")
 
     @group.command(name="переименовать", description="Изменить название группы")
     async def rename_group(interaction: discord.Interaction, группа: str, название: str):
         await privileged(bot, interaction)
         entry = await bot.planner.group(группа)
-        name = await bot.planner.rename_group(entry["id"], название)
+        name = await bot.planner.rename_group(entry["id"], название, actor=interaction.user.id)
         await saved(interaction, f"Группа переименована в **{escaped(name)}**.")
 
     @group.command(name="удалить", description="Удалить группу. Её события остаются в списке")
@@ -114,7 +122,7 @@ def install_commands(bot):
         await privileged(bot, interaction)
         confirmation_required(подтвердить)
         entry = await bot.planner.group(группа)
-        await bot.planner.delete_group(entry["id"])
+        await bot.planner.delete_group(entry["id"], actor=interaction.user.id)
         await saved(interaction, f"Группа **{escaped(entry['name'])}** удалена.")
 
     @group.command(name="перенести", description="Перенести событие между двумя группами")
@@ -145,42 +153,24 @@ def install_commands(bot):
         view = TaskSettings(bot, interaction.user.id, задача)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-    @calendar.command(name="убрать", description="Удалить старую общую плашку по ID сообщения")
-    async def remove_panel(interaction: discord.Interaction, сообщение: str):
-        await privileged(bot, interaction)
-        if not сообщение.isdecimal():
-            raise UserError("Нужен ID сообщения с плашкой.")
-        row = await bot.db.one("SELECT * FROM panels WHERE message_id=?", (int(сообщение),))
-        if not row:
-            raise UserError("Такая плашка не найдена.")
-        try:
-            channel = bot.get_channel(row["channel_id"]) or await bot.fetch_channel(
-                row["channel_id"]
-            )
-            await channel.get_partial_message(row["message_id"]).delete()
-        except discord.NotFound:
-            pass
-        await bot.db.write("DELETE FROM panels WHERE message_id=?", (row["message_id"],))
-        await saved(interaction, "Плашку снял.")
-
     @event.command(name="добавить", description="Создать событие и сразу открыть его карточку")
     @app_commands.describe(
-        дата="Например 20.4. Для внутреннего проекта оставь пустым.",
-        время="Начало, например 19:00. Для внутреннего проекта оставь пустым.",
-        конец="Например 22:00 или 21.4 01:00. Пусто — без окончания",
-        описание="Описание из календаря перейдёт в Discord при публикации",
-        дедлайн="Срок выполнения, например 21.4 или 21.4 19:00",
-        группа="Первая группа события. Оставь пустым, чтобы выбрать группы позже.",
+        дата="Дата начала, например 20.4",
+        время="Время начала, например 19:00",
+        описание="Описание для календаря и анонса",
+        дедлайн="Срок, например 21.4 19:00",
+        группа="Выбери существующую группу события.",
+        напомнить="Например, 20 мин, 2 дня. 0 — в момент начала",
     )
     async def add_event(
         interaction: discord.Interaction,
         название: str,
+        группа: str,
+        описание: str,
         дата: str | None = None,
         время: str | None = None,
-        конец: str | None = None,
-        группа: str | None = None,
-        описание: str | None = None,
         дедлайн: str | None = None,
+        напомнить: str | None = None,
     ):
         await privileged(bot, interaction)
         tz = bot.config.timezone
@@ -192,17 +182,16 @@ def install_commands(bot):
                 "Для начала нужны и дата, и время. Если нужен только срок, укажи дедлайн."
             )
         start = parse_event_datetime(f"{day} {clock}", tz)
-        start_day = datetime.fromtimestamp(start, tz).date() if start is not None else None
-        end = parse_event_datetime(конец or "", tz, end=True, default_day=start_day)
         eid = await bot.planner.create_event(
             название,
             start,
-            end,
+            None,
             группа,
             interaction.user.id,
             interaction.user.id,
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", tz),
+            reminder_offsets=event_offsets(напомнить or ""),
         )
         await send_tasks(bot, interaction, eid)
 
@@ -224,41 +213,66 @@ def install_commands(bot):
         name="анонсировать", description="Создать нативное событие Discord с кнопкой «Интересно»"
     )
     @app_commands.describe(
-        место="Место или ссылка для внешнего события",
+        начало="Начало, например 20.4 19:00",
         канал="Голосовой канал для этой публикации",
         обложка="Файл PNG, JPEG, GIF или WebP до 8 МиБ",
-        пост_канал="Текстовый канал для поста. Можно взять из настроек.",
-        пост_роль="Роль для упоминания в посте. Можно взять из настроек.",
+        пост_канал="Канал анонса",
+        пост_роль="Кого упомянуть в анонсе",
     )
     async def announce(
         interaction: discord.Interaction,
         событие: int,
-        место: str | None = None,
+        начало: str | None = None,
         канал: discord.VoiceChannel | None = None,
         обложка: discord.Attachment | None = None,
         пост_канал: discord.TextChannel | None = None,
         пост_роль: discord.Role | None = None,
     ):
         await privileged(bot, interaction)
+        recovered = await bot.roles.resolve_publication(событие)
         entry = await bot.planner.event(событие)
         if not entry:
             raise UserError("Событие не найдено или архивировано.")
-        voice_id = канал.id if канал else None
-        bot.roles.publication_options(entry, место, interaction.user.id, voice_id)
+        native_id = recovered or (entry["discord_id"] if entry["state"] != "canceled" else None)
+        if native_id:
+            post = await bot.db.one(
+                "SELECT channel_id FROM event_announcements WHERE native_id=?", (native_id,)
+            )
+            link = discord_event_url(interaction.guild_id, native_id)
+            text = f"Событие #{событие} уже опубликовано. {link}"
+            if post:
+                state = await bot.notifier.post_announcement(native_id)
+                if state == "sent":
+                    text += f"\nПост отправлен в <#{post['channel_id']}>."
+                elif state in ("sending", "pending"):
+                    text += f"\nПост в очереди для <#{post['channel_id']}>."
+                else:
+                    text += f"\nПроверьте доставку поста в <#{post['channel_id']}>."
+            await saved(interaction, text)
+            return
+        voice_id = канал.id if канал else getattr(bot.config, "voice_channel_id", None)
+        requested = parse_event_datetime(начало, bot.config.timezone) if начало else entry["starts"]
+        scheduled = entry | {
+            "starts": requested,
+            "ends": requested + 1 if requested else None,
+            "open_end": 1,
+        }
+        bot.roles.publication_options(scheduled, None, voice_id)
         post = await post_preferences(
             bot.db,
             channel_id=пост_канал.id if пост_канал else None,
             role_id=пост_роль.id if пост_роль else None,
         )
-        if None in post:
-            raise UserError("При первой публикации выбери пост_канал и пост_роль.")
+        if post[0] is None:
+            raise UserError("Выбери текстовый канал для поста в поле пост_канал.")
         destination(interaction.guild, *post, actor=interaction.user)
         view = PublishConfirmation(
             bot,
             interaction.user.id,
             entry,
             voice_id=voice_id,
-            location=место,
+            location=None,
+            scheduled_start=requested,
             cover=обложка,
             post=post,
         )
@@ -274,8 +288,8 @@ def install_commands(bot):
         channel_id, role_id = await post_preferences(
             bot.db, channel_id=канал.id if канал else None, role_id=роль.id if роль else None
         )
-        if channel_id is None or role_id is None:
-            raise UserError("Канал и роль поста можно задать здесь или при первом анонсе.")
+        if channel_id is None:
+            raise UserError("Выбери канал для поста здесь или при первом анонсе.")
         if канал or роль:
             destination(interaction.guild, channel_id, role_id, actor=interaction.user)
             await bot.db.write(
@@ -284,7 +298,8 @@ def install_commands(bot):
                 "role_id=excluded.role_id",
                 (channel_id, role_id),
             )
-        await saved(interaction, f"Пост-анонс в <#{channel_id}> с упоминанием <@&{role_id}>.")
+        mention = f"с упоминанием <@&{role_id}>" if role_id else "без упоминания"
+        await saved(interaction, f"Пост-анонс в <#{channel_id}> {mention}.")
 
     @event.command(name="удалить", description="Убрать неопубликованное событие в архив")
     async def delete_event(interaction: discord.Interaction, событие: int, подтвердить: bool):
@@ -300,23 +315,8 @@ def install_commands(bot):
         await bot.roles.cancel_event(событие, interaction.user.id)
         await saved(interaction, "Событие отменено.")
 
-    @event.command(name="восстановить", description="Вернуть архивированное событие в календарь")
-    async def restore(interaction: discord.Interaction, событие: int):
-        await privileged(bot, interaction)
-        async with bot.db.transaction() as conn:
-            rows = await conn.execute_fetchall(
-                "SELECT id FROM events WHERE id=? AND archived=1", (событие,)
-            )
-            if not rows:
-                raise UserError("Архивированное событие не найдено.")
-            await conn.execute("UPDATE events SET archived=0 WHERE id=?", (событие,))
-            await audit(conn, событие, interaction.user.id, "event.restore", {})
-        await saved(interaction)
-
     @event.command(name="открыть", description="Открыть событие по названию или номеру")
-    @app_commands.describe(
-        событие="Название или номер. Оставь пустым, чтобы посмотреть весь список."
-    )
+    @app_commands.describe(событие="Название или номер события")
     async def open_event(interaction: discord.Interaction, событие: str | None = None):
         await privileged(bot, interaction)
         query = (событие or "").strip()
@@ -372,9 +372,8 @@ def install_commands(bot):
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", bot.config.timezone),
         )
-        await saved(
-            interaction, f"Закинул задачу #{tid} в список.\nКто назначил · <@{interaction.user.id}>"
-        )
+        card = TaskSettings(bot, interaction.user.id, tid)
+        await interaction.followup.send(embed=await card.render(), view=card, ephemeral=True)
 
     @task.command(name="удалить", description="Архивировать задачу вместе с подзадачами")
     async def delete_task(interaction: discord.Interaction, задача: int, подтвердить: bool):
@@ -383,16 +382,6 @@ def install_commands(bot):
         await bot.planner.remove_task(задача, interaction.user.id)
         await saved(interaction, f"Задача #{задача} в архиве.")
 
-    @journal.command(name="удалить_заметку", description="Удалить заметку, оставленную в журнале")
-    async def delete_note(interaction: discord.Interaction, заметка: int, подтвердить: bool):
-        await privileged(bot, interaction)
-        confirmation_required(подтвердить)
-        await bot.planner.delete_note(заметка, interaction.user.id)
-        await saved(interaction, f"Заметка #{заметка} удалена.")
-
-    @journal.command(
-        name="показать", description="Показать историю изменений и заметки, включая архив"
-    )
     @app_commands.describe(задача="Номер задачи, если нужна только её история.")
     async def show_log(interaction: discord.Interaction, событие: int, задача: int | None = None):
         await privileged(bot, interaction)
@@ -426,21 +415,30 @@ def install_commands(bot):
         await privileged(bot, interaction)
         embed = discord.Embed(title="Напоминания", color=0xA878FF)
         for kind, label in REMINDER_TYPES.items():
+            if kind == "task_deadline":
+                embed.add_field(
+                    name=label, value="Настраиваются в карточке задачи или группы.", inline=False
+                )
+                continue
             settings = await bot.notifier.settings(kind)
             if not settings["offsets"]:
                 embed.add_field(name=label, value="Выключены", inline=False)
                 continue
-            intervals = ", ".join(REMINDER_OFFSETS[offset] for offset in settings["offsets"])
+            intervals = format_offsets(settings["offsets"])
             channel = f"<#{settings['channel_id']}>" if settings["channel_id"] else "канал поста"
-            role_id = bot.config.event_role_id if kind == "discord" else settings["role_id"]
+            role_id = settings["role_id"] or (
+                bot.config.event_role_id if kind == "discord" else None
+            )
+            mode = "канал и ЛС" if settings["send_dm"] else "только канал"
             mentions = [f"<@&{role_id}>"] if role_id else []
             if settings["user_id"]:
                 mentions.append(f"<@{settings['user_id']}>")
-            if not mentions and kind == "task_deadline":
-                mentions.append("ответственные и создатель задачи")
             embed.add_field(
                 name=label,
-                value=f"{intervals} · {channel}\nУпоминания · {', '.join(mentions) or 'пусто'}",
+                value=(
+                    f"{intervals} · {channel} · {mode}\n"
+                    f"Упоминания · {', '.join(mentions) or 'пусто'}"
+                ),
                 inline=False,
             )
         await interaction.followup.send(embed=embed, ephemeral=True)
@@ -462,16 +460,30 @@ def install_commands(bot):
             "SELECT count(*) AS total FROM event_announcements "
             "WHERE status IN ('sending','uncertain')"
         )
+        community = await bot.db.one("SELECT * FROM settings WHERE id=1")
+        delivery = await bot.db.one(
+            "SELECT count(*) FILTER(WHERE status='queued') AS queued, "
+            "count(*) FILTER(WHERE status='uncertain') AS uncertain "
+            "FROM jobs"
+        )
+        setup = (
+            f"Роль <@&{community['restriction_role']}> · Отзывы <#{community['feedback_channel']}>"
+            if community
+            else "владелец сервера может подключить через /орг сервис сообщество"
+        )
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
             f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:900]}\n"
             f"Посты в очереди · {pending['total']}. Без подтверждения · {unconfirmed['total']}\n"
-            f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}",
+            f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}\n"
+            f"Сообщество · {setup}\n"
+            f"Сообщения сообщества в очереди · {delivery['queued']}, "
+            f"без подтверждения · {delivery['uncertain']}",
             ephemeral=True,
         )
 
     @service.command(
-        name="сверить", description="Перечитать подписки Discord и исправить роль Ивентовый"
+        name="сверить", description="Перечитать подписки Discord и обновить роль участия"
     )
     @app_commands.checks.cooldown(1, 60, key=lambda i: i.guild_id)
     async def reconcile(interaction: discord.Interaction):
@@ -480,38 +492,126 @@ def install_commands(bot):
         await interaction.followup.send(
             "Сверка завершена."
             if success
-            else "Сверка отложена или не удалась. Подробности: /сервис статус.",
+            else "Сверка отложена или не удалась. Подробности: /орг сервис статус.",
             ephemeral=True,
         )
 
-    @app_commands.default_permissions()
     async def help_command(interaction: discord.Interaction):
-        view = HelpView(bot, interaction.user.id)
-        embed = view.render(interaction)
+        require_home(bot, interaction)
+        view = MemberHelpView(bot, interaction.user.id)
         await interaction.response.send_message(
-            embed=embed,
-            view=view if view.children else discord.utils.MISSING,
-            ephemeral=True,
+            embed=await view.render(member=interaction.user), view=view, ephemeral=True
         )
 
     for name in ("помощь", "help"):
-        bot.tree.command(name=name, description="Все команды и порядок работы")(help_command)
+        bot.tree.command(name=name, description="Справка участника")(help_command)
 
-    for command_group in (calendar, event, task, journal, service, group, remind):
-        bot.tree.add_command(command_group)
+    org = app_commands.Group(
+        name="орг", description="Работа организатора", default_permissions=disabled
+    )
+    for command_group in (event, task, service, group, remind):
+        org.add_command(command_group)
+
+    org.command(name="события", description="Список событий")(event_list.callback)
+    org.command(name="группы", description="Открыть группы событий")(show_group.callback)
+    org.command(name="задачи", description="Задачи по ответственному")(personal_tasks.callback)
+    org.command(name="календарь", description="Открыть календарь организатора")(show)
+
+    org.command(name="журнал", description="История события или задачи")(show_log)
+
+    @org.command(name="помощь", description="Справка организатора и участника")
+    async def org_help(interaction: discord.Interaction):
+        require_organizer(bot, interaction)
+        view = HelpView(bot, interaction.user.id)
+        await interaction.response.send_message(
+            embed=view.render(interaction), view=view, ephemeral=True
+        )
+
+    @bot.tree.command(name="я", description="Мои задачи, события и дедлайны")
+    async def mine(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await open_mine(interaction, admin=organizer(bot, interaction))
+
+    @org.command(name="я", description="Мои задачи и события организатора")
+    async def admin_mine(interaction: discord.Interaction):
+        require_organizer(bot, interaction)
+        await open_mine(interaction, admin=True)
+
+    async def open_mine(interaction, *, admin):
+        from .dashboard import MemberCabinet
+        from .workspace import MyWorkspace
+
+        await interaction.response.defer(ephemeral=True)
+        view = (
+            MyWorkspace(bot, interaction.user.id, admin=True)
+            if admin
+            else MemberCabinet(bot, interaction.user.id)
+        )
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @org.command(name="панель", description="Открыть панель организатора")
+    async def organizer_panel(interaction: discord.Interaction):
+        from .dashboard import OrganizerDashboard
+
+        await privileged(bot, interaction)
+        view = OrganizerDashboard(bot, interaction.user.id)
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    install_setup(bot, org)
+    install_delivery(bot, org)
+    from .players import install_player_panel
+
+    install_community_commands(bot, org, event, service)
+    install_player_panel(bot, org)
+    from .manage import install_management
+
+    install_management(bot, org)
+    from .feedback_setup import install_feedback_setup
+
+    install_feedback_setup(bot, org)
+    from .role_admin import install_roles
+
+    install_roles(bot, org)
+
+    async def check_org(interaction):
+        if not organizer(bot, interaction):
+            raise app_commands.CheckFailure("Нужна роль организатора.")
+        return True
+
+    async def check_setup(interaction):
+        try:
+            require_setup(bot, interaction)
+        except UserError as exc:
+            raise app_commands.CheckFailure(str(exc)) from exc
+        return True
+
+    for command in org.walk_commands():
+        if isinstance(command, app_commands.Command):
+            command.checks.insert(
+                0, check_setup if command is org.get_command("джул") else check_org
+            )
+    bot.tree.add_command(org)
+    from .command_hints import describe_options
+    from .faction_ui import install_factions
+
+    install_factions(bot)
+    describe_options(bot.tree)
 
     @bot.tree.error
     async def on_error(interaction, error):
         error = getattr(error, "original", error)
         if isinstance(error, app_commands.CommandOnCooldown):
             error = UserError(f"Подожди {error.retry_after:.0f} секунд перед повторной сверкой.")
+        elif isinstance(error, app_commands.CheckFailure):
+            error = UserError(str(error))
         await error_reply(interaction, error)
 
 
 class AssignedView(ResultsView):
-    def __init__(self, bot, user_id, owner_id):
+    def __init__(self, bot, user_id, owner_id, *, return_to=None):
         super().__init__(bot, user_id)
         self.owner_id = owner_id
+        self.return_to = return_to
 
     async def render(self):
         rows = await self.bot.planner.assigned_tasks(self.owner_id)
@@ -528,7 +628,7 @@ class AssignedView(ResultsView):
                 f"<@{task['assigned_by']}>" if task["assigned_by"] is not None else "Нет записи"
             )
             embed.add_field(
-                name=f"{TASK_STATES[task['state']]} {task['title']}",
+                name=f"{TASK_STATES[task_stage(task)]} {task['title']}",
                 value=(
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"
                     f"Кто назначил · {assigner}"
@@ -536,7 +636,7 @@ class AssignedView(ResultsView):
                 inline=False,
             )
         if not shown:
-            embed.description += "\nЗадач пока ноль. Редкий момент."
+            embed.description += "\nНазначенных задач пока нет."
         embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
         self.clear_items()
         if shown:
@@ -562,5 +662,17 @@ class AssignedView(ResultsView):
 
             picker.callback = choose
             self.add_item(picker)
+        if self.return_to is not None:
+            person = discord.ui.UserSelect(placeholder="Выбрать ответственного", row=2)
+
+            async def select_person(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                (self.owner_id,) = selected_people(interaction, person.values)
+                self.page = 0
+                await replace_view(interaction, self)
+
+            person.callback = select_person
+            self.add_item(person)
+            add_back_button(self, self.return_to, label="К панели", row=1)
         self.page_controls(total)
         return embed

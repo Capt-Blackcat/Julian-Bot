@@ -7,44 +7,152 @@ from hashlib import blake2s
 
 import discord
 
-from .domain import UserError, assignee_ids
+from .access import staff, staff_channel, verified_member
+from .domain import EVENT_SIDE, UserError, assignee_ids, fetch_one, record_change
+from .reminder_intervals import normalize_offsets, parse_offsets
+
+
+def event_offsets(text, unit="мин"):
+    try:
+        return parse_offsets(text, unit)
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
+
+
+def checked_offsets(offsets, kind):
+    if kind not in ("discord", "internal") and 0 in offsets:
+        raise UserError("Для срока укажи положительный интервал.")
+    try:
+        return normalize_offsets(offsets)
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
+
 
 log = logging.getLogger(__name__)
 TEXT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news)
 REMINDER_TYPES = {
-    "discord": "События Discord",
-    "internal": "Внутренние события",
-    "event_deadline": "Дедлайны событий",
-    "task_deadline": "Дедлайны задач",
+    "discord": "Начало события в Discord",
+    "internal": "Начало события только в календаре Julian",
+    "event_deadline": "Срок завершения подготовки события",
+    "task_deadline": "Срок выполнения задачи",
 }
+EVENT_REMINDERS = ("discord", "internal", "event_deadline")
 REMINDER_OFFSETS = {1440: "За день", 60: "За час", 15: "За 15 минут"}
 
 UPCOMING = {
     "discord": """
-        SELECT e.discord_id AS subject_id,e.title,e.starts AS due,a.channel_id AS post_channel
+        SELECT e.id AS event_id,e.discord_id AS subject_id,e.discord_id AS native_id,
+               e.title,e.starts AS due,r.ends AS end_time,r.status='active' AS started,
+               a.channel_id AS post_channel,e.reminder_offsets AS event_offsets
         FROM events e JOIN role_events r ON r.id=e.discord_id
         LEFT JOIN event_announcements a ON a.native_id=e.discord_id
-        WHERE e.archived=0 AND e.state IN ('draft','planning','ready') AND r.status='scheduled'
+        WHERE e.archived=0 AND e.state IN ('draft','planning','ready','live')
+          AND r.status IN ('scheduled','active')
           AND e.starts>? AND e.starts<=?
     """,
-    "internal": """
-        SELECT id AS subject_id,title,starts AS due FROM events
-        WHERE archived=0 AND discord_id IS NULL AND state IN ('draft','planning','ready')
+    "internal": f"""
+        SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,e.discord_id AS native_id,
+               title,starts AS due,CASE WHEN open_end=0 THEN ends END AS end_time,
+               state='live' AS started,
+               e.reminder_offsets AS event_offsets
+        FROM events e
+        WHERE archived=0 AND discord_id IS NULL AND state IN ('draft','planning','ready','live')
           AND starts>? AND starts<=?
     """,
-    "event_deadline": """
-        SELECT id AS subject_id,title,deadline AS due FROM events
+    "event_deadline": f"""
+        SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,e.discord_id AS native_id,
+               title,deadline AS due
+        FROM events e
         WHERE archived=0 AND state NOT IN ('done','canceled')
           AND deadline>? AND deadline<=?
     """,
-    "task_deadline": """
-        SELECT t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
+    "task_deadline": f"""
+        SELECT {EVENT_SIDE} AS side,t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
+               CASE t.reminder_mode WHEN 'custom' THEN t.reminder_config
+                 WHEN 'group' THEN (SELECT g.task_reminders FROM groups g JOIN event_groups m
+                                    ON m.group_id=g.id WHERE m.event_id=e.id AND
+                                    g.id=t.reminder_group AND g.archived=0) END AS config,
                (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees
         FROM tasks t JOIN events e ON e.id=t.event_id
-        WHERE t.archived=0 AND t.reminders_enabled=1 AND t.state!='done'
-          AND e.archived=0 AND e.state!='canceled' AND t.deadline>? AND t.deadline<=?
+        WHERE t.archived=0 AND t.reminder_mode!='off' AND t.state!='done'
+          AND e.archived=0 AND e.state NOT IN ('done','canceled') AND t.deadline>? AND t.deadline<=?
     """,
 }
+
+
+GROUP_REMINDERS = """
+    SELECT upcoming.*, COALESCE((
+        SELECT json_group_array(json_object(
+            'channel_id', channel_id, 'offsets', json(offsets), 'role_id', role_id,
+            'user_id', NULL, 'send_dm', send_dm
+        )) FROM (
+            SELECT r.channel_id,r.offsets,r.role_id,r.send_dm FROM event_groups m
+            JOIN group_event_reminders r ON r.group_id=m.group_id AND r.kind=?
+            JOIN groups g ON g.id=m.group_id AND g.archived=0
+            WHERE m.event_id=upcoming.event_id ORDER BY m.group_id
+        )
+    ), '[]') AS group_settings FROM ({upcoming}) AS upcoming
+"""
+
+
+async def save_group_reminder(
+    db,
+    guild,
+    actor,
+    organizer_role,
+    event_role,
+    group_id,
+    kind,
+    *,
+    channel_id=None,
+    offsets=(),
+    role_id=None,
+    send_dm=False,
+):
+    if kind not in EVENT_REMINDERS:
+        raise UserError("Выбери тип напоминания о событии.")
+    async with db.transaction() as conn:
+        group = await fetch_one(
+            conn, "SELECT side FROM groups WHERE id=? AND archived=0", (group_id,)
+        )
+        if not group:
+            raise UserError("Группа удалена. Выбери другую группу.")
+        if kind == "discord" and group["side"] != "MEM":
+            raise UserError("События Discord доступны группам MEM.")
+        if channel_id is not None:
+            offsets = checked_offsets(offsets, kind)
+            audience = role_id or (event_role if kind == "discord" else None)
+            if send_dm and not audience:
+                raise UserError("Для личных напоминаний выберите роль участников.")
+            event_destination(guild, channel_id, audience, actor=actor)
+            await conn.execute(
+                "INSERT INTO group_event_reminders"
+                "(group_id,kind,channel_id,offsets,role_id,send_dm) "
+                "VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(group_id,kind) DO UPDATE SET channel_id=excluded.channel_id, "
+                "offsets=excluded.offsets,role_id=excluded.role_id,send_dm=excluded.send_dm",
+                (
+                    group_id,
+                    kind,
+                    channel_id,
+                    json.dumps(sorted(set(offsets))),
+                    role_id,
+                    int(send_dm),
+                ),
+            )
+        else:
+            await conn.execute(
+                "DELETE FROM group_event_reminders WHERE group_id=? AND kind=?", (group_id, kind)
+            )
+        await record_change(
+            conn,
+            actor.id,
+            "settings",
+            "group.event_reminders",
+            "group",
+            group_id,
+            {"kind": kind, "channel": channel_id},
+        )
 
 
 def destination(guild, channel_id, role_id=None, *, actor=None):
@@ -70,8 +178,51 @@ def destination(guild, channel_id, role_id=None, *, actor=None):
     return channel, role
 
 
+def event_destination(guild, channel_id, role_id=None, *, actor=None):
+    channel, _ = destination(guild, channel_id, actor=actor)
+    role = guild.get_role(role_id) if role_id else None
+    if role_id and (role is None or role_id == guild.id):
+        if actor is not None:
+            raise UserError("Выберите отдельную существующую роль участников.")
+        # A deleted role cancels the mention, while the configured channel still works.
+        role = None
+    if role and not role.mentionable and not channel.permissions_for(guild.me).mention_everyone:
+        role = None
+    return channel, role
+
+
+def delivery_select(send_dm):
+    return discord.ui.Select(
+        options=[
+            discord.SelectOption(label="Только канал", value="channel", default=not send_dm),
+            discord.SelectOption(
+                label="Канал и ЛС участникам", value="both", default=bool(send_dm)
+            ),
+        ]
+    )
+
+
 def discord_event_url(guild_id, native_id):
     return f"https://discord.com/events/{guild_id}/{native_id}"
+
+
+def due_offsets(offsets, due, now):
+    if now >= due:
+        return [0] if 0 in offsets else []
+    return [minutes for minutes in offsets if due - minutes * 60 <= now]
+
+
+def event_notice(guild_id, kind, row, private, minutes=None):
+    title = (
+        ""
+        if private
+        else " · **"
+        + discord.utils.escape_mentions(discord.utils.escape_markdown(row["title"]))
+        + "**"
+    )
+    url = "\n" + discord_event_url(guild_id, row["subject_id"]) if kind == "discord" else ""
+    label = "▶️ Событие началось" if minutes == 0 else f"🔔 {REMINDER_TYPES[kind]}"
+    return f"{label}{title}\n<t:{row['due']}:F> (<t:{row['due']}:R>){url}"
 
 
 def nonce_for(*key):
@@ -98,6 +249,7 @@ class Notifier:
     def __init__(self, bot):
         self.bot = bot
         self.db = bot.db
+        self.cursors = {}
 
     async def settings(self, kind):
         row = await self.db.one("SELECT * FROM reminder_settings WHERE kind=?", (kind,))
@@ -109,21 +261,28 @@ class Notifier:
             offsets=list(REMINDER_OFFSETS) if kind == "discord" else [],
             role_id=None,
             user_id=None,
+            send_dm=kind == "discord" and bool(self.bot.config.event_role_id),
         )
 
-    async def configure(self, kind, offsets, *, channel_id, role_id=None, user_id=None):
-        if kind not in REMINDER_TYPES or not offsets or set(offsets) - REMINDER_OFFSETS.keys():
-            raise UserError("Выбери тип и хотя бы один интервал.")
+    async def configure(
+        self, kind, offsets, *, channel_id, role_id=None, user_id=None, send_dm=False
+    ):
+        if kind not in REMINDER_TYPES:
+            raise UserError("Выбери тип напоминания.")
+        offsets = checked_offsets(offsets, kind)
         if kind == "discord":
-            role_id = user_id = None
+            user_id = None
         elif channel_id is None:
             raise UserError("Выбери канал для напоминаний.")
+        if send_dm and not (role_id or kind == "discord" and self.bot.config.event_role_id):
+            raise UserError("Для личных напоминаний выберите роль участников.")
         await self.db.write(
-            "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id) "
-            "VALUES(?,?,?,?,?) "
+            "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id,send_dm) "
+            "VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(kind) DO UPDATE SET channel_id=excluded.channel_id,"
-            "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id",
-            (kind, channel_id, json.dumps(sorted(set(offsets))), role_id, user_id),
+            "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id,"
+            "send_dm=excluded.send_dm",
+            (kind, channel_id, json.dumps(sorted(set(offsets))), role_id, user_id, int(send_dm)),
         )
 
     async def disable(self, kind):
@@ -158,7 +317,9 @@ class Notifier:
                 )
                 return "skipped"
             await conn.execute(
-                "UPDATE event_announcements SET status='sending' WHERE native_id=?", (native_id,)
+                "UPDATE event_announcements SET status='sending',attempts=attempts+1 "
+                "WHERE native_id=?",
+                (native_id,),
             )
         status, retry_at = "sent", 0
         try:
@@ -167,14 +328,18 @@ class Notifier:
             tags, allowed = mention_content(role, [])
             starts = post["starts"]
             await channel.send(
-                f"{tags}\n📣 **{title}**\nНачало <t:{starts}:F>\n"
+                (tags + "\n" if tags else "") + f"📣 **{title}**\nНачало <t:{starts}:F>\n"
                 f"{discord_event_url(guild.id, native_id)}",
                 allowed_mentions=allowed,
                 nonce=nonce_for("announcement", native_id),
             )
         except (UserError, discord.Forbidden, discord.NotFound) as exc:
             log.warning("Announcement %s pending: %s", native_id, exc)
-            status, retry_at = "pending", now + 300
+            status, retry_at = (
+                ("pending", now + 300 * 2 ** post["attempts"])
+                if post["attempts"] < 4
+                else ("failed", 0)
+            )
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed announcement %s: %s", native_id, exc)
             status = "uncertain"
@@ -183,6 +348,103 @@ class Notifier:
             (status, retry_at, native_id),
         )
         return status
+
+    async def subscription_offsets(self, native_id, *, now=None, member=None):
+        now = int(time.time()) if now is None else now
+        row = await self.db.one(
+            GROUP_REMINDERS.format(upcoming=UPCOMING["discord"] + " AND e.discord_id=?"),
+            ("discord", now, 2**62, native_id),
+        )
+        if row is None or row["started"]:
+            return []
+        rules = json.loads(row["group_settings"])
+        override = json.loads(row["event_offsets"]) if row["event_offsets"] is not None else None
+        if member and await self.event_muted(row["event_id"], native_id, member.id):
+            return []
+        if not rules:
+            settings = await self.settings("discord")
+            fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
+            if not (
+                settings["channel_id"] or row["post_channel"] or fallback or override is not None
+            ):
+                return []
+            rules = [settings]
+        roles = {role.id for role in member.roles} if member else None
+        offsets = set()
+        for rule in rules:
+            role = rule["role_id"] or self.bot.config.event_role_id
+            if rule["send_dm"] and role and (roles is None or role in roles):
+                offsets.update(override if override is not None else rule["offsets"])
+        return sorted(minute for minute in offsets if row["due"] - minute * 60 > now)
+
+    async def event_muted(self, event_id, native_id, user_id):
+        return await self.db.one(
+            "SELECT 1 FROM muted_event_reminders WHERE native_id=? AND user_id=? "
+            "UNION ALL SELECT 1 FROM muted_planner_reminders WHERE event_id=? AND user_id=?",
+            (native_id, user_id, event_id, user_id),
+        )
+
+    async def dispatch_event_dms(self, guild, kind, row, now, rules):
+        # Resolve all matching groups before claiming a delivery: one DM per user and interval.
+        by_role = {}
+        for rule in rules:
+            if not rule["send_dm"]:
+                continue
+            rid = rule["role_id"] or (self.bot.config.event_role_id if kind == "discord" else None)
+            due = due_offsets(rule["offsets"], row["due"], now)
+            if rid and rid != guild.id and due:
+                closest = min(due)
+                by_role[rid] = min(closest, by_role.get(rid, closest))
+        if not by_role:
+            return
+        native = row["native_id"]
+        if native:
+            candidates = [
+                r["user_id"]
+                for r in await self.db.rows(
+                    "SELECT user_id FROM interests WHERE event_id=?", (native,)
+                )
+            ]
+        else:
+            candidates = set()
+            for rid in by_role:
+                role = guild.get_role(rid)
+                if role:
+                    candidates.update(m.id for m in role.members if not m.bot)
+        opted_out = {
+            r["user_id"]
+            for r in await self.db.rows(
+                "SELECT user_id FROM muted_planner_reminders WHERE event_id=? UNION "
+                "SELECT user_id FROM muted_event_reminders WHERE native_id=?",
+                (row["event_id"], native),
+            )
+        }
+        for uid in set(candidates) - opted_out:
+            member = guild.get_member(uid)
+            roles = by_role
+            if member is not None or len(by_role) > 1:
+                if member is None:
+                    member = await verified_member(guild, uid)
+                if member is None or member.bot:
+                    continue
+                roles = {r.id: by_role[r.id] for r in member.roles if r.id in by_role}
+                if not roles:
+                    continue
+            minutes = min(roles.values())
+            await self.send_reminder(
+                guild,
+                kind,
+                row,
+                minutes,
+                None,
+                {
+                    "user_id": uid,
+                    "role_id": None,
+                    "audience": [r for r, o in roles.items() if o == minutes],
+                },
+                now,
+                ledger=f"{kind}:dm:{uid}",
+            )
 
     async def process(self, *, now=None, native_ready=True):
         guild = self.guild()
@@ -198,38 +460,179 @@ class Notifier:
             for post in posts:
                 await self.post_announcement(post["native_id"], now=now)
         fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
+        group_max = {
+            r["kind"]: r["minutes"]
+            for r in await self.db.rows(
+                "SELECT r.kind,max(j.value) AS minutes FROM group_event_reminders r "
+                "JOIN groups g ON g.id=r.group_id AND g.archived=0, json_each(r.offsets) j "
+                "GROUP BY r.kind"
+            )
+        }
+        event_max = await self.db.one(
+            "SELECT coalesce(max(j.value),0) AS minutes "
+            "FROM events e, json_each(e.reminder_offsets) j "
+            "WHERE e.archived=0 AND e.starts>? AND e.state IN ('draft','planning','ready')",
+            (now,),
+        )
         for kind, query in UPCOMING.items():
             if kind == "discord" and not native_ready:
                 continue
             settings = await self.settings(kind)
-            offsets = settings["offsets"]
-            if not offsets:
+            has_groups = kind in group_max
+            horizon = max(
+                max(settings["offsets"], default=0),
+                group_max.get(kind, 0),
+                event_max["minutes"] if kind in ("discord", "internal") else 0,
+            )
+            if kind == "task_deadline":
+                horizon = max(REMINDER_OFFSETS)
+            start_rule = kind in ("discord", "internal")
+            if not horizon and not start_rule:
                 continue
-            rows = await self.db.rows(query, (now, now + max(offsets) * 60))
+            cursor = self.cursors.get(kind, (0, 0))
+            # Catch starts between polls and during brief disconnects.
+            params = (now - 900 if start_rule else now, now + horizon * 60, *cursor)
+            if has_groups:
+                query = GROUP_REMINDERS.format(upcoming=query)
+                params = (kind, *params)
+            rows = await self.db.rows(
+                f"SELECT * FROM ({query}) WHERE (due,subject_id)>(?,?) "
+                "ORDER BY due,subject_id LIMIT 250",
+                params,
+            )
+            self.cursors[kind] = (
+                (rows[-1]["due"], rows[-1]["subject_id"]) if len(rows) == 250 else (0, 0)
+            )
             for row in rows:
-                channel_id = settings["channel_id"]
+                if start_rule and (
+                    (row["started"] and now < row["due"])
+                    or (row["end_time"] is not None and row["end_time"] <= now)
+                ):
+                    continue
+                rules = json.loads(row.get("group_settings", "[]"))
+                custom = json.loads(row["event_offsets"]) if row.get("event_offsets") else None
+                if rules:
+                    if custom is not None:
+                        rules = [rule | {"offsets": custom} for rule in rules]
+                    await self.send_group_reminders(guild, kind, row, now, rules)
+                    await self.dispatch_event_dms(guild, kind, row, now, rules)
+                    continue
+                active = settings if custom is None else settings | {"offsets": custom}
+                if kind == "task_deadline":
+                    if not row["config"]:
+                        continue
+                    active = json.loads(row["config"])
+                channel_id = active["channel_id"]
                 if kind == "discord":
                     channel_id = (
                         channel_id or row["post_channel"] or (fallback or {}).get("channel_id")
                     )
-                if not channel_id:
+                due = due_offsets(active["offsets"], row["due"], now)
+                if not due:
                     continue
-                minutes = min(offset for offset in offsets if row["due"] - offset * 60 <= now)
-                await self.send_reminder(guild, kind, row, minutes, channel_id, settings, now)
+                minutes = min(due)
+                if channel_id:
+                    await self.send_reminder(guild, kind, row, minutes, channel_id, active, now)
+                if kind in EVENT_REMINDERS and (channel_id or custom is not None):
+                    await self.dispatch_event_dms(guild, kind, row, now, [active])
+                if kind == "task_deadline":
+                    users = active.get("users", []) or (
+                        [active["user_id"]] if active.get("user_id") else []
+                    )
+                    for uid in set(users) & set(assignee_ids(row)):
+                        await self.send_reminder(
+                            guild,
+                            kind,
+                            row,
+                            minutes,
+                            None,
+                            active | {"user_id": uid},
+                            now,
+                            ledger=f"{kind}:dm:{uid}",
+                        )
 
-    async def send_reminder(self, guild, kind, row, minutes, channel_id, settings, now):
-        key = (kind, row["subject_id"], row["due"], minutes)
+    async def send_group_reminders(self, guild, kind, row, now, rules):
+        channels = {}
+        for rule in rules:
+            due = due_offsets(rule["offsets"], row["due"], now)
+            if not due:
+                continue
+            channel = rule["channel_id"]
+            minutes = min(due)
+            # If groups share a channel, the closest due interval wins. Ties use group ID order.
+            if channel not in channels or minutes < channels[channel][0]:
+                channels[channel] = (minutes, rule)
+        for channel, (minutes, rule) in channels.items():
+            await self.send_reminder(
+                guild,
+                kind,
+                row,
+                minutes,
+                channel,
+                rule,
+                now,
+                ledger=f"{kind}:group-channel:{channel}",
+            )
+
+    async def send_event_dm(self, guild, kind, row, settings, key):
+        uid = settings["user_id"]
+        member = await verified_member(guild, uid)
+        native = row["native_id"]
+        subscribed = not native or await self.db.one(
+            "SELECT 1 FROM interests i JOIN role_events r ON r.id=i.event_id "
+            "WHERE i.event_id=? AND i.user_id=? AND (r.status='scheduled' OR "
+            "(? AND r.status='active'))",
+            (native, uid, kind == "event_deadline" or key[-1] == 0),
+        )
+        muted = await self.event_muted(row["event_id"], native, uid)
+        allowed = member and any(r.id in settings["audience"] for r in member.roles)
+        due_field = "deadline" if kind == "event_deadline" else "starts"
+        active = await self.db.one(
+            f"SELECT 1 FROM events WHERE id=? AND archived=0 AND {due_field}=? "
+            "AND state NOT IN ('canceled','done') AND discord_id IS ?",
+            (row["event_id"], row["due"], native),
+        )
+        if not (subscribed and allowed and active) or muted:
+            return False
+        from .community_ui import entry_view
+
+        private = row.get("side") == "ADM" and not staff(
+            guild, member, self.bot.config.organizer_role_id
+        )
+        content = event_notice(guild.id, kind, row, private, key[-1])
+        await member.send(
+            content + "\nКнопкой можно отключить и снова включить напоминания об этом событии.",
+            view=entry_view(row["event_id"], ("mute_reminders", "Отключить напоминания")),
+            nonce=nonce_for(*key),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return True
+
+    async def send_reminder(
+        self, guild, kind, row, minutes, channel_id, settings, now, *, ledger=None
+    ):
+        key = (ledger or kind, row["subject_id"], row["due"], minutes)
         async with self.db.transaction() as conn:
             claim = await conn.execute(
                 "INSERT INTO reminder_deliveries(kind,subject_id,due,minutes,status)"
                 " VALUES(?,?,?,?,'sending') ON CONFLICT(kind,subject_id,due,minutes) "
-                "DO UPDATE SET status='sending' WHERE status='pending' AND retry_at<=?",
+                "DO UPDATE SET status='sending',attempts=attempts+1 "
+                "WHERE status='pending' AND retry_at<=? AND attempts<4",
                 (*key, now),
             )
             if not claim.rowcount:
                 return
 
-        role_id = self.bot.config.event_role_id if kind == "discord" else settings["role_id"]
+            attempts = (
+                await conn.execute_fetchall(
+                    "SELECT attempts FROM reminder_deliveries WHERE kind=? AND subject_id=? "
+                    "AND due=? AND minutes=?",
+                    key,
+                )
+            )[0][0]
+        role_id = settings["role_id"] or (
+            self.bot.config.event_role_id if kind == "discord" else None
+        )
         user_ids = {settings["user_id"]} if settings["user_id"] else set()
         if kind == "task_deadline" and not role_id and not user_ids:
             user_ids.update(assignee_ids(row))
@@ -238,17 +641,53 @@ class Notifier:
 
         status, retry_at = "sent", 0
         try:
-            channel, role = destination(guild, channel_id, role_id)
+            if not channel_id:
+                if kind in EVENT_REMINDERS:
+                    if not await self.send_event_dm(guild, kind, row, settings, key):
+                        await self.db.write(
+                            "DELETE FROM reminder_deliveries WHERE kind=? AND subject_id=? "
+                            "AND due=? AND minutes=? AND status='sending'",
+                            key,
+                        )
+                        return
+                else:
+                    from .task_dm import task_link
+
+                    task = await self.bot.planner.task(row["subject_id"])
+                    member = await verified_member(guild, settings["user_id"])
+                    if (
+                        not task
+                        or not member
+                        or member.id not in assignee_ids(task)
+                        or task["deadline"] != row["due"]
+                        or task["state"] == "done"
+                    ):
+                        raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
+                    await member.send(
+                        f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>",
+                        view=await task_link(self.bot, task["id"], member.id),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                await self.db.write(
+                    "UPDATE reminder_deliveries SET status='sent' "
+                    "WHERE kind=? AND subject_id=? AND due=? AND minutes=?",
+                    key,
+                )
+                return
+            resolve = event_destination if kind in EVENT_REMINDERS else destination
+            channel, role = resolve(guild, channel_id, role_id)
+            private = row.get("side") == "ADM" and not staff_channel(
+                guild, channel, self.bot.config.organizer_role_id
+            )
+            if private and kind == "task_deadline":
+                raise UserError("Для напоминаний ADM нужен закрытый канал организаторов.")
             users = []
             for user_id in sorted(user_ids):
                 member = guild.get_member(user_id)
                 if member and not member.bot and channel.permissions_for(member).view_channel:
                     users.append(member)
             tags, allowed = mention_content(role, users)
-            title = discord.utils.escape_mentions(discord.utils.escape_markdown(row["title"]))
-            url = "\n" + discord_event_url(guild.id, row["subject_id"]) if kind == "discord" else ""
-            due = row["due"]
-            content = f"🔔 {REMINDER_TYPES[kind]} · **{title}**\n<t:{due}:F> (<t:{due}:R>){url}"
+            content = event_notice(guild.id, kind, row, private, minutes)
             await channel.send(
                 f"{tags}\n{content}" if tags else content,
                 allowed_mentions=allowed,
@@ -256,7 +695,9 @@ class Notifier:
             )
         except (UserError, discord.Forbidden, discord.NotFound) as exc:
             log.warning("Reminder %s pending: %s", key, exc)
-            status, retry_at = "pending", now + 300
+            status, retry_at = (
+                ("pending", now + 300 * 2**attempts) if attempts < 4 else ("failed", 0)
+            )
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed reminder %s: %s", key, exc)
             status = "uncertain"

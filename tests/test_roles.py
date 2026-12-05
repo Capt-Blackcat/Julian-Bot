@@ -7,8 +7,14 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from discord.http import HTTPClient, Route
 
+from eventops.db import Database
 from eventops.domain import Planner, UserError
+from eventops.instance import acquire_instance
+from eventops.publication import UnconfirmedPublication, publication_trace
 from eventops.roles import RoleSync
 
 
@@ -77,6 +83,10 @@ class NativeEvent:
         for user_id in self.user_ids:
             yield SimpleNamespace(id=user_id, bot=False)
 
+    async def edit(self, *, status, reason):
+        self.status = status
+        return self
+
 
 class Guild:
     def __init__(self, events):
@@ -95,6 +105,9 @@ class Guild:
 
     async def fetch_scheduled_events(self):
         return self.events
+
+    async def fetch_scheduled_event(self, event_id, *, with_counts):
+        return next(event for event in self.events if event.id == event_id)
 
     async def fetch_member(self, user_id):
         if user_id not in self.members:
@@ -175,6 +188,75 @@ async def test_event_deletion(db):
     await sync.reconcile()
     await sync.event_changed(event, deleted=True)
     assert not member.role_ids
+
+
+async def test_native_completion_checks_roster_and_never_penalizes_blocked_people(db):
+    live = NativeEvent(100, [42, 43, 44], status="active")
+    upcoming = NativeEvent(101, [43])
+    guild = Guild([live, upcoming])
+    player, also_interested, blocked = (guild.member(i) for i in (42, 43, 44))
+    sync = sync_for(db, guild)
+    await sync.attendance.reset(blocked.id, 1, 14, "Действующее ограничение")
+    await sync.reconcile()
+    assert player.role_ids == also_interested.role_ids == {2}
+    assert not blocked.role_ids
+    event_id = (await db.one("SELECT id FROM events WHERE discord_id=100"))["id"]
+    _, roster = await sync.preview_attendance(event_id)
+    assert roster == {player.id, also_interested.id}
+    with pytest.raises(UserError, match="Список записи изменился"):
+        await sync.complete_with_attendance(event_id, 1, {42}, set(), set())
+    assert live.status == discord.EventStatus.active
+    assert await sync.complete_with_attendance(event_id, 1, roster, {42}, set()) == (1, 1)
+    assert live.status == discord.EventStatus.completed
+    assert not player.role_ids and also_interested.role_ids == {2}
+    assert not await db.one("SELECT 1 FROM attendance WHERE user_id=44")
+    await sync.event_changed(live, deleted=True)
+    assert (await sync.bot.planner.event(event_id))["state"] == "done"
+    assert len(await db.rows("SELECT 1 FROM jobs WHERE kind='review_setup'")) == 1
+
+
+async def test_external_completion_freezes_roll_call_before_role_removal(db):
+    live = NativeEvent(100, [42], status="active")
+    guild = Guild([live])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    live.status = discord.EventStatus.completed
+    await sync.event_changed(live)
+    assert not member.role_ids and not await db.rows("SELECT 1 FROM interests")
+    assert await sync.attendance.roster(1) == {42}
+    assert not await db.rows("SELECT 1 FROM attendance")
+    assert await db.one("SELECT 1 FROM jobs WHERE kind='roll_call'")
+
+
+async def test_active_event_end_time_prompts_staff_even_without_discord_finish(db):
+    live = NativeEvent(100, [42], status="active")
+    guild = Guild([live])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.reconcile()
+    await db.write("UPDATE role_events SET ends=? WHERE id=100", (int(time.time()) - 1,))
+    await sync.expire()
+    await sync.expire()
+    assert not member.role_ids
+    assert await sync.attendance.roster(1) == {42}
+    jobs = await db.rows("SELECT kind FROM jobs WHERE kind!='interest_dm'")
+    assert jobs == [{"kind": "roll_call"}]
+    assert (await db.one("SELECT closed_at FROM event_closures"))["closed_at"] is None
+
+
+async def test_interest_click_while_blocked_creates_private_notice_without_role(db):
+    upcoming = NativeEvent(100)
+    guild = Guild([upcoming])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    await sync.attendance.reset(member.id, 1, 14, "Действующее ограничение")
+    await sync.reconcile()
+    await sync.delta(upcoming, member.id, True)
+    await sync.delta(upcoming, member.id, True)
+    assert not member.calls
+    notices = await db.rows("SELECT data FROM jobs WHERE kind='interest_dm'")
+    assert len(notices) == 1 and json.loads(notices[0]["data"])["blocked_until"]
 
 
 async def test_restart_removes_stale_untracked_roles(db):
@@ -312,7 +394,9 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     guild.create_scheduled_event = AsyncMock(return_value=native)
     sync = sync_for(db, guild)
     future = int(time.time()) + 1000
-    eid = await sync.bot.planner.create_event("Party", future, future + 1000, "Group", 42, 42)
+    eid = await sync.bot.planner.create_event(
+        "Party", future, future + 1000, "Ивент", 42, 42, description="Описание"
+    )
     tid = await sync.bot.planner.add_task(eid, "Prep", 42, None, None, 42)
     assert await sync.announce(eid, "Discord voice", 42) == 500
     await sync.event_changed(native)
@@ -321,6 +405,167 @@ async def test_announce_preserves_tasks_and_prevents_duplicates(db):
     with pytest.raises(UserError, match="уже связано"):
         await sync.announce(eid, "Discord voice", 42)
     guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_publication_claim_survives_concurrent_import_and_confirmation(db):
+    guild = Guild([])
+    writer = sync_for(db, guild)
+    native = NativeEvent(101)
+    native.name = "Встреча"
+    starts = int(native.start_time.timestamp())
+    eid = await writer.bot.planner.create_event(
+        native.name, starts, starts + 600, "Ивент", 42, 42, description="Подготовка"
+    )
+    task = await writer.bot.planner.add_task(eid, "Подготовить", 42, None, None, 42)
+    peer_db = Database(db.path)
+    await peer_db.open()
+    try:
+        peer = sync_for(peer_db, guild)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def create(**options):
+            entered.set()
+            await release.wait()
+            return native
+
+        guild.create_scheduled_event = AsyncMock(side_effect=create)
+        running = asyncio.create_task(writer.announce(eid, "Площадка", 42, post=(11, None)))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            await peer.event_changed(native)
+            with pytest.raises(UserError, match="выполняется"):
+                await peer.announce(eid, "Площадка", 43)
+            assert await db.rows("SELECT id FROM events") == [{"id": eid}]
+        finally:
+            release.set()
+            assert await running == 101
+        lookalike = NativeEvent(102)
+        lookalike.name, lookalike.start_time = native.name, native.start_time
+        await peer.event_changed(lookalike)
+        await peer.event_changed(native)
+        assert [
+            r["discord_id"] for r in await db.rows("SELECT discord_id FROM events ORDER BY id")
+        ] == [101, 102]
+        assert (await writer.bot.planner.tasks(eid))[0]["id"] == task
+        assert await db.rows("SELECT event_id,channel_id,role_id FROM event_announcements") == [
+            {"event_id": eid, "channel_id": 11, "role_id": None}
+        ]
+        assert await db.rows("SELECT event_id FROM audit WHERE action='event.announce'") == [
+            {"event_id": eid}
+        ]
+        guild.create_scheduled_event.assert_awaited_once()
+    finally:
+        await peer_db.close()
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_exact_native_receipt_reconciles_only_untouched_import(db, edited):
+    native = NativeEvent(505)
+    guild = Guild([native])
+    sync = sync_for(db, guild)
+    starts = int(native.start_time.timestamp())
+    eid = await sync.bot.planner.create_event(
+        native.name, starts, starts + 600, "Ивент", 42, 42, description="Карточка"
+    )
+    # A previous importer wrote this independent row before the creation reply was linked.
+    await sync.event_changed(native)
+    imported = (await db.one("SELECT id FROM events WHERE discord_id=505"))["id"]
+    if edited:
+        await sync.bot.planner.add_task(imported, "Не потерять", 42, None, None, 42)
+    guild.create_scheduled_event = AsyncMock(return_value=native)
+    if edited:
+        for _ in range(2):
+            with pytest.raises(UserError, match="собственные данные"):
+                await sync.announce(eid, "Площадка", 42)
+        assert await sync.bot.planner.tasks(imported)
+        assert (await db.one("SELECT native_id FROM publication_requests"))["native_id"] == 505
+    else:
+        await sync.announce(eid, "Площадка", 42)
+        assert await db.rows("SELECT id FROM events WHERE archived=0") == [{"id": eid}]
+        assert (await db.one("SELECT archived,discord_id FROM events WHERE id=?", (imported,))) == {
+            "archived": 1,
+            "discord_id": None,
+        }
+        assert (await sync.bot.planner.event(eid))["discord_id"] == 505
+    guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_lost_create_reply_recovers_by_unique_audit_reason(db):
+    guild = Guild([])
+    guild.me.guild_permissions.view_audit_log = True
+    sync = sync_for(db, guild)
+    start = int(time.time()) + 600
+    eid = await sync.bot.planner.create_event(
+        "Встреча", start, start + 600, "Ивент", 42, 42, description="Подготовка"
+    )
+    guild.create_scheduled_event = AsyncMock(side_effect=TimeoutError())
+    with pytest.raises(UserError, match="Ответ Discord потерян"):
+        await sync.announce(eid, "Площадка", 42, post=(11, None))
+    audit_reason = guild.create_scheduled_event.await_args.kwargs["reason"]
+    native = NativeEvent(501)
+    guild.events = [native]
+
+    async def audit_logs(**kwargs):
+        assert kwargs["user"] is guild.me
+        yield SimpleNamespace(reason="другое событие", target=SimpleNamespace(id=777))
+        yield SimpleNamespace(reason=audit_reason, target=native)
+
+    guild.audit_logs = audit_logs
+    restarted = sync_for(db, guild)
+    assert await restarted.announce(eid, "Площадка", 42) == native.id
+    assert (await db.one("SELECT native_id FROM event_announcements"))["native_id"] == native.id
+    assert not await db.rows("SELECT * FROM publication_requests")
+    guild.create_scheduled_event.assert_awaited_once()
+
+
+async def test_discord_http_does_not_repeat_uncertain_event_creation(monkeypatch):
+    calls = []
+
+    async def user(request):
+        return web.json_response({"id": "1"})
+
+    async def create(request):
+        calls.append(request.method)
+        return web.json_response({"message": "Gateway failure"}, status=502)
+
+    app = web.Application()
+    app.router.add_get("/users/@me", user)
+    app.router.add_post("/guilds/1/scheduled-events", create)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(Route, "BASE", str(server.make_url("/")).rstrip("/"))
+        client = HTTPClient(asyncio.get_running_loop(), http_trace=publication_trace())
+        try:
+            await client.static_login("local-test")
+            with pytest.raises(UnconfirmedPublication):
+                await client.request(
+                    Route("POST", "/guilds/{guild_id}/scheduled-events", guild_id=1), json={}
+                )
+            assert calls == ["POST"]
+        finally:
+            await client.close()
+
+
+async def test_channel_only_reconciliation_without_managing_roles(db):
+    guild = Guild([NativeEvent(501, users=[42])])
+    member = guild.member()
+    sync = sync_for(db, guild)
+    sync.bot.config.event_role_id = None
+    guild.fail_members = True
+    assert await sync.reconcile()
+    assert await db.rows("SELECT user_id FROM interests WHERE event_id=501") == [{"user_id": 42}]
+    assert await db.one("SELECT id FROM events WHERE discord_id=501")
+    assert member.calls == []
+
+
+def test_second_local_instance_blocked_until_first_closes(tmp_path):
+    lock = acquire_instance(10, 20, tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="уже запущен"):
+            acquire_instance(10, 20, tmp_path)
+        acquire_instance(10, 21, tmp_path).close()
+    finally:
+        lock.close()
+    acquire_instance(10, 20, tmp_path).close()
 
 
 async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(db):
@@ -338,13 +583,13 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
         native.name,
         start,
         start + 5_400,
-        "Тест",
+        "Ивент",
         42,
         42,
         description=native.description,
     )
     image = b"\x89PNG\r\n\x1a\n"
-    with pytest.raises(UserError, match="выбери голосовой канал или укажи место"):
+    with pytest.raises(UserError, match="выбери голосовой канал"):
         await sync.announce(event, None, 42)
     # A concurrent retry waits for the first announcement's local link.
     results = await asyncio.gather(
@@ -361,7 +606,9 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
     assert options["end_time"] == native.end_time
     assert (await planner.event(event))["ends"] == start + 5_400
 
-    second = await planner.create_event("Вторая игра", start, start + 10, "Тест", 42, 42)
+    second = await planner.create_event(
+        "Вторая игра", start, start + 10, "Ивент", 42, 42, description="Описание"
+    )
     guild.create_scheduled_event.return_value = NativeEvent(501)
     await sync.announce(second, "Внешняя площадка", 42)
     options = guild.create_scheduled_event.await_args.kwargs
@@ -378,7 +625,7 @@ async def test_voice_can_publish_without_end_but_external_needs_one(db):
     sync = sync_for(db, guild)
     start = int(time.time()) + 500
     event = await sync.bot.planner.create_event(
-        "Party", start, start + 1, "Group", 42, 42, open_end=True
+        "Party", start, start + 1, "Ивент", 42, 42, open_end=True, description="Описание"
     )
     with pytest.raises(UserError, match="должно быть окончание"):
         await sync.announce(event, "Внешнее место", 42)
@@ -464,8 +711,8 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
         SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
     )
     with pytest.raises(UserError, match="права"):
-        await sync.edit_calendar_event(event_id, 42, description="")
-    assert native.edit.await_args.kwargs["description"] is None
+        await sync.edit_calendar_event(event_id, 42, description="Отказ Discord")
+    assert native.edit.await_args.kwargs["description"] == "Отказ Discord"
     assert (await sync.bot.planner.event(event_id))["description"] == "Свежее"
     with pytest.raises(UserError, match="нужен конец"):
         await sync.edit_calendar_event(event_id, 42, ends=None)
@@ -516,3 +763,23 @@ async def test_cancel_published_event_stops_upcoming_notifications_and_preserves
     assert not await db.rows("SELECT * FROM interests WHERE event_id=500")
     entry = await db.one("SELECT actor_id FROM audit WHERE action='event.cancel'")
     assert entry["actor_id"] == 42
+
+
+async def test_auto_start_once_and_skip_stale_or_cancelled_events(db):
+    now = int(time.time())
+    live, late, cancelled = [NativeEvent(i) for i in (101, 102, 103)]
+    guild = Guild([live, late, cancelled])
+    sync = sync_for(db, guild)
+    for event, start in ((live, now), (late, now - 2000), (cancelled, now - 1)):
+        event.entity_type = discord.EntityType.voice
+        event.start_time = datetime.fromtimestamp(start, UTC)
+        event.edit = AsyncMock(wraps=event.edit)
+        await sync.store_event_change(event)
+    cancelled.status = discord.EventStatus.canceled
+    await asyncio.gather(sync.start_due(now=now), sync.start_due(now=now))
+    await sync_for(db, guild).start_due(now=now + 5)
+    live.edit.assert_awaited_once()
+    late.edit.assert_not_awaited()
+    cancelled.edit.assert_not_awaited()
+    ledger = await db.rows("SELECT native_id,outcome FROM native_starts ORDER BY native_id")
+    assert [row["outcome"] for row in ledger] == ["started", "late", "canceled"]

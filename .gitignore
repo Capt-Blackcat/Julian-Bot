@@ -8,3 +8,12 @@ data/
 *.egg-info/
 build/
 dist/
+*.sqlite
+*.sqlite3
+*.db
+*-wal
+*-shm
+*.zip
+*.log
+.env.*
+!.env.example

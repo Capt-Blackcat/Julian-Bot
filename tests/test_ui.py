@@ -33,7 +33,9 @@ async def test_public_embed_never_contains_private_metadata(planner, eid):
 
 async def test_calendar_pagination_does_not_drop_events(planner):
     for n in range(19):
-        await planner.create_event(f"Event {n}", 100 + n, 500, "Group", 42, 42)
+        await planner.create_event(
+            f"Event {n}", 100 + n, 500, "Ивент", 42, 42, description="Описание"
+        )
     rows = await planner.list_events(0, 1000, private=True)
     count = 0
     for page in range(3):
@@ -71,7 +73,9 @@ def member(role_ids=(), admin=False):
     # A minimal Discord Member without relying on private library constructors.
     from unittest.mock import Mock
 
-    return Mock(spec=discord.Member, roles=value.roles, guild_permissions=value.guild_permissions)
+    return Mock(
+        spec=discord.Member, id=42, roles=value.roles, guild_permissions=value.guild_permissions
+    )
 
 
 @pytest.mark.parametrize(
@@ -86,7 +90,9 @@ def member(role_ids=(), admin=False):
 )
 def test_organizer_access_uses_ids_not_role_names(roles, admin, expected):
     bot = SimpleNamespace(config=SimpleNamespace(guild_id=1, organizer_role_id=3))
-    interaction = SimpleNamespace(guild_id=1, user=member(roles, admin))
+    interaction = SimpleNamespace(
+        guild_id=1, guild=SimpleNamespace(id=1, owner_id=99), user=member(roles, admin)
+    )
     assert organizer(bot, interaction) is expected
     interaction.guild_id = 999
     assert not organizer(bot, interaction)
@@ -100,6 +106,7 @@ async def test_role_revocation_blocks_existing_view():
     user.id = 42
     interaction = SimpleNamespace(
         guild_id=1,
+        guild=SimpleNamespace(id=1, owner_id=99),
         user=user,
         response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
     )
@@ -113,19 +120,24 @@ async def test_command_tree_constructs_and_serializes():
     bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
     commands = bot.tree.get_commands()
     assert {c.name for c in commands} == {
-        "календарь",
-        "событие",
-        "задача",
-        "журнал",
-        "сервис",
-        "группа",
-        "напоминания",
+        "орг",
         "помощь",
         "help",
+        "я",
+        "профиль",
+        "персонажи",
+        "фракция",
+        "репутация",
+        "ачивки",
     }
     for command in commands:
         payload = command.to_dict(bot.tree)
-        assert payload["default_member_permissions"] == 0
+        assert payload["default_member_permissions"] == (
+            None
+            if command.name
+            in ("профиль", "помощь", "help", "я", "персонажи", "ачивки", "репутация", "фракция")
+            else 0
+        )
         assert len(payload["description"]) <= 100
         assert len(payload.get("options", [])) <= 25
 
@@ -135,7 +147,9 @@ async def test_command_tree_constructs_and_serializes():
         if not isinstance(command, discord.app_commands.Group)
     }
     view = HelpView(bot, 42)
-    interaction = SimpleNamespace(guild_id=1, user=member([3]))
+    interaction = SimpleNamespace(
+        guild_id=1, guild=SimpleNamespace(id=1, owner_id=99), user=member([3])
+    )
     documented = []
     for page, (_, _, entries) in enumerate(HELP_SECTIONS):
         embed = view.render(interaction, page)
@@ -149,10 +163,11 @@ async def test_command_tree_constructs_and_serializes():
 
 async def test_both_help_commands_hide_commands_without_organizer_role():
     bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
-    user = member(admin=True)
+    user = member()
     user.id = 42
     interaction = SimpleNamespace(
         guild_id=1,
+        guild=SimpleNamespace(id=1, owner_id=99),
         user=user,
         response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
     )
@@ -160,17 +175,18 @@ async def test_both_help_commands_hide_commands_without_organizer_role():
         await bot.tree.get_command(name).callback(interaction)
         message = interaction.response.send_message.await_args.kwargs
         assert message["ephemeral"]
-        assert message["embed"].title == "Доступ закрыт"
-        assert not message["embed"].fields and message["view"] is discord.utils.MISSING
+        assert message["embed"].title == "Julian · Профиль"
+        assert not any(field.name.startswith("/орг") for field in message["embed"].fields)
+        assert message["view"]
 
     user.roles = [SimpleNamespace(id=3)]
-    await bot.tree.get_command("help").callback(interaction)
+    await bot.tree.get_command("орг").get_command("помощь").callback(interaction)
     view = interaction.response.send_message.await_args.kwargs["view"]
     next_page = next(item for item in view.children if getattr(item, "label", "") == "Дальше →")
     user.roles = []
     await next_page.callback(interaction)
     new = interaction.response.edit_message.await_args.kwargs
-    assert new["embed"].title == "Доступ закрыт"
+    assert new["embed"].title == "Julian · Участнику"
     assert not new["embed"].fields and new["view"] is None
     await bot.close()
 

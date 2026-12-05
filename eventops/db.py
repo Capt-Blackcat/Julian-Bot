@@ -4,13 +4,15 @@ from pathlib import Path
 
 import aiosqlite
 
-from .domain import DEFAULT_GROUPS, group_key, register_group
+from .community_db import PROFILE_SCHEMA, TASK_DM_SCHEMA
+from .migrations import MIGRATIONS, migrate
 
 GROUP_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS groups (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
-        name_key TEXT NOT NULL UNIQUE,
+        name_key TEXT NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('ADM','MEM')),
         archived INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS event_groups (
@@ -18,10 +20,11 @@ GROUP_SCHEMA = (
         group_id INTEGER NOT NULL REFERENCES groups(id),
         PRIMARY KEY(event_id, group_id)
     )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS group_names_active ON groups(name_key) WHERE archived=0",
     "CREATE INDEX IF NOT EXISTS event_groups_by_group ON event_groups(group_id, event_id)",
 )
-GROUP_SEEDS = ", ".join(f"('{name}','{group_key(name)}')" for name in DEFAULT_GROUPS)
-SCHEMA_VERSION = 9
+FOUNDATION_VERSION = 30101
+APPLICATION_ID = 0x4A554C33  # JUL3
 
 EVENT_COLUMNS = """
  id INTEGER PRIMARY KEY,
@@ -140,15 +143,46 @@ CREATE TABLE IF NOT EXISTS reminder_deliveries (
  retry_at INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(kind,subject_id,due,minutes)
 );
-{{group_seed}}
-PRAGMA user_version={SCHEMA_VERSION};
+{TASK_DM_SCHEMA}
+{PROFILE_SCHEMA}
+CREATE TABLE IF NOT EXISTS instance (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ guild_id INTEGER NOT NULL,
+ native_group_id INTEGER REFERENCES groups(id),
+ organizer_role_id INTEGER,
+ event_role_id INTEGER,
+ timezone TEXT,
+ default_time TEXT,
+ voice_channel_id INTEGER,
+ cover BLOB,
+ revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE changes (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ correlation TEXT NOT NULL,
+ guild_id INTEGER NOT NULL,
+ actor_id INTEGER,
+ category TEXT NOT NULL,
+ operation TEXT NOT NULL,
+ object_type TEXT NOT NULL,
+ object_id INTEGER NOT NULL,
+ revision INTEGER NOT NULL,
+ result TEXT NOT NULL DEFAULT 'ok',
+ detail TEXT NOT NULL,
+ created INTEGER NOT NULL DEFAULT (unixepoch()),
+ UNIQUE(object_type,object_id,revision)
+);
+CREATE INDEX changes_filter ON changes(guild_id,category,created,id);
+PRAGMA application_id={APPLICATION_ID};
+PRAGMA user_version={FOUNDATION_VERSION};
 COMMIT;
 """
 
 
 class Database:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, guild_id: int = 1):
         self.path = path
+        self.guild_id = guild_id
         self.lock = asyncio.Lock()
         self.conn = None
 
@@ -158,120 +192,47 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         try:
             version = (await self.conn.execute_fetchall("PRAGMA user_version"))[0][0]
-            if version not in (0, 4, 5, 6, 7, 8, SCHEMA_VERSION):
+            identity = (await self.conn.execute_fetchall("PRAGMA application_id"))[0][0]
+            contents = await self.conn.execute_fetchall(
+                "SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1"
+            )
+            if version == 0 and not contents and not identity:
+                await self.conn.executescript(SCHEMA)
+            elif version not in (FOUNDATION_VERSION, *MIGRATIONS) or identity != APPLICATION_ID:
                 raise RuntimeError(
-                    f"Для чистого запуска укажи новый DATABASE_PATH в .env. "
-                    f"Существующая база: {self.path} (версия {version})."
+                    "Файл несовместим с Julian III. Укажи новый DATABASE_PATH в .env. "
+                    f"Версия схемы {version}."
                 )
-            if version == 0:
-                tables = await self.conn.execute_fetchall(
-                    "SELECT name FROM sqlite_master WHERE type='table' "
-                    "AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            await self.conn.execute("PRAGMA foreign_keys=ON")
+            async with self.transaction() as conn:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO instance(id,guild_id) VALUES(1,?)", (self.guild_id,)
                 )
-                if tables:
-                    raise RuntimeError(f"Укажи новый DATABASE_PATH в .env: {self.path}.")
-            if version in (4, 5, 6):
-                await self.migrate_events()
-            if version in (4, 5, 6, 7):
-                await self.migrate_notifications()
-            if 4 <= version < SCHEMA_VERSION:
-                await self.migrate_task_assigners()
-            seeds = ""
-            if version == 0:
-                seeds = (
-                    f"INSERT INTO groups(name,name_key) VALUES {GROUP_SEEDS} "
-                    "ON CONFLICT DO NOTHING;"
+                guild = (await conn.execute_fetchall("SELECT guild_id FROM instance WHERE id=1"))[0]
+                if guild[0] != self.guild_id:
+                    raise RuntimeError(
+                        "Эта база принадлежит другому серверу. Проверь DATABASE_PATH."
+                    )
+            await migrate(self)
+            await self.conn.execute(
+                "UPDATE deliveries SET status='uncertain' WHERE status='sending'"
+            )
+            await self.conn.execute("UPDATE jobs SET status='uncertain' WHERE status='sending'")
+            await self.conn.execute(
+                "UPDATE task_assignment_dm SET status='uncertain' WHERE status='sending'"
+            )
+            for table in ("event_announcements", "reminder_deliveries"):
+                await self.conn.execute(
+                    f"UPDATE {table} SET status='uncertain' WHERE status='sending'"
                 )
-            await self.conn.executescript(SCHEMA.replace("{group_seed}", seeds))
+            await self.conn.execute(
+                "UPDATE profile_shares SET status='uncertain' WHERE id IN ("
+                "SELECT subject_id FROM jobs WHERE kind='share_own' AND status='uncertain')"
+            )
+            await self.conn.commit()
         except BaseException:
             await self.close()
             raise
-
-    async def migrate_events(self):
-        # Keep child tables and event IDs while replacing the old NOT NULL columns.
-        await self.conn.execute("PRAGMA foreign_keys=OFF")
-        try:
-            async with self.transaction() as conn:
-                version = (await conn.execute_fetchall("PRAGMA user_version"))[0][0]
-                if version >= 7:
-                    return
-                description = "description" if version >= 5 else "''"
-                deadline = "deadline" if version >= 6 else "NULL"
-                fields = "id,title,starts,ends,state,owner_id,discord_id,open_end,archived"
-                old_groups = await conn.execute_fetchall("SELECT id,group_name FROM events")
-                await conn.execute(f"CREATE TABLE events_v7 ({EVENT_COLUMNS})")
-                await conn.execute(
-                    f"INSERT INTO events_v7({fields},description,deadline) "
-                    f"SELECT {fields},{description},{deadline} FROM events"
-                )
-                await conn.execute("DROP TABLE events")
-                await conn.execute("ALTER TABLE events_v7 RENAME TO events")
-                await conn.execute("CREATE INDEX events_dates ON events(archived, starts, ends)")
-                for statement in GROUP_SCHEMA:
-                    await conn.execute(statement)
-                group_ids = {
-                    group_key(name): (await register_group(conn, name))["id"]
-                    for name in DEFAULT_GROUPS
-                }
-                memberships = []
-                for event_id, name in old_groups:
-                    name = " ".join(name.split())
-                    if not name:
-                        continue
-                    key = group_key(name)
-                    if key not in group_ids:
-                        group_ids[key] = (await register_group(conn, name))["id"]
-                    memberships.append((event_id, group_ids[key]))
-                await conn.executemany(
-                    "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)", memberships
-                )
-                await conn.execute("DROP TABLE IF EXISTS event_publish_defaults")
-                violations = await conn.execute_fetchall("PRAGMA foreign_key_check")
-                if violations:
-                    raise RuntimeError("Нарушены связи в базе. Обновление отменено.")
-                await conn.execute("PRAGMA user_version=7")
-        finally:
-            await self.conn.execute("PRAGMA foreign_keys=ON")
-
-    async def migrate_notifications(self):
-        async with self.transaction() as conn:
-            group_columns = await conn.execute_fetchall("PRAGMA table_info(groups)")
-            if "archived" not in {row["name"] for row in group_columns}:
-                await conn.execute("ALTER TABLE groups ADD archived INTEGER NOT NULL DEFAULT 0")
-            task_columns = await conn.execute_fetchall("PRAGMA table_info(tasks)")
-            if task_columns and "creator_id" not in {row["name"] for row in task_columns}:
-                await conn.execute("ALTER TABLE tasks ADD creator_id INTEGER")
-                await conn.execute(
-                    "ALTER TABLE tasks ADD reminders_enabled INTEGER NOT NULL DEFAULT 1"
-                )
-                await conn.execute(
-                    "UPDATE tasks SET creator_id=(SELECT actor_id FROM audit "
-                    "WHERE task_id=tasks.id AND action='task.create' ORDER BY id LIMIT 1)"
-                )
-
-    async def migrate_task_assigners(self):
-        async with self.transaction() as conn:
-            columns = await conn.execute_fetchall("PRAGMA table_info(task_assignees)")
-            if not columns or "assigned_by" in {row["name"] for row in columns}:
-                return
-            await conn.execute("ALTER TABLE task_assignees ADD assigned_by INTEGER")
-            await conn.execute(
-                """UPDATE task_assignees AS assignment SET assigned_by=(
-                    SELECT entry.actor_id FROM audit AS entry
-                    WHERE entry.task_id=assignment.task_id
-                    AND entry.action IN ('task.create','task.edit','task.block')
-                    AND EXISTS (
-                        SELECT 1 FROM json_each(entry.detail, CASE entry.action
-                            WHEN 'task.create' THEN '$.assignees' ELSE '$.assignees.now' END)
-                        WHERE value=assignment.user_id
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM json_each(entry.detail, '$.assignees.was')
-                        WHERE value=assignment.user_id
-                    )
-                    ORDER BY entry.id DESC LIMIT 1
-                )"""
-            )
 
     async def close(self):
         if self.conn:
