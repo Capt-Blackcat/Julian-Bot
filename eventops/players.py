@@ -154,7 +154,7 @@ def install_player_panel(bot, org):
     @org.command(name="вклад", description="Виды и учёт вклада")
     async def contribution(
         interaction: discord.Interaction,
-        действие: Literal["список", "создать", "изменить", "архивировать", "назначить", "снять"],
+        действие: Literal["список", "создать", "изменить", "архивировать", "назначить", "снять"] = "список",
         тип: int | None = None,
         название: str | None = None,
         эмодзи: str | None = None,
@@ -167,13 +167,11 @@ def install_player_panel(bot, org):
         await interaction.response.defer(ephemeral=True)
         p = bot.community.profiles
         if действие == "список":
-            rows = await bot.db.rows(
-                "SELECT id,name,emoji FROM contribution_types WHERE archived=0 ORDER BY id LIMIT 25"
-            )
-            content = (
-                "\n".join(f"#{r['id']} · {r['emoji']} {escaped(r['name'])}" for r in rows)
-                or "Типов вклада пока нет."
-            )
+            from .dashboard import ContributionCatalog, OrganizerDashboard
+
+            panel = ContributionCatalog(OrganizerDashboard(bot, interaction.user.id))
+            await interaction.followup.send(embed=await panel.render(), view=panel, ephemeral=True)
+            return
         elif действие in ("назначить", "снять"):
             if not (тип and событие and участник and not участник.bot):
                 raise UserError("Выбери тип, событие и участника.")
@@ -193,7 +191,7 @@ def install_player_panel(bot, org):
                 else None
             )
             if действие != "создать" and not before:
-                raise UserError("Тип вклада недоступен.")
+                raise UserError("Выбери существующий вид вклада через /с вклад.")
             name = название or (before or {}).get("name")
             if not name:
                 raise UserError("Укажи название типа вклада.")

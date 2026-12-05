@@ -363,7 +363,9 @@ class Profiles:
                     (event_id, user_id, kind),
                 )
 
-    async def set_contribution_type(self, name, emoji, actor, *, type_id=None, archived=False):
+    async def set_contribution_type(
+        self, name, emoji, actor, *, type_id=None, archived=False, expected=None
+    ):
         name = clean_entry(name, 60, "Тип вклада")
         async with self.db.transaction() as conn:
             before = (
@@ -373,6 +375,10 @@ class Profiles:
             )
             if type_id and (not before or before["archived"]):
                 raise UserError("Тип вклада недоступен.")
+            if expected is not None and (
+                not before or any(before[k] != expected[k] for k in ("id", "name", "emoji"))
+            ):
+                raise UserError("Вклад уже изменён. Открой каталог заново.")
             key = group_key(name)
             if not archived and await fetch_one(
                 conn,

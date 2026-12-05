@@ -96,6 +96,7 @@ class OrganizerDashboard(SafeView):
             ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),
             ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),
             ("Отзывы", "💬", 1, lambda: ReviewDashboard(self)),
+            ("Вклады", "🏅", 1, lambda: ContributionCatalog(self)),
             ("Настройки", "⚙️", 2, lambda: SettingsDashboard(self)),
             ("Журнал", "📖", 2, lambda: GrepView(bot, uid, {})),
         ):
@@ -215,7 +216,7 @@ class AchievementForm(discord.ui.Modal):
             self.add_item(discord.ui.Label(text="Участник", component=self.recipient))
         else:
             self.name = discord.ui.TextInput(max_length=60, placeholder="Например, первый доклад")
-            self.emoji = discord.ui.TextInput(max_length=64, placeholder="Например, 🏅")
+            self.emoji = discord.ui.TextInput(max_length=256, placeholder="Например, 🏅")
             self.add_item(discord.ui.Label(text="Название", component=self.name))
             self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
 
@@ -233,12 +234,130 @@ class AchievementForm(discord.ui.Modal):
                 raise UserError("Ачивка недоступна.")
             await profiles.grant(current["name"], user_id, view.user_id)
         else:
-            icon = checked_emoji(str(self.emoji), interaction.guild)
+            icon = await checked_emoji(str(self.emoji), interaction.guild, view.bot)
             view.selected = await profiles.achievement(str(self.name), icon, view.user_id)
         await interaction.edit_original_response(embed=await view.render(), view=view)
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
+
+
+class ContributionCatalog(OrganizerCatalog):
+    async def render(self):
+        rows = await self.bot.db.rows(
+            "SELECT t.id,t.name,t.emoji,(SELECT count(*) FROM contribution_grants g "
+            "WHERE g.type_id=t.id) AS grants FROM contribution_types t "
+            "WHERE t.archived=0 ORDER BY t.name_key,t.id"
+        )
+        self.clear_items()
+        # Keep the new or edited item visible, even after its name changes.
+        if getattr(self, "focus", False):
+            index = next((i for i, row in enumerate(rows) if row["id"] == self.selected), None)
+            if index is not None:
+                self.page = index // 8
+            self.focus = False
+        shown = self.choose(rows, placeholder="Выбрать вид вклада")
+        embed = discord.Embed(
+            title="🏅 Виды вклада",
+            description="\n".join(
+                f"#{r['id']} · {r['emoji']} **{escaped(r['name'])}** · назначений {r['grants']}"
+                for r in shown
+            )
+            or "Вкладов пока нет. Создай первый.",
+            color=ADM_COLOR,
+        )
+        selected = next((r for r in shown if r["id"] == self.selected), None)
+
+        async def make(interaction):
+            require_organizer(self.bot, interaction, user_id=self.user_id)
+            await interaction.response.send_modal(ContributionEditForm(self))
+
+        action(self, "Создать", "➕", 2, make, primary=True)
+        if selected:
+            embed.set_footer(text=f"Выбран: {selected['name']}")
+
+            async def edit(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await interaction.response.send_modal(ContributionEditForm(self, selected))
+
+            async def archive(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await replace_view(interaction, ContributionArchive(self, selected))
+
+            action(self, "Изменить", "✏️", 2, edit)
+            button = action(self, "Удалить", "🗑️", 2, archive)
+            button.style = discord.ButtonStyle.danger
+        return embed
+
+
+class ContributionEditForm(discord.ui.Modal):
+    def __init__(self, view, chosen=None):
+        super().__init__(title="Изменить вклад" if chosen else "Новый вклад", timeout=600)
+        self.view, self.chosen = view, chosen
+        self.name = discord.ui.TextInput(
+            max_length=60, default=chosen["name"] if chosen else None
+        )
+        self.emoji = discord.ui.TextInput(
+            max_length=256, required=False, default=chosen["emoji"] if chosen else None,
+            placeholder="Например, 🎭 или :fire:",
+        )
+        self.add_item(discord.ui.Label(text="Название", component=self.name))
+        self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
+
+    async def on_submit(self, interaction):
+        view = self.view
+        require_organizer(view.bot, interaction, user_id=view.user_id)
+        await interaction.response.defer()
+        raw = str(self.emoji).strip()
+        if self.chosen and raw == self.chosen["emoji"]:
+            icon = raw
+        else:
+            icon = await checked_emoji(raw, interaction.guild, view.bot) if raw else ""
+        view.selected = await view.bot.community.profiles.set_contribution_type(
+            str(self.name), icon, view.user_id,
+            type_id=self.chosen["id"] if self.chosen else None,
+            expected=self.chosen,
+        )
+        view.focus = True
+        await interaction.edit_original_response(embed=await view.render(), view=view)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class ContributionArchive(SafeView):
+    def __init__(self, parent, chosen):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent, self.chosen = parent, chosen
+
+    async def render(self):
+        self.clear_items()
+        embed = discord.Embed(
+            title="Удалить вид вклада?",
+            description=(
+                f"**{escaped(self.chosen['name'])}** будет скрыт из доступных видов вклада. "
+                "История уже начисленного вклада сохранится."
+            ),
+            color=ADM_COLOR,
+        )
+
+        async def confirm(interaction):
+            require_organizer(self.bot, interaction, user_id=self.user_id)
+            await interaction.response.defer()
+            await self.bot.community.profiles.set_contribution_type(
+                self.chosen["name"], self.chosen["emoji"], self.user_id,
+                type_id=self.chosen["id"], archived=True, expected=self.chosen,
+            )
+            self.parent.selected = None
+            await interaction.edit_original_response(
+                embed=await self.parent.render(), view=self.parent
+            )
+            self.stop()
+
+        button = action(self, "Подтвердить удаление", "🗑️", 0, confirm)
+        button.style = discord.ButtonStyle.danger
+        add_back_button(self, self.parent, label="Отмена", row=0)
+        return embed
 
 
 class ReviewDashboard(OrganizerCatalog):
