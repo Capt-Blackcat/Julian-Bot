@@ -303,7 +303,7 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert snapshot["counts"]["player"] == snapshot["counts"]["mapper"] == 1
     assert snapshot["events"][0]["title"] == "Закрытый турнир"
     assert snapshot["characters"][0]["emoji"] == "🦇"
-    assert snapshot["achievements"][0]["name"] == "Бессонный маппер"
+    assert [a["name"] for a in snapshot["achievements"]] == ["Бессонный маппер", "Закрытый турнир"]
     assert snapshot["kudos"][0]["author_id"] == owner.id
     assert (await ProfileView(bot, member.id, snapshot).render()).title == "👤 Профиль участника"
     group_id = snapshot["all_groups"][0][0]
@@ -537,3 +537,63 @@ async def test_new_task_inherits_persisted_group_reminders(db, planner, eid):
         "reminder_group": group["group_id"],
         "reminder_mode": "group",
     }
+
+
+async def test_character_after_review_and_corrected_attendance(community_env, eid):
+    from eventops.community_ui import CharacterEditor, CommunityButton
+    from eventops.recovery import apply_restore
+
+    bot, guild, owner, member, absent, *_ = community_env
+    profiles = bot.community.profiles
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.community.attendance.close(eid, None, owner.id, {absent.id}, {absent.id}, {member.id})
+    await bot.db.write("UPDATE event_closures SET feedback_thread=12 WHERE event_id=?", (eid,))
+    form = FeedbackForm(bot, eid, member.id, criteria=[], scores=[])
+    form.identity._values = ["yes"]
+    form.comment._value = "Спасибо!"
+    await bot.db.write("UPDATE instance SET review_criteria='[]' WHERE id=1")
+    click = SimpleNamespace(
+        client=bot,
+        guild=None,
+        guild_id=None,
+        user=member,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await form.on_submit(click)
+    entry = click.followup.send.await_args.kwargs["view"].children[0]
+    assert entry.custom_id == f"julian:community:feedback_character:{eid}"
+    click.user = absent
+    with pytest.raises(UserError):
+        await entry.open_entry(click)
+    click.user = member
+    await CommunityButton(entry.item, "feedback_character", eid).open_entry(click)
+    card = click.followup.send.await_args.kwargs["view"]
+    editor = CharacterEditor(card, None)
+    for field, value in (
+        ("name", "Лиса"),
+        ("emoji", "🦊"),
+        ("story", "Следопыт"),
+        ("quote", "Я вернусь"),
+    ):
+        getattr(editor, field + "_input")._value = value
+    editor.status._values = ["missing"]
+    await editor.on_submit(click)
+    character = card.snapshot["characters"][0]
+    assert (character["quote"], character["status"]) == ("Я вернусь", "missing")
+    editor = CharacterEditor(card, character)
+    editor.status._values = ["dead"]
+    await editor.on_submit(click)
+    with pytest.raises(UserError, match="воскресить"):
+        await profiles.character(member.id, "Лиса", "🦊", "", edit="Лиса", status="alive")
+    with pytest.raises(UserError, match="воскресить"):
+        await profiles.remove_character(member.id, "Лиса")
+    last = await bot.db.one("SELECT max(id) AS id FROM changes WHERE operation='character.edit'")
+    with pytest.raises(UserError, match="воскресить"):
+        await apply_restore(bot.db, last["id"], owner.id, "Откат статуса")
+    assert not (await profiles.snapshot(absent.id))["achievements"]
+    await bot.community.attendance.correct(eid, member.id, owner.id, "excused", "Исправление")
+    assert not (await profiles.snapshot(member.id))["achievements"]
+    with pytest.raises(UserError):
+        await entry.open_entry(click)

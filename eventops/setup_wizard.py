@@ -630,7 +630,9 @@ class GroupEventForm(WizardForm, title="Напоминания о события
                 default=", ".join(str(n) + " мин" for n in json.loads(saved.get("offsets", "[]")))
                 or None,
             ),
-            "Можно перечислить несколько значений через запятую.",
+            "Через запятую. 0 — в момент начала."
+            if kind in ("discord", "internal")
+            else "Положительные интервалы через запятую.",
         )
         self.role = self.field(
             "Роль участников",

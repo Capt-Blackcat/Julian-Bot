@@ -10,7 +10,7 @@ from .attendance import reputation_name, reputation_text
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
-from .reminder_intervals import format_offsets
+from .reminder_intervals import reminder_timing
 from .ui import escaped, stamp
 
 log = logging.getLogger(__name__)
@@ -27,7 +27,7 @@ def grant_notice(reputation, offsets):
         f"баланс {reputation['score']:+d} · непогашенных неявок {reputation['strikes']}."
     )
     reminder = (
-        f"За {format_offsets(offsets)} вас уведомят о начале события повторно, "
+        f"{reminder_timing(offsets).capitalize()} вас уведомят о начале события повторно, "
         "все изменения также будут сообщены."
         if offsets
         else "Об изменениях события сообщим отдельно."
@@ -800,7 +800,7 @@ class Community:
                     event["discord_id"], member=member
                 )
                 blurb = "Напоминания · " + (
-                    "за " + format_offsets(offsets) if offsets else "нет предстоящих"
+                    reminder_timing(offsets) if offsets else "нет предстоящих"
                 )
         elif kind == "event_cancelled":
             title, blurb = "Событие отменено", escaped(data["title"])
@@ -814,7 +814,7 @@ class Community:
             if not subscription:
                 return "skipped"
             event = await self.db.one(
-                "SELECT title FROM events WHERE discord_id=? AND archived=0", (subject,)
+                "SELECT id,title FROM events WHERE discord_id=? AND archived=0", (subject,)
             )
             title = event["title"] if event else "Запись на событие"
             current = await self.attendance.reputation(member.id)
@@ -829,8 +829,14 @@ class Community:
                 )
             else:
                 blurb = "Твоя запись учтена.\n" + reputation_text(current)
-            view = entry_view(subject, ("mute_event", "Отключить напоминания"))
-            blurb += "\nКнопка отключает только напоминания о начале этого события."
+            muted = await self.bot.notifier.event_muted((event or {}).get("id"), subject, member.id)
+            action = (
+                ("unmute_event", "Включить напоминания")
+                if muted
+                else ("mute_event", "Отключить напоминания")
+            )
+            view = entry_view(subject, action)
+            blurb += "\nКнопкой можно отключить и снова включить напоминания об этом событии."
         elif kind == "reputation_dm":
             title = "Репутация на сервере"
             if "reason" in data:

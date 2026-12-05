@@ -118,9 +118,15 @@ async def test_faction_exclusivity_delegation_and_disband(db):
 async def test_upgrade_351_preserves_star_ids_and_resolves_legacy_factions(tmp_path, monkeypatch):
     db = Database(tmp_path / "previous.sqlite3")
     with monkeypatch.context() as legacy:
-        legacy.delitem(MIGRATIONS, 30502)
+        for version in list(MIGRATIONS):
+            if version >= 30502:
+                legacy.delitem(MIGRATIONS, version)
         await db.open()
     try:
+        await db.write(
+            "INSERT INTO characters(id,user_id,name,name_key,emoji,story) "
+            "VALUES(7,42,'Лиса','лиса','🦊','Следопыт')"
+        )
         for i in (1, 2):
             await db.write(
                 "INSERT INTO factions(id,name,name_key,color,marker) VALUES(?,?,?,1,?)",
@@ -136,6 +142,11 @@ async def test_upgrade_351_preserves_star_ids_and_resolves_legacy_factions(tmp_p
         await db.close()
     await db.open()
     try:
+        assert await db.one("SELECT story,quote,status FROM characters WHERE id=7") == {
+            "story": "Следопыт",
+            "quote": "",
+            "status": "alive",
+        }
         assert await db.one("SELECT id,message FROM kudos") == {"id": 81, "message": "Спасибо"}
         assert await db.rows("SELECT faction_id FROM faction_members WHERE user_id=7") == [
             {"faction_id": 2}

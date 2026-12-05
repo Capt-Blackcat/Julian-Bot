@@ -14,7 +14,7 @@ class NewFaction(Form, title="Создать фракцию"):
     name_field = discord.ui.TextInput(
         label="Название", max_length=60, placeholder="Название вашей фракции"
     )
-    color = discord.ui.TextInput(label="Цвет роли", max_length=9, placeholder="#3366CC или 3368652")
+    color = discord.ui.TextInput(label="Цвет роли", max_length=9, placeholder="sRGB · #F22F23")
 
     def __init__(self, panel):
         super().__init__()
@@ -218,7 +218,7 @@ def install_factions(bot):
         await apply(interaction, фракция, "delete_template", value=шаблон)
 
     @group.command(name="цвет", description="Изменить цвет роли фракции")
-    @app_commands.describe(цвет="Например, #3366CC или 3368652.")
+    @app_commands.describe(цвет="sRGB · например, #F22F23")
     async def color(interaction: discord.Interaction, фракция: int, цвет: str):
         await apply(interaction, фракция, "color", value=цвет)
 

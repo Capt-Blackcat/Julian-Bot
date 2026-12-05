@@ -25,6 +25,8 @@ CONTRIBUTIONS = {
 }
 NAME_LIMIT = 50
 STORY_LIMIT = 350
+CHARACTER_STATUSES = {"alive": "Жив", "missing": "Без вести", "dead": "Мёртв"}
+DEAD_WARNING = "Погибшего персонажа нельзя воскресить или использовать снова."
 ACHIEVEMENT_LIMIT = 60
 KUDOS_LIMIT = 120
 CUSTOM_EMOJI = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:(\d{15,22})>")
@@ -121,14 +123,20 @@ class Profiles:
             for event in events.values():
                 event["groups"] = [g for g in event["groups"] if g["id"] in chosen]
         characters = await self.db.rows(
-            "SELECT id,name,emoji,story FROM characters WHERE user_id=? ORDER BY id",
+            "SELECT id,name,emoji,story,quote,status,revision FROM characters "
+            "WHERE user_id=? ORDER BY id",
             (user_id,),
         )
         achievements = await self.db.rows(
             "SELECT a.id,a.name,a.emoji,g.actor_id,g.granted_at FROM achievement_grants g "
             "JOIN achievements a ON a.id=g.achievement_id "
-            "WHERE g.user_id=? ORDER BY g.granted_at DESC,a.id DESC",
-            (user_id,),
+            "WHERE g.user_id=? UNION ALL "
+            "SELECT -e.id,e.title,'🎟️',NULL,p.happened_at FROM attendance p "
+            "JOIN events e ON e.id=p.event_id WHERE p.user_id=? AND p.status='present' "
+            "AND e.archived=0 AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
+            "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM' AND gr.archived=0) "
+            "ORDER BY granted_at DESC,id DESC",
+            (user_id, user_id),
         )
         kudos = await self.db.rows(
             "SELECT author_id,rowid AS id,message,day FROM kudos WHERE user_id=? "
@@ -164,11 +172,27 @@ class Profiles:
     async def show_all_groups(self, user_id):
         await self.db.write("DELETE FROM preferences WHERE user_id=?", (user_id,))
 
-    async def character(self, user_id, name, emoji, story, *, edit=None, actor=None):
+    async def character(
+        self,
+        user_id,
+        name,
+        emoji,
+        story,
+        *,
+        edit=None,
+        actor=None,
+        quote=None,
+        status=None,
+        previous=None,
+    ):
         name = clean_entry(name, NAME_LIMIT, "Имя персонажа")
         story = clean_entry(story, STORY_LIMIT, "Слово", optional=True)
         if not emoji or len(emoji) > 64:
             raise UserError("Укажи тотем персонажа.")
+        if status is not None and status not in CHARACTER_STATUSES:
+            raise UserError("Выбери статус персонажа.")
+        if quote is not None:
+            quote = clean_entry(quote, 240, "Цитата", optional=True)
         key = group_key(name)
         day = datetime.now(self.timezone).date().isoformat()
         actor = user_id if actor is None else actor
@@ -189,11 +213,24 @@ class Profiles:
             )
             if duplicate and (not before or duplicate["id"] != before["id"]):
                 raise UserError("У тебя уже есть персонаж с таким именем.")
-            values = (name, key, emoji, story)
+            if before and before["status"] == "dead":
+                raise UserError(DEAD_WARNING)
+            if previous is not None and (
+                not before or (before["id"], before["revision"]) != previous
+            ):
+                raise UserError("Персонаж изменился. Открой его карточку ещё раз.")
+            values = (
+                name,
+                key,
+                emoji,
+                story,
+                quote if quote is not None else (before or {}).get("quote", ""),
+                status if status is not None else (before or {}).get("status", "alive"),
+            )
             if before:
                 char_id = before["id"]
                 await conn.execute(
-                    "UPDATE characters SET name=?,name_key=?,emoji=?,story=?,"
+                    "UPDATE characters SET name=?,name_key=?,emoji=?,story=?,quote=?,status=?,"
                     "revision=revision+1 WHERE id=?",
                     (*values, char_id),
                 )
@@ -208,8 +245,8 @@ class Profiles:
                     raise UserError("Можно создать до двух персонажей за сутки.")
                 char_id = await allocate_id(conn, "character")
                 await conn.execute(
-                    "INSERT INTO characters(id,user_id,name,name_key,emoji,story) "
-                    "VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO characters(id,user_id,name,name_key,emoji,story,quote,status) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
                     (char_id, user_id, *values),
                 )
                 await conn.execute(
@@ -237,6 +274,8 @@ class Profiles:
             )
             if not before:
                 raise UserError("Персонаж с таким именем не найден.")
+            if before["status"] == "dead":
+                raise UserError(DEAD_WARNING)
             await conn.execute("DELETE FROM characters WHERE id=?", (before["id"],))
             await record_change(
                 conn,

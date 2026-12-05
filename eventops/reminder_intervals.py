@@ -20,9 +20,9 @@ def normalize_offsets(offsets):
     if (
         not values
         or len(values) > MAX_INTERVALS
-        or any(type(value) is not int or not 1 <= value <= MAX_OFFSET for value in values)
+        or any(type(value) is not int or not 0 <= value <= MAX_OFFSET for value in values)
     ):
-        raise ValueError(f"Укажи до {MAX_INTERVALS} интервалов от минуты до 365 дней.")
+        raise ValueError(f"Укажи до {MAX_INTERVALS} интервалов от 0 минут до 365 дней.")
     return values
 
 
@@ -40,6 +40,8 @@ def parse_offsets(text, default_unit="мин"):
 
 
 def format_offset(minutes):
+    if minutes == 0:
+        return "в момент начала"
     for unit, forms in (
         ("нед", ("неделю", "недели", "недель")),
         ("д", ("день", "дня", "дней")),
@@ -56,3 +58,11 @@ def format_offset(minutes):
 
 def format_offsets(offsets):
     return ", ".join(format_offset(minutes) for minutes in sorted(set(offsets), reverse=True))
+
+
+def reminder_timing(offsets):
+    advance = [minute for minute in offsets if minute > 0]
+    parts = ["за " + format_offsets(advance)] if advance else []
+    if 0 in offsets:
+        parts.append("в момент начала")
+    return " и ".join(parts)

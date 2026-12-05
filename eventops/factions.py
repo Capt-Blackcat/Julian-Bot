@@ -27,7 +27,7 @@ def parse_color(value):
         return int(raw[1:], 16)
     if re.fullmatch(r"[0-9]{1,8}", raw) and int(raw) <= 0xFFFFFF:
         return int(raw)
-    raise UserError("Введите цвет в формате #3366CC или число от 0 до 16777215.")
+    raise UserError("Укажите цвет sRGB, например #F22F23.")
 
 
 async def queue(conn, fid, uid=0):

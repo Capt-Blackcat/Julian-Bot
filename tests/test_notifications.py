@@ -245,7 +245,7 @@ async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
             group,
             kind,
             channel_id=11,
-            offsets=[60, 30, 15],
+            offsets=[60, 30, 15, 0],
             role_id=7 if personal else None,
             send_dm=personal,
         )
@@ -269,7 +269,7 @@ async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
         guild_id=None,
         user=people[0],
         client=notifier.bot,
-        response=SimpleNamespace(send_message=AsyncMock()),
+        response=SimpleNamespace(edit_message=AsyncMock()),
     )
     await CommunityButton(view.children[0], "mute_reminders", eid).open_entry(click)
     await Notifier(notifier.bot).process(now=due - 900)
@@ -278,3 +278,37 @@ async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
     assert people[2].send.await_count == (0 if kind == "discord" else 2)
     if kind == "discord":
         assert await db.one("SELECT 1 FROM interests WHERE event_id=991 AND user_id=42")
+
+    restored_view = click.response.edit_message.await_args.kwargs["view"]
+    assert restored_view.children[0].custom_id == f"julian:community:unmute_reminders:{eid}"
+    if kind == "discord":
+        await db.write("INSERT INTO muted_event_reminders VALUES(991,42)")
+        await db.write("UPDATE role_events SET status='active' WHERE id=991")
+    await restored_view.children[0].open_entry(click)
+    await restored_view.children[0].open_entry(click)
+    if kind == "discord":
+        legacy = CommunityButton(view.children[0].item, "mute_event", 991)
+        await legacy.open_entry(click)
+        await db.write("INSERT INTO muted_planner_reminders VALUES(?,42)", (eid,))
+        await db.write("INSERT INTO muted_event_reminders VALUES(991,44)")
+        await click.response.edit_message.await_args.kwargs["view"].children[0].open_entry(click)
+        assert not await notifier.event_muted(eid, 991, 42)
+        assert await notifier.event_muted(eid, 991, 44)
+    await db.write("UPDATE events SET state='live' WHERE id=?", (eid,))
+    await Notifier(notifier.bot).process(now=due + 3)
+    await Notifier(notifier.bot).process(now=due + 33)
+    assert people[0].send.await_count == 2
+    assert "Событие началось" in people[0].send.await_args.args[0]
+    assert channels[11].send.await_count == 4
+
+
+async def test_zero_only_rule_skips_early_and_stale_events(notifications, planner):
+    notifier, channels = notifications
+    for name, starts in (("Давнее", NOW - 3600), ("Начало", NOW)):
+        await planner.create_event(name, starts, None, "Ивент", 42, 42, description="Встреча")
+    await notifier.configure("internal", [0], channel_id=11)
+    await notifier.process(now=NOW - 1)
+    channels[11].send.assert_not_awaited()
+    await notifier.process(now=NOW)
+    channels[11].send.assert_awaited_once()
+    assert "Начало" in channels[11].send.await_args.args[0]

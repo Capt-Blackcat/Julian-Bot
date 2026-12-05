@@ -31,7 +31,7 @@ from .notifications import (
     event_destination,
     event_offsets,
 )
-from .reminder_intervals import EXAMPLE, format_offsets
+from .reminder_intervals import EXAMPLE, reminder_timing
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 8
@@ -928,7 +928,9 @@ class EventActions(SafeView):
         custom = event["reminder_offsets"]
         embed.add_field(
             name="🔔 До старта",
-            value="За " + format_offsets(json.loads(custom)) if custom else "По правилам группы",
+            value=reminder_timing(json.loads(custom)).capitalize()
+            if custom
+            else "По правилам группы",
             inline=False,
         )
         for label, emoji, callback in (
@@ -987,14 +989,14 @@ class EventReminderForm(discord.ui.Modal, title="Напоминания до с�
             required=False,
             max_length=240,
             placeholder=EXAMPLE,
-            default=format_offsets(json.loads(custom)) if custom else None,
+            default=", ".join(f"{n} мин" for n in json.loads(custom)) if custom else None,
         )
         self.add_item(discord.ui.Label(text="Единица для чисел без подписи", component=self.unit))
         self.add_item(
             discord.ui.Label(
                 text="Интервалы",
                 component=self.intervals,
-                description="Через запятую. Пустое поле возвращает правила группы или сервера.",
+                description="0 — в момент начала. Пусто — по правилам группы или сервера.",
             )
         )
 
@@ -1208,14 +1210,17 @@ class ReminderSettingsModal(discord.ui.Modal):
         super().__init__(title=REMINDER_TYPES[kind], timeout=600)
         self.bot, self.user_id, self.kind = bot, user_id, kind
         native = kind == "discord"
+        choices = dict(REMINDER_OFFSETS)
+        if kind in ("discord", "internal"):
+            choices[0] = "В момент начала"
         self.offsets = discord.ui.Select(
             min_values=1,
-            max_values=len(REMINDER_OFFSETS),
+            max_values=len(choices),
             options=[
                 discord.SelectOption(
                     label=label, value=str(minutes), default=minutes in settings["offsets"]
                 )
-                for minutes, label in REMINDER_OFFSETS.items()
+                for minutes, label in choices.items()
             ],
         )
         self.channel = discord.ui.ChannelSelect(

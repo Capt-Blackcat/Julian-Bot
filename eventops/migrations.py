@@ -286,6 +286,11 @@ MIGRATIONS = {
         "INSERT OR REPLACE INTO faction_sync(faction_id,user_id) SELECT id,0 FROM factions "
         "WHERE id NOT IN (SELECT faction_id FROM faction_members)",
     ),
+    30503: (
+        "ALTER TABLE characters ADD COLUMN quote TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE characters ADD COLUMN status TEXT NOT NULL DEFAULT 'alive' "
+        "CHECK(status IN ('alive','missing','dead'))",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

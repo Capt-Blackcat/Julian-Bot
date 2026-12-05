@@ -162,7 +162,7 @@ async def restore_tree(conn, row, detail):
 
 
 SNAPSHOTS = {
-    "character": ("characters", "id", "user_id name name_key emoji story revision"),
+    "character": ("characters", "id", "user_id name name_key emoji story revision quote status"),
     "preset": ("profile_presets", "id", "user_id name name_key layout"),
     "contribution": ("contribution_types", "id", "name name_key emoji archived legacy_key"),
     "achievement": ("achievements", "id", "name name_key emoji created_by archived"),
@@ -243,6 +243,13 @@ async def apply_restore(db, action_id, actor, reason):
             table, id_column, columns = SNAPSHOTS[row["object_type"]]
             keys = columns.split()
             before = detail["before"]
+            if row["object_type"] == "character":
+                current = await fetch_one(conn, "SELECT status FROM characters WHERE id=?", (pk,))
+                if current and current["status"] == "dead":
+                    from .profiles import DEAD_WARNING
+
+                    raise UserError(DEAD_WARNING)
+                before = {"quote": "", "status": "alive"} | before
             values = tuple(before[k] for k in keys)
             try:
                 if op.endswith(".delete") and row["object_type"] not in (

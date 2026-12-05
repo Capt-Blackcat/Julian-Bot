@@ -8,7 +8,7 @@ from .access import organizer
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import NO_PINGS, REVIEW_COMMENT_LIMIT, review_questions, review_scores, staff
 from .domain import UserError
-from .profiles import CONTRIBUTIONS
+from .profiles import CHARACTER_STATUSES, CONTRIBUTIONS, DEAD_WARNING
 from .ui import add_back_button, error_reply, escaped, selected_people
 
 PAGE = 25
@@ -446,26 +446,41 @@ class CharacterEditor(Form, title="Персонаж"):
             ("name", "Имя", 50, "Имя персонажа"),
             ("emoji", "Тотем", 64, "Например, 🦊"),
             ("story", "Слово", 350, "Что рассказать о персонаже?"),
+            ("quote", "Цитата", 240, "Фраза персонажа после события"),
         ):
             field = discord.ui.TextInput(
                 default=(previous or {}).get(key),
                 max_length=limit,
-                required=key != "story",
+                required=key in ("name", "emoji"),
                 placeholder=example,
             )
             setattr(self, key + "_input", field)
             self.add_item(discord.ui.Label(text=label, component=field))
+        self.status = discord.ui.Select(
+            options=[
+                discord.SelectOption(
+                    label=label, value=key, default=key == (previous or {}).get("status", "alive")
+                )
+                for key, label in CHARACTER_STATUSES.items()
+            ]
+        )
+        self.add_item(
+            discord.ui.Label(text="Статус", description=DEAD_WARNING, component=self.status)
+        )
 
     async def on_submit(self, interaction):
         from .access import require_home
         from .profiles import checked_emoji
 
         card = self.card
-        require_home(card.bot, interaction)
+        if card.feedback_event is None:
+            require_home(card.bot, interaction)
         await card.check(interaction)
         if card.snapshot["user_id"] != interaction.user.id:
             raise UserError("Открой свой профиль.")
-        emoji = checked_emoji(str(self.emoji_input), interaction.guild)
+        emoji = checked_emoji(
+            str(self.emoji_input), interaction.guild or card.bot.get_guild(card.bot.config.guild_id)
+        )
         await interaction.response.defer()
         await card.bot.community.profiles.character(
             card.user_id,
@@ -473,8 +488,13 @@ class CharacterEditor(Form, title="Персонаж"):
             emoji,
             str(self.story_input),
             edit=self.previous["name"] if self.previous else None,
+            previous=(self.previous["id"], self.previous["revision"]) if self.previous else None,
+            quote=str(self.quote_input),
+            status=self.status.values[0],
         )
         card.snapshot = await card.bot.community.profiles.snapshot(card.user_id)
+        if card.feedback_event is not None:
+            card.snapshot["layout"] = ["characters"]
         card.selected = None
         await card.redraw(interaction)
 
@@ -487,10 +507,18 @@ class ProfileView(CommunityView):
         "kudos": "Звёзды",
     }
 
-    def __init__(self, bot, viewer, snapshot, *, allow_dm=False, return_to=None):
+    def __init__(
+        self, bot, viewer, snapshot, *, allow_dm=False, return_to=None, feedback_event=None
+    ):
         super().__init__(bot, viewer, allow_dm=allow_dm)
         self.snapshot, self.tab, self.selected = snapshot, "events", None
         self.return_to = return_to
+        self.feedback_event = feedback_event
+
+    async def check(self, interaction):
+        await super().check(interaction)
+        if self.feedback_event is not None:
+            await check_feedback_character(self.bot, interaction, self.feedback_event)
 
     async def render(self):
         self.clear_items()
@@ -535,7 +563,10 @@ class ProfileView(CommunityView):
         if (
             self.tab == "characters"
             and self.snapshot["user_id"] == self.user_id
-            and not self.allow_dm
+            and (
+                (not self.allow_dm and "all_groups" in self.snapshot)
+                or self.feedback_event is not None
+            )
         ):
 
             def editor(label, previous):
@@ -549,7 +580,7 @@ class ProfileView(CommunityView):
                 self.add_item(button)
 
             editor("Создать персонажа", None)
-            if self.selected is not None:
+            if self.selected is not None and records[self.selected].get("status") != "dead":
                 editor("Редактировать", records[self.selected])
         if not records:
             embed.set_footer(text=f"{self.TABS[self.tab]} · пока пусто")
@@ -592,9 +623,17 @@ class ProfileView(CommunityView):
                 if data["starts"]:
                     value += f" · <t:{data['starts']}:D>"
             elif self.tab == "characters":
-                value = f"{data['emoji']} {escaped(data['story']) or 'Слово пока не добавлено.'}"
+                status = CHARACTER_STATUSES[data.get("status", "alive")]
+                value = f"{data['emoji']} {status}"
+                if data["story"]:
+                    value += "\n" + escaped(data["story"])
+                if data.get("quote"):
+                    value += "\n«" + escaped(data["quote"]) + "»"
             elif self.tab == "achievements":
-                value = f"{data['emoji']} Выдал <@{data['actor_id']}> · <t:{data['granted_at']}:D>"
+                source = (
+                    f"Выдал <@{data['actor_id']}>" if data["actor_id"] else "За участие в событии"
+                )
+                value = f"{data['emoji']} {source} · <t:{data['granted_at']}:D>"
             else:
                 value = f"От <@{data['author_id']}> · {data['day']}\n{escaped(data['message'])}"
             embed.add_field(name=escaped(label(data))[:256], value=value[:1024], inline=False)
@@ -701,7 +740,25 @@ class FeedbackForm(Form, title="Впечатления о событии"):
             str(self.comment),
             revision=self.entry["revision"] if self.entry else None,
         )
-        await interaction.followup.send("Ответ сохранён.", ephemeral=True)
+        await interaction.followup.send(
+            "Ответ сохранён. Хотите добавить персонажа или обновить его цитату и статус? "
+            + DEAD_WARNING,
+            view=entry_view(self.event_id, ("feedback_character", "🎭 Персонажи")),
+            ephemeral=True,
+        )
+
+
+async def check_feedback_character(bot, interaction, event_id):
+    guild = bot.get_guild(bot.config.guild_id)
+    uid = interaction.user.id
+    if interaction.guild_id is not None or not guild or not await bot.community.member(guild, uid):
+        raise UserError("Открой сообщение об отзыве в своих ЛС с Julian.")
+    if not await bot.db.one(
+        "SELECT 1 FROM feedback f JOIN attendance a USING(event_id,user_id) "
+        "WHERE f.event_id=? AND f.user_id=? AND a.status='present'",
+        (event_id, uid),
+    ):
+        raise UserError("Эта кнопка доступна после отправки своего отзыва.")
 
 
 async def card_snapshot(community, card_id):
@@ -776,29 +833,53 @@ class CommunityButton(
             return
         if interaction.guild_id is not None:
             raise UserError("Открой это сообщение в ЛС с Julian.")
-        if self.action == "mute_reminders":
-            await bot.db.write(
-                "INSERT OR IGNORE INTO muted_planner_reminders SELECT id,? FROM events WHERE id=?",
-                (interaction.user.id, self.subject),
-            )
-            await interaction.response.send_message(
-                "Личные напоминания об этом событии отключены.", ephemeral=True
-            )
-            return
-        if self.action == "mute_event":
-            await bot.db.write(
-                "INSERT OR IGNORE INTO muted_event_reminders SELECT event_id,user_id "
-                "FROM interests WHERE event_id=? AND user_id=?",
-                (self.subject, interaction.user.id),
-            )
-            await interaction.response.send_message(
-                "Напоминания об этом событии отключены. Запись на событие сохранена.",
-                ephemeral=True,
-            )
+        if self.action in ("mute_event", "unmute_event", "mute_reminders", "unmute_reminders"):
+            native = self.action.endswith("_event")
+            mute = self.action.startswith("mute_")
+            uid = interaction.user.id
+            async with bot.db.transaction() as conn:
+                if mute and native:
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO muted_event_reminders SELECT event_id,user_id "
+                        "FROM interests WHERE event_id=? AND user_id=?",
+                        (self.subject, uid),
+                    )
+                elif mute:
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO muted_planner_reminders "
+                        "SELECT id,? FROM events WHERE id=?",
+                        (uid, self.subject),
+                    )
+                else:
+                    # Subscription and reminder buttons use different IDs for the same event.
+                    planner_id = "(SELECT id FROM events WHERE discord_id=?)" if native else "?"
+                    native_id = "?" if native else "(SELECT discord_id FROM events WHERE id=?)"
+                    await conn.execute(
+                        "DELETE FROM muted_planner_reminders "
+                        f"WHERE event_id={planner_id} AND user_id=?",
+                        (self.subject, uid),
+                    )
+                    await conn.execute(
+                        "DELETE FROM muted_event_reminders "
+                        f"WHERE native_id={native_id} AND user_id=?",
+                        (self.subject, uid),
+                    )
+            action = ("unmute_" if mute else "mute_") + ("event" if native else "reminders")
+            label = "Включить напоминания" if mute else "Отключить напоминания"
+            await interaction.response.edit_message(view=entry_view(self.subject, (action, label)))
             return
         if self.action == "attendance":
             await interaction.response.defer(ephemeral=True, thinking=True)
             await open_attendance(bot, interaction, self.subject)
+            return
+        if self.action == "feedback_character":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await check_feedback_character(bot, interaction, self.subject)
+            snapshot = await bot.community.profiles.snapshot(interaction.user.id)
+            snapshot["layout"] = ["characters"]
+            await ProfileView(
+                bot, interaction.user.id, snapshot, allow_dm=True, feedback_event=self.subject
+            ).open(interaction)
             return
         guild = bot.get_guild(bot.config.guild_id)
         member = await bot.community.member(guild, interaction.user.id) if guild else None
