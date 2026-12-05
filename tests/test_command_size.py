@@ -50,11 +50,20 @@ async def test_all_guild_slash_commands_fit_discord_limit(tmp_path, monkeypatch)
     upsert = AsyncMock(return_value=[])
     monkeypatch.setattr(bot._connection, "application_id", 1)
     monkeypatch.setattr(bot.http, "bulk_upsert_guild_commands", upsert)
+    global_upsert = AsyncMock(return_value=[])
+    monkeypatch.setattr(bot.http, "bulk_upsert_global_commands", global_upsert)
     try:
-        bot.tree.copy_global_to(guild=guild)
-        await bot.tree.sync(guild=guild)
+        await bot.sync_commands()
         upsert.assert_awaited_once()
         definitions = upsert.await_args.kwargs["payload"]
+        assert all(cmd["name"] != "отзыв" for cmd in definitions)
+        global_upsert.assert_awaited_once()
+        (dm_command,) = global_upsert.await_args.kwargs["payload"]
+        assert dm_command["name"] == "отзыв" and dm_command["contexts"] == [1]
+        assert dm_command["integration_types"] == [0]
+        assert [sub["name"] for sub in dm_command["options"]] == ["лс"]
+        assert bot.tree.get_command("с", guild=guild) is not None
+        definitions = [*definitions, dm_command]
         sizes = {cmd["name"]: command_size(cmd) for cmd in definitions if cmd["type"] == 1}
         assert "с" in sizes and "орг" not in sizes
         for name, size in sizes.items():

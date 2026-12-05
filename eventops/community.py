@@ -7,6 +7,7 @@ import discord
 from .access import staff
 from .access import staff_channel as private_log
 from .attendance import reputation_name, reputation_text
+from .bot_feedback import DM_HINT
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
@@ -368,6 +369,7 @@ class Community:
                             escaped(task["event_title"]) if visible_event else "Закрытое событие"
                         )
                         await member.send(
+                            content=DM_HINT,
                             embed=discord.Embed(
                                 title=f"Тебе назначили задачу #{task['id']} · {task['title']}",
                                 description=(
@@ -642,7 +644,11 @@ class Community:
                 embed.add_field(
                     name="До правки", value=(summary + "\n" + escaped(before["comment"]))[:1024]
                 )
-            await channel.send(embed=embed, allowed_mentions=NO_PINGS)
+            await channel.send(
+                content=None if private else DM_HINT,
+                embed=embed,
+                allowed_mentions=NO_PINGS,
+            )
             async with self.db.transaction() as conn:
                 key = (
                     f"review-post:{feedback_id}"
@@ -867,7 +873,7 @@ class Community:
             title, blurb = "Запрос на профиль", f"<@{data['owner']}> отклонил запрос."
         elif kind == "achievement":
             title = "Новое достижение"
-            blurb = f"{data['emoji']} **{escaped(data['name'])}** · выдал <@{data['actor']}>."
+            blurb = f"{data['emoji']} **{escaped(data['name'])}**"
         elif kind == "star":
             title = "Тебе подарили звёздочку"
             blurb = f"⭐ От <@{data['actor']}>\n{escaped(data['message'])}"
@@ -875,6 +881,7 @@ class Community:
             raise RuntimeError(f"Unknown DM kind: {kind}")
         options = {"view": view} if view else {}
         await member.send(
+            content=DM_HINT,
             embed=discord.Embed(title=title[:256], description=blurb, color=color),
             allowed_mentions=NO_PINGS,
             **options,

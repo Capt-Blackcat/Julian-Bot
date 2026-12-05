@@ -11,6 +11,7 @@ from .ui import SafeView
 
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
+    "bot_feedback_channel",
     "setup_role_id",
     "organizer_role_id",
     "event_role_id",

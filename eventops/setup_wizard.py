@@ -97,7 +97,8 @@ class SetupWizard(SafeView):
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.voice_channel_id,i.revision,i.native_group_id,i.setup_role_id, "
+            "SELECT i.voice_channel_id,i.bot_feedback_channel,i.revision,"
+            "i.native_group_id,i.setup_role_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -174,6 +175,11 @@ class SetupWizard(SafeView):
                     value=f"<#{post['channel_id']}> · {mention}",
                     inline=False,
                 )
+            inbox = self.values["bot_feedback_channel"]
+            embed.add_field(
+                name="Отзывы о Julian", value=f"<#{inbox}>" if inbox else "Канал не выбран"
+            )
+            self.modal("Отзывы о Julian", BotFeedbackChannel, emoji="✉️")
             self.modal("Голосовой", VoiceForm, emoji="🔊")
             self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
         elif self.step == 3:
@@ -491,6 +497,26 @@ class RolesForm(WizardForm, title="Роли Julian"):
         if self.wizard.values.get("setup_role_id") and not self.inputs["setup_role_id"].values:
             updates["setup_role_id"] = None
         await self.update(interaction, updates)
+
+
+class BotFeedbackChannel(WizardForm, title="Отзывы о работе Julian"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.channel = self.field(
+            "Канал для отзывов о боте",
+            channel_select(
+                [discord.ChannelType.text, discord.ChannelType.news],
+                wizard.values["bot_feedback_channel"],
+            ),
+            "Сюда придут сообщения из /отзыв лс. Очисти выбор, чтобы отключить приём.",
+        )
+
+    async def on_submit(self, interaction):
+        self.wizard.check(interaction)
+        channel_id = selected_channel(self.channel)
+        if channel_id is not None:
+            destination(interaction.guild, channel_id, actor=interaction.user)
+        await self.update(interaction, {"bot_feedback_channel": channel_id})
 
 
 class VoiceForm(WizardForm, title="Голосовой канал событий"):

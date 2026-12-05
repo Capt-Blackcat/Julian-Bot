@@ -2,6 +2,7 @@ from uuid import uuid4
 
 import discord
 
+from .bot_feedback import interaction_text
 from .cloning import ClonePlan, apply_clone, preview_clone
 from .domain import UserError
 from .ui import SafeView, TaskSettings, TaskView, error_reply, escaped, require_organizer
@@ -118,7 +119,10 @@ class CloneForm(discord.ui.Modal):
             content += "\nНовым ответственным по задачам придёт уведомление."
         view = ConfirmClone(card, plan, preview["fingerprint"])
         await interaction.followup.send(
-            content, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            interaction_text(interaction, content),
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     async def on_error(self, interaction, error):
@@ -153,5 +157,7 @@ class ConfirmClone(SafeView):
             from .task_dm import MemberTask
 
             view = MemberTask(self.bot, self.bot.config.guild_id, self.user_id, result)
-        await interaction.edit_original_response(content=None, embed=await view.render(), view=view)
+        await interaction.edit_original_response(
+            content=interaction_text(interaction), embed=await view.render(), view=view
+        )
         self.stop()

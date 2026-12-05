@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 import discord
 
 from .access import organizer, staff_channel
+from .bot_feedback import interaction_text
 from .domain import (
     EVENT_DESCRIPTION_LIMIT,
     EVENT_STATES,
@@ -124,6 +125,7 @@ async def error_reply(interaction, error):
         log.error("Discord interaction failed", exc_info=(type(error), error, error.__traceback__))
         message = "Действие не завершено. Подробности в журнале бота."
     try:
+        message = interaction_text(interaction, message)
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:

@@ -6,6 +6,7 @@ import discord
 
 from .access import organizer
 from .attendance import ATTENDANCE_LABELS, reputation_text
+from .bot_feedback import DM_HINT, dm_text, interaction_text
 from .community import NO_PINGS, REVIEW_COMMENT_LIMIT, review_questions, review_scores, staff
 from .domain import UserError
 from .profiles import CHARACTER_STATUSES, CONTRIBUTIONS, DEAD_WARNING
@@ -78,7 +79,12 @@ class CommunityView(discord.ui.View):
         await interaction.edit_original_response(embed=await self.render(), view=self)
 
     async def open(self, interaction):
-        await interaction.followup.send(embed=await self.render(), view=self, ephemeral=True)
+        await interaction.followup.send(
+            content=interaction_text(interaction),
+            embed=await self.render(),
+            view=self,
+            ephemeral=True,
+        )
 
 
 class Form(discord.ui.Modal):
@@ -209,7 +215,9 @@ class AttendanceView(CommunityView):
                     excused=() if everyone else self.excused,
                 )
                 await interaction.edit_original_response(
-                    content=f"Явка записана. Пришли {present}, не пришли {absent}.",
+                    content=interaction_text(
+                        interaction, f"Явка записана. Пришли {present}, не пришли {absent}."
+                    ),
                     embed=None,
                     view=None,
                 )
@@ -632,9 +640,7 @@ class ProfileView(CommunityView):
                 if data.get("quote"):
                     value += "\n«" + escaped(data["quote"]) + "»"
             elif self.tab == "achievements":
-                source = (
-                    f"Выдал <@{data['actor_id']}>" if data["actor_id"] else "За участие в событии"
-                )
+                source = "За участие в событии" if data["id"] < 0 else "Получено"
                 value = f"{data['emoji']} {source} · <t:{data['granted_at']}:D>"
             else:
                 value = f"От <@{data['author_id']}> · {data['day']}\n{escaped(data['message'])}"
@@ -721,7 +727,7 @@ class FeedbackForm(Form, title="Впечатления о событии"):
         if self.more:
             scores = [int(field.values[0]) for field in self.rating_inputs]
             await interaction.response.send_message(
-                "Оценки выбраны. На следующем шаге укажите видимость имени и комментарий.",
+                dm_text("Оценки выбраны. На следующем шаге укажите видимость имени и комментарий."),
                 view=ContinueFeedback(self, scores),
                 ephemeral=True,
             )
@@ -743,8 +749,10 @@ class FeedbackForm(Form, title="Впечатления о событии"):
             revision=self.entry["revision"] if self.entry else None,
         )
         await interaction.followup.send(
-            "Ответ сохранён. Хотите добавить персонажа или обновить его цитату и статус? "
-            + DEAD_WARNING,
+            dm_text(
+                "Ответ сохранён. Хотите добавить персонажа или обновить его цитату и статус? "
+                + DEAD_WARNING
+            ),
             view=entry_view(self.event_id, ("feedback_character", "🎭 Персонажи")),
             ephemeral=True,
         )
@@ -779,7 +787,13 @@ async def share_profile(community, channel, card_id, *, requester=None):
             "UPDATE public_cards SET channel_id=? WHERE id=?", (channel.id, card_id)
         )
     await channel.send(
-        content=f"<@{requester}>, профиль разрешили показать." if requester else None,
+        content=(
+            f"<@{requester}>, профиль разрешили показать."
+            if requester
+            else DM_HINT
+            if isinstance(channel, (discord.Member, discord.User, discord.DMChannel))
+            else None
+        ),
         embed=profile_embed(snapshot),
         view=entry_view(card_id, ("public_card", "Открыть профиль")),
         allowed_mentions=(
@@ -934,7 +948,7 @@ class CommunityButton(
             card = await bot.community.profiles.make_public_card(snapshot)
         await bot.community.profiles.answer(self.subject, member.id, consent=consent, card=card)
         text = "Профиль отправится в канал запроса." if consent else "Запрос отклонён."
-        await interaction.followup.send(text, ephemeral=True)
+        await interaction.followup.send(dm_text(text), ephemeral=True)
 
 
 def entry_view(subject, *actions):

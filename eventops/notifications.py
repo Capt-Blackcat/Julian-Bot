@@ -8,6 +8,7 @@ from hashlib import blake2s
 import discord
 
 from .access import staff, staff_channel, verified_member
+from .bot_feedback import dm_text
 from .domain import EVENT_SIDE, UserError, assignee_ids, fetch_one, record_change
 from .reminder_intervals import normalize_offsets, parse_offsets
 
@@ -601,7 +602,9 @@ class Notifier:
         )
         content = event_notice(guild.id, kind, row, private, key[-1])
         await member.send(
-            content + "\nКнопкой можно отключить и снова включить напоминания об этом событии.",
+            dm_text(
+                content + "\nКнопкой можно отключить и снова включить напоминания об этом событии."
+            ),
             view=entry_view(row["event_id"], ("mute_reminders", "Отключить напоминания")),
             nonce=nonce_for(*key),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -664,7 +667,7 @@ class Notifier:
                     ):
                         raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
                     await member.send(
-                        f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>",
+                        dm_text(f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>"),
                         view=await task_link(self.bot, task["id"], member.id),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )

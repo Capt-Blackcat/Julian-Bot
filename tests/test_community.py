@@ -3,7 +3,7 @@ import sqlite3
 import time
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 import discord
@@ -482,7 +482,10 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
     other.roles = []
     await process_delivery(bot)
     member.send.assert_awaited_once()
-    assert member.send.await_args.args[0] == "Встречаемся в холле @everyone"
+    assert member.send.await_args.args[0].splitlines() == [
+        "Встречаемся в холле @everyone",
+        "-# О работе Julian — /отзыв лс",
+    ]
     assert not member.send.await_args.kwargs["allowed_mentions"].everyone
     other.send.assert_not_awaited()
     await queue()
@@ -597,3 +600,109 @@ async def test_character_after_review_and_corrected_attendance(community_env, ei
     assert not (await profiles.snapshot(member.id))["achievements"]
     with pytest.raises(UserError):
         await entry.open_entry(click)
+
+
+async def test_batch_achievement_privacy_and_holders(community_env):
+    from eventops.community_commands import AchievementHolders
+    from eventops.dashboard import AchievementGrant
+
+    bot, guild, admin, first, second, *_ = community_env
+    service = bot.community.profiles
+    aid = await service.achievement("Следопыт", "🏅", admin.id)
+    award = {"id": aid, "name": "Следопыт"}
+    modal = AchievementGrant(bot, admin.id, award)
+    interaction = SimpleNamespace(
+        user=admin,
+        guild=guild,
+        guild_id=guild.id,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    await service.grant("Следопыт", first.id, admin.id)
+    with pytest.raises(UserError):
+        await modal.on_submit(SimpleNamespace(user=second, guild=guild, guild_id=guild.id))
+    # Discord resolves the selected users before dispatching the modal.
+    with patch.object(
+        discord.ui.UserSelect, "values", new_callable=PropertyMock, return_value=[first, second]
+    ):
+        await modal.on_submit(interaction)
+        assert "Выдано: 1" in interaction.edit_original_response.await_args.kwargs["content"]
+        await modal.on_submit(interaction)
+        assert "Выдано: 0" in interaction.edit_original_response.await_args.kwargs["content"]
+    jobs = await bot.db.rows("SELECT * FROM jobs WHERE kind='achievement'")
+    assert len(jobs) == 2
+    await bot.community.send_dm(first, jobs[0], json.loads(jobs[0]["data"]) | {"actor": admin.id})
+    rendered = first.send.await_args.kwargs
+    assert "Следопыт" in rendered["embed"].description
+    assert (
+        f"<@{admin.id}>" not in rendered["embed"].description and "/отзыв лс" in rendered["content"]
+    )
+    snapshot = await service.snapshot(first.id)
+    assert "actor_id" not in snapshot["achievements"][0]
+    # Historical public cards contain the actor; their renderer must hide it as well.
+    snapshot["achievements"][0]["actor_id"] = admin.id
+    card = ProfileView(bot, first.id, snapshot)
+    card.tab, card.selected = "achievements", 0
+    assert f"<@{admin.id}>" not in str((await card.render()).to_dict())
+    view = AchievementHolders(bot, admin.id, aid)
+    await service.grant_many("Следопыт", range(100, 125), admin.id)
+    assert len((await view.render()).description.splitlines()) == 25
+    view.page = 1
+    assert len((await view.render()).description.splitlines()) == 2
+    await service.revoke_achievement(aid, second.id, admin.id, "Исправление")
+    assert await service.grant_many("Следопыт", [first.id, second.id], admin.id) == 1
+    assert (
+        await bot.db.one(
+            "SELECT count(*) AS n FROM jobs WHERE kind='achievement' "
+            "AND user_id=? AND status='queued'",
+            (second.id,),
+        )
+    )["n"] == 1
+
+
+async def test_dm_bot_feedback_requires_membership_and_configured_destination(community_env):
+    from eventops.bot_feedback import feedback_command
+    from eventops.config import Config
+    from eventops.setup_wizard import BotFeedbackChannel, SetupWizard
+
+    bot, guild, owner, member, _, _, _, _, channel = community_env
+    command = feedback_command(bot).get_command("лс")
+    dm = SimpleNamespace(
+        id=123, user=member, guild_id=None, response=AsyncMock(), edit_original_response=AsyncMock()
+    )
+    with pytest.raises(UserError, match="не настроен"):
+        await command.callback(dm, "Спасибо")
+    wizard = SetupWizard(bot, owner.id)
+    wizard.step = 2
+    await wizard.render()
+    form = BotFeedbackChannel(wizard)
+    assert "Канал для отзывов о боте" in str(form.to_dict())
+    bot.config = Config("fake", guild.id, 0, 0, ZoneInfo("UTC"), bot.db.path)
+    click = SimpleNamespace(
+        user=owner,
+        guild=guild,
+        guild_id=guild.id,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    with patch.object(
+        discord.ui.ChannelSelect, "values", new_callable=PropertyMock, return_value=[channel]
+    ):
+        await form.on_submit(click)
+    assert (await bot.db.one("SELECT bot_feedback_channel FROM instance"))[
+        "bot_feedback_channel"
+    ] == channel.id
+    await command.callback(dm, "Удобно @everyone")
+    assert "@everyone" in channel.send.await_args.args[0]
+    assert not channel.send.await_args.kwargs["allowed_mentions"].everyone
+    assert "/отзыв лс" in dm.edit_original_response.await_args.kwargs["content"]
+    dm.guild_id = guild.id
+    with pytest.raises(UserError, match="личные сообщения"):
+        await command.callback(dm, "В канале")
+    dm.guild_id = None
+    guild.fetch_member = AsyncMock(
+        side_effect=discord.NotFound(Mock(status=404, reason="gone"), "gone")
+    )
+    with pytest.raises(UserError, match="участникам"):
+        await command.callback(dm, "Ушёл")
+    channel.send.assert_awaited_once()

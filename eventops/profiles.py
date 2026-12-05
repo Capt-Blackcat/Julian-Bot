@@ -108,6 +108,7 @@ async def checked_emoji(emoji, guild, bot):
 
     raise UserError("Вставь эмодзи, например 🔥, :fire: или <:name:123456789012345678>.")
 
+
 STAT_EVENTS = """
 WITH activity(event_id,kind) AS (
     SELECT event_id,'player' FROM attendance WHERE user_id=:user AND status='present'
@@ -182,10 +183,10 @@ class Profiles:
             (user_id,),
         )
         achievements = await self.db.rows(
-            "SELECT a.id,a.name,a.emoji,g.actor_id,g.granted_at FROM achievement_grants g "
+            "SELECT a.id,a.name,a.emoji,g.granted_at FROM achievement_grants g "
             "JOIN achievements a ON a.id=g.achievement_id "
             "WHERE g.user_id=? UNION ALL "
-            "SELECT -e.id,e.title,'🎟️',NULL,p.happened_at FROM attendance p "
+            "SELECT -e.id,e.title,'🎟️',p.happened_at FROM attendance p "
             "JOIN events e ON e.id=p.event_id WHERE p.user_id=? AND p.status='present' "
             "AND e.archived=0 AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
             "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM' AND gr.archived=0) "
@@ -509,31 +510,43 @@ class Profiles:
             return achievement_id
 
     async def grant(self, name, user_id, actor):
+        if not await self.grant_many(name, [user_id], actor):
+            raise UserError("У участника уже есть эта ачивка.")
+
+    async def grant_many(self, name, recipients, actor, *, achievement_id=None):
+        users = sorted(set(recipients))
+        if not 1 <= len(users) <= 25:
+            raise UserError("Выбери от 1 до 25 участников.")
         async with self.db.transaction() as conn:
+            column, value = (
+                ("name_key", group_key(name)) if achievement_id is None else ("id", achievement_id)
+            )
             row = await fetch_one(
-                conn,
-                "SELECT * FROM achievements WHERE name_key=? AND archived=0",
-                (group_key(name),),
+                conn, f"SELECT * FROM achievements WHERE {column}=? AND archived=0", (value,)
             )
             if not row:
-                raise UserError("Сначала создай достижение через /с ачивка создать.")
-            cur = await conn.execute(
-                "INSERT OR IGNORE INTO achievement_grants(achievement_id,user_id,"
-                "actor_id,granted_at) VALUES(?,?,?,?)",
-                (row["id"], user_id, actor, int(time.time())),
-            )
-            if not cur.rowcount:
-                raise UserError("У участника уже есть эта ачивка.")
-            await enqueue(
-                conn,
-                f"achievement:{row['id']}:{user_id}",
-                "achievement",
-                row["id"],
-                user_id,
-                name=row["name"],
-                emoji=row["emoji"],
-                actor=actor,
-            )
+                raise UserError("Ачивка недоступна.")
+            added = 0
+            now = int(time.time())
+            for uid in users:
+                cur = await conn.execute(
+                    "INSERT OR IGNORE INTO achievement_grants"
+                    "(achievement_id,user_id,actor_id,granted_at) "
+                    "VALUES(?,?,?,?)",
+                    (row["id"], uid, actor, now),
+                )
+                if cur.rowcount:
+                    added += 1
+                    await enqueue(
+                        conn,
+                        f"achievement:{row['id']}:{uid}",
+                        "achievement",
+                        row["id"],
+                        uid,
+                        name=row["name"],
+                        emoji=row["emoji"],
+                    )
+            return added
 
     async def revoke_achievement(self, achievement_id, user_id, actor, reason):
         reason = clean_entry(reason, 240, "Причина")
@@ -548,6 +561,13 @@ class Profiles:
             await conn.execute(
                 "DELETE FROM achievement_grants WHERE achievement_id=? AND user_id=?",
                 (achievement_id, user_id),
+            )
+            # A later grant gets its own DM. Do not deliver a revoked, still queued award.
+            await conn.execute(
+                "UPDATE jobs SET key=key||':revoked:'||id, "
+                "status=CASE WHEN status IN ('queued','blocked') THEN 'skipped' ELSE status END "
+                "WHERE key=?",
+                (f"achievement:{achievement_id}:{user_id}",),
             )
             await record_change(
                 conn,

@@ -6,6 +6,7 @@ from uuid import uuid4
 import discord
 
 from .access import staff
+from .bot_feedback import interaction_text
 from .domain import TASK_STATE_LABELS, UserError, assignee_ids, task_stage
 from .ui import error_reply, escaped, parse_deadline
 
@@ -62,7 +63,12 @@ class OpenTask(
             if not row:
                 raise UserError("Ссылка недоступна или срок истёк. Открой /я на сервере.")
             view = MemberTask(bot, row["guild_id"], row["recipient"], row["task_id"])
-            await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+            await interaction.followup.send(
+                content=interaction_text(interaction),
+                embed=await view.render(),
+                view=view,
+                ephemeral=True,
+            )
         except Exception as exc:
             await error_reply(interaction, exc)
 
@@ -190,7 +196,7 @@ class MemberTask(discord.ui.View):
     async def archive(self, interaction, button):
         await self.admin_check(interaction)
         await interaction.response.send_message(
-            f"Архивировать задачу #{self.task_id} с подзадачами?",
+            interaction_text(interaction, f"Архивировать задачу #{self.task_id} с подзадачами?"),
             view=ConfirmTaskAction(self, "archive"),
             ephemeral=True,
         )
@@ -199,7 +205,7 @@ class MemberTask(discord.ui.View):
     async def cancel(self, interaction, button):
         await self.admin_check(interaction)
         await interaction.response.send_message(
-            f"Отменить задачу #{self.task_id}?",
+            interaction_text(interaction, f"Отменить задачу #{self.task_id}?"),
             view=ConfirmTaskAction(self, "cancel"),
             ephemeral=True,
         )
@@ -230,9 +236,12 @@ class MemberTask(discord.ui.View):
         if not admin:
             raise UserError("Действие недоступно.")
         await interaction.response.send_message(
-            f"Для выбора ролей, пользователей и каналов открой "
-            f"[сервер](https://discord.com/channels/{self.guild_id}) "
-            f"и введи **/с задача открыть задача:{self.task_id}**.",
+            interaction_text(
+                interaction,
+                f"Для выбора ролей, пользователей и каналов открой "
+                f"[сервер](https://discord.com/channels/{self.guild_id}) "
+                f"и введи **/с задача открыть задача:{self.task_id}**.",
+            ),
             ephemeral=True,
         )
 
@@ -390,7 +399,9 @@ class ConfirmTaskAction(discord.ui.View):
             await card.bot.planner.change_task(
                 card.task_id, card.user_id, state="canceled", expected=self.revision
             )
-        await interaction.edit_original_response(content="Действие выполнено.", view=None)
+        await interaction.edit_original_response(
+            content=interaction_text(interaction, "Действие выполнено."), view=None
+        )
         self.stop()
 
     async def on_error(self, interaction, error, item):

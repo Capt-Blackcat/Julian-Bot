@@ -291,6 +291,7 @@ MIGRATIONS = {
         "ALTER TABLE characters ADD COLUMN status TEXT NOT NULL DEFAULT 'alive' "
         "CHECK(status IN ('alive','missing','dead'))",
     ),
+    40100: ("ALTER TABLE instance ADD COLUMN bot_feedback_channel INTEGER",),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)
