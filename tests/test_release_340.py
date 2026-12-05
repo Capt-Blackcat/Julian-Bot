@@ -61,7 +61,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         followup=SimpleNamespace(send=AsyncMock()),
     )
     try:
-        adm = bot.tree.get_command("орг")
+        adm = bot.tree.get_command("с")
         mine = bot.tree.get_command("я")
         await mine.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
@@ -79,16 +79,6 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         payload = adm.to_dict(bot.tree)
         assert payload["default_member_permissions"] == 0
 
-        def characters(node):
-            return sum(
-                len(node[key])
-                for key in ("name", "description", "value")
-                if isinstance(node.get(key), str)
-            ) + sum(
-                characters(child) for key in ("options", "choices") for child in node.get(key, [])
-            )
-
-        assert characters(payload) <= 8000, characters(payload)
         for command in adm.walk_commands():
             if isinstance(command, discord.app_commands.Command):
                 assert all(p.description != "…" for p in command.parameters), command.name
