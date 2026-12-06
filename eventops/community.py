@@ -138,6 +138,7 @@ class Community:
         role = guild.get_role(role_id)
         if (
             not role
+            or role.id in getattr(self.bot, "protected_role_ids", ())
             or role.id in (guild.id, getattr(self.bot.config, "setup_role_id", None), *reserved)
             or role.managed
             or role.permissions.value

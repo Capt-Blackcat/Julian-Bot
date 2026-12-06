@@ -88,7 +88,11 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         user.roles = []
         for command in adm.walk_commands():
             if isinstance(command, discord.app_commands.Command):
-                if command is adm.get_command("джул"):
+                if command is adm.get_command("джул") or command.qualified_name in {
+                    "с сервис командор",
+                    "с сервис заблокировать",
+                    "с сервис восстановить",
+                }:
                     assert await command._check_can_run(interaction)
                 else:
                     with pytest.raises(discord.app_commands.CheckFailure):

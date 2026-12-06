@@ -292,6 +292,17 @@ MIGRATIONS = {
         "CHECK(status IN ('alive','missing','dead'))",
     ),
     40100: ("ALTER TABLE instance ADD COLUMN bot_feedback_channel INTEGER",),
+    40101: (
+        "ALTER TABLE instance ADD COLUMN commander_role_id INTEGER",
+        "ALTER TABLE instance ADD COLUMN guard_epoch INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE instance ADD COLUMN guard_state TEXT NOT NULL DEFAULT 'idle'",
+        """CREATE TABLE role_guard (
+            role_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+            granted INTEGER NOT NULL, denied INTEGER NOT NULL,
+            step TEXT NOT NULL DEFAULT 'planned',
+            PRIMARY KEY(role_id,channel_id)
+        )""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

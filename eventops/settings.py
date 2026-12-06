@@ -131,6 +131,14 @@ async def save_settings(bot, guild, actor, revision, updates):
             or restriction == effective["setup_role_id"]
         ):
             raise UserError("Для ограничения нужна отдельная роль.")
+        for key in ("event_role_id", "restriction_role_id"):
+            if updates.get(key) and (
+                updates[key] == current["commander_role_id"]
+                or await conn.execute_fetchall(
+                    "SELECT 1 FROM role_guard WHERE role_id=?", (updates[key],)
+                )
+            ):
+                raise UserError("Эта роль зарезервирована для аварийного управления.")
         if "restriction_role_id" in updates:
             bot.community.restriction_role(
                 guild,

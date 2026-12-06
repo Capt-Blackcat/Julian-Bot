@@ -13,6 +13,7 @@ def safe_role(bot, guild, role_id):
     role = guild.get_role(role_id)
     if (
         not role
+        or role.id in getattr(bot, "protected_role_ids", ())
         or role.is_default()
         or role.managed
         or role.id

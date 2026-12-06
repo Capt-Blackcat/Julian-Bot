@@ -79,7 +79,11 @@ class RoleSync:
             raise RuntimeError(
                 "Дайте боту право управлять ролями и поместите его роль выше роли участника."
             )
-        if role.id == self.bot.config.organizer_role_id or unsafe_permissions(role.permissions):
+        if (
+            role.id in getattr(self.bot, "protected_role_ids", ())
+            or role.id == self.bot.config.organizer_role_id
+            or unsafe_permissions(role.permissions)
+        ):
             raise RuntimeError("Выберите отдельную роль участника без административных разрешений.")
         return role
 

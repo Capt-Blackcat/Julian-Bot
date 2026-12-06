@@ -60,6 +60,9 @@ class EventBot(discord.Client):
             except UserError as exc:
                 log.warning("Publication receipt for event %s: %s", receipt["event_id"], exc)
         await load_settings(self)
+        from .role_guard import refresh_protection
+
+        await refresh_protection(self)
         self.add_view(PublicPanel(self))
         self.add_dynamic_items(CommunityButton, OpenTask)
         await self.sync_commands()
