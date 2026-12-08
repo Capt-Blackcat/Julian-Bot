@@ -312,3 +312,191 @@ async def test_zero_only_rule_skips_early_and_stale_events(notifications, planne
     await notifier.process(now=NOW)
     channels[11].send.assert_awaited_once()
     assert "Начало" in channels[11].send.await_args.args[0]
+
+
+@pytest.fixture
+async def adm_env(notifications, planner):
+    notifier, channels = notifications
+    bot = notifier.bot
+    bot.planner = planner
+    guild = notifier.guild()
+    guild.owner_id = 99
+    guild.default_role = SimpleNamespace(id=1)
+    bot.config.organizer_role_id = 3
+    guild.fetch_member = AsyncMock(side_effect=guild.get_member)
+    role = guild.get_role(7)
+    staff = SimpleNamespace(id=3)
+    actor, first, second = [guild.get_member(i) for i in (42, 43, 44)]
+    for member in [actor, first, second]:
+        member.send = AsyncMock()
+    actor.roles = [staff]
+    first.roles = [role, staff]
+    second.roles = [role]
+    role.members = [first, second, second, SimpleNamespace(id=66, bot=True)]
+    channels[11].permissions_for.side_effect = lambda m: discord.Permissions(
+        view_channel=m is not guild.default_role, send_messages=True
+    )
+    await planner.add_group("Команда", "ADM", actor=42)
+    event = await planner.create_event(
+        "Внутренний сбор", None, None, "Команда", 42, 42, description="Подготовка"
+    )
+    rule = dict(
+        kind="event", subject_id=event, actor_id=42, channel_id=11, role_id=7, days=2, revision=900
+    )
+    return notifier, guild, channels, actor, first, second, rule
+
+
+async def test_adm_role_repeats_recheck_members_mutes_and_approval(adm_env, db, planner):
+    from eventops.adm_notices import DAY, save, settings
+    from eventops.deliveries import process_delivery
+
+    notifier, guild, channels, actor, first, second, rule = adm_env
+    bot = notifier.bot
+    event = rule["subject_id"]
+    await save(bot, guild, actor, rule, None, "now", now=NOW)
+    with pytest.raises(UserError):
+        await save(bot, guild, actor, rule, None, "now", now=NOW)
+    await process_delivery(bot)
+    channel = channels[11]
+    channel.send.assert_awaited_once()
+    content = channel.send.await_args.args[0]
+    assert "<@&7>" in content and "<@42>" not in content and "Внутренний сбор" in content
+    assert channel.send.await_args.kwargs["allowed_mentions"].to_dict()["roles"] == [7]
+    assert "Внутренний сбор" in first.send.await_args.args[0]
+    assert "Внутренний сбор" not in second.send.await_args.args[0]
+    actor.send.assert_not_awaited()
+    assert (await planner.event(event))["assignees"] == "42"
+    await notifier.process(now=NOW + DAY)
+    await process_delivery(bot)
+    assert channel.send.await_count == 1
+    await db.write("INSERT INTO muted_planner_reminders VALUES(?,?)", (event, 43))
+    await asyncio.gather(
+        notifier.process(now=NOW + 2 * DAY), Notifier(bot).process(now=NOW + 2 * DAY)
+    )
+    second.roles = []
+    await process_delivery(bot)
+    assert channel.send.await_count == 2
+    first.send.assert_awaited_once()
+    second.send.assert_awaited_once()
+    second.roles = [guild.get_role(7)]
+    await Notifier(bot).process(now=NOW + 9 * DAY)
+    assert (await settings(db, "event", event))["next_at"] == NOW + 10 * DAY
+    actor.roles = []
+    await process_delivery(bot)
+    assert channel.send.await_count == 2
+    actor.roles = [SimpleNamespace(id=3)]
+    await notifier.process(now=NOW + 10 * DAY)
+    await planner.cancel_event(event, actor.id)
+    await process_delivery(bot)
+    assert channel.send.await_count == 2
+    assert not await settings(db, "event", event)
+
+
+async def test_adm_task_repeats_follow_assignments_and_stop_on_close(adm_env, db, planner):
+    from eventops.adm_notices import DAY, interval, save, settings
+    from eventops.deliveries import process_delivery
+
+    notifier, guild, channels, actor, first, second, rule = adm_env
+    bot = notifier.bot
+    tid = await planner.add_task(rule["subject_id"], "Задача", 43, None, None, 42)
+    rule.update(kind="task", subject_id=tid, role_id=None, days=interval("1 неделя"))
+    assert rule["days"] == 7 and interval("2 дня") == 2
+    for value in ("0", "500 дней", "1 час"):
+        with pytest.raises(UserError):
+            interval(value)
+    with pytest.raises(UserError):
+        await save(bot, guild, actor, rule | {"channel_id": 12}, None, "later", now=NOW)
+    await save(bot, guild, actor, rule, None, "later", now=NOW)
+    await planner.change_task(tid, 42, owner=44)
+    await notifier.process(now=NOW + 7 * DAY)
+    await process_delivery(bot)
+    first.send.assert_not_awaited()
+    second.send.assert_awaited_once()
+    assert "view" in second.send.await_args.kwargs
+    assert "<@44>" in channels[11].send.await_args.args[0]
+    await notifier.process(now=NOW + 14 * DAY)
+    await planner.change_task(tid, 42, state="completed")
+    await process_delivery(bot)
+    assert not await settings(db, "task", tid)
+    channels[11].send.assert_awaited_once()
+
+
+async def test_adm_route_replaces_default_audience_and_respects_disable(adm_env, planner, eid):
+    from eventops.adm_notices import save, settings
+    from eventops.deliveries import process_delivery
+
+    notifier, guild, channels, actor, first, second, rule = adm_env
+    bot = notifier.bot
+    for bad in ({"subject_id": eid}, {"role_id": guild.id}, {"actor_id": 44}):
+        with pytest.raises(UserError):
+            await save(bot, guild, actor, rule | bad, None, "now", now=NOW)
+    await planner.edit_event(rule["subject_id"], 42, starts=NOW + 3600)
+    await notifier.configure("internal", [60, 30], channel_id=11, user_id=42)
+    rule.update(days=0, channel_id=12)
+    await save(bot, guild, actor, rule, None, "later", now=NOW)
+    await notifier.process(now=NOW)
+    await notifier.process(now=NOW + 30)
+    await process_delivery(bot)
+    channels[11].send.assert_not_awaited()
+    channels[12].send.assert_awaited_once()
+    assert "Внутренний сбор" not in channels[12].send.await_args.args[0]
+    first.send.assert_awaited_once()
+    second.send.assert_awaited_once()
+    await notifier.process(now=NOW + 1800)
+    await save(bot, guild, actor, rule, 900, "off", now=NOW + 1801)
+    assert not await settings(bot.db, "event", rule["subject_id"])
+    await process_delivery(bot)
+    first.send.assert_awaited_once()
+
+
+async def test_adm_card_preview_and_revoke(adm_env, db, planner, eid):
+    from zoneinfo import ZoneInfo
+
+    from eventops.ui import EventActions, TaskSettings, TaskView
+
+    notifier, guild, channels, actor, first, second, rule = adm_env
+    bot = notifier.bot
+    bot.config.timezone = ZoneInfo("UTC")
+    event = rule["subject_id"]
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=actor,
+        id=365,
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock()
+        ),
+        edit_original_response=AsyncMock(),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    public = EventActions(TaskView(bot, actor.id, eid))
+    await public.render()
+    assert not any(getattr(c, "label", "") == "Роль и повторы" for c in public.children)
+    task = await planner.add_task(event, "Задача", 43, None, None, 42)
+    for card in [TaskSettings(bot, actor.id, task), EventActions(TaskView(bot, actor.id, event))]:
+        await card.render()
+        assert len(card.to_components()) <= 5
+        await next(
+            c for c in card.children if getattr(c, "label", "") == "Роль и повторы"
+        ).callback(i)
+        form = i.response.send_modal.await_args.args[0]
+        assert len(form.to_dict()["components"]) == 4
+    form.mode._values = ["now"]
+    form.period._value = "2 дня"
+    form.channel._values = [channels[11]]
+    form.role._values = [guild.get_role(7)]
+    await form.on_submit(i)
+    preview = i.response.edit_message.await_args.kwargs
+    assert "<@&7>" in preview["embed"].description
+    assert not await db.rows("SELECT * FROM deliveries")
+    confirm = preview["view"]
+    previous = actor.roles
+    actor.roles = []
+    with pytest.raises(UserError):
+        await confirm.confirm.callback(i)
+    actor.roles = previous
+    await confirm.confirm.callback(i)
+    assert len(await db.rows("SELECT * FROM deliveries")) == 3
+    assert "следующий повтор" in str((await card.render()).to_dict())
+    with pytest.raises(UserError):
+        await confirm.confirm.callback(i)

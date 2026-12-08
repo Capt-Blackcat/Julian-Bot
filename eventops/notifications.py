@@ -460,6 +460,9 @@ class Notifier:
             )
             for post in posts:
                 await self.post_announcement(post["native_id"], now=now)
+        from .adm_notices import route_event, run_due
+
+        await run_due(self.db, guild, now)
         fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
         group_max = {
             r["kind"]: r["minutes"]
@@ -512,6 +515,24 @@ class Notifier:
                     continue
                 rules = json.loads(row.get("group_settings", "[]"))
                 custom = json.loads(row["event_offsets"]) if row.get("event_offsets") else None
+                if row.get("side") == "ADM" and kind in ("internal", "event_deadline"):
+                    offsets = (
+                        custom
+                        if custom is not None
+                        else (
+                            {m for r in rules for m in r["offsets"]}
+                            if rules
+                            else settings["offsets"]
+                        )
+                    )
+                    times = due_offsets(offsets, row["due"], now)
+                    if times:
+                        try:
+                            if await route_event(self.db, guild, row, kind, min(times)):
+                                continue
+                        except UserError as exc:
+                            log.warning("ADM event notification deferred: %s", exc)
+                            continue
                 if rules:
                     if custom is not None:
                         rules = [rule | {"offsets": custom} for rule in rules]

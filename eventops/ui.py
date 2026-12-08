@@ -953,6 +953,10 @@ class EventActions(SafeView):
         )
         self.clear_items()
         await add_event_stage(self, event, row=0)
+        if event["side"] == "ADM" and event["state"] not in ("done", "canceled"):
+            from .adm_notices import add_controls
+
+            await add_controls(self, embed, "event", self.event_id, 2)
 
         async def people(interaction):
             current = await self.bot.planner.event(self.event_id)
@@ -1779,6 +1783,10 @@ class TaskSettings(SafeView):
             embed.add_field(name="Текущая проблема", value=problem, inline=False)
         if self.channel_id:
             embed.add_field(name="Канал уведомления", value=f"<#{self.channel_id}>", inline=False)
+        if task["side"] == "ADM" and task["state"] != "done":
+            from .adm_notices import add_controls
+
+            await add_controls(self, embed, "task", self.task_id, 2)
         description = escaped(task["description"]) or "Пока пусто."
         room = min(4096 - len(embed.description), 6000 - len(embed))
         embed.description += (
