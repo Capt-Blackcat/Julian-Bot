@@ -350,16 +350,16 @@ def install_community_commands(bot, org, event, service):
         interaction: discord.Interaction,
         имя: app_commands.Range[str, 1, NAME_LIMIT],
         тотем: app_commands.Range[str, 1, 256],
-        слово: app_commands.Range[str, 0, STORY_LIMIT] = "",
+        биография: app_commands.Range[str, 0, STORY_LIMIT] = "",
     ):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         emoji = await checked_emoji(тотем, interaction.guild, bot)
-        await bot.community.profiles.character(interaction.user.id, имя, emoji, слово)
+        await bot.community.profiles.character(interaction.user.id, имя, emoji, биография)
         await interaction.followup.send("Персонаж в профиле.", ephemeral=True)
 
     characters = app_commands.Group(name="персонажи", description="Мои персонажи")
-    characters.command(name="создать", description="Создать персонажа с именем и словом")(
+    characters.command(name="создать", description="Создать персонажа с именем и биографией")(
         character.callback
     )
 
@@ -373,15 +373,28 @@ def install_community_commands(bot, org, event, service):
 
     @characters.command(name="изменить", description="Отредактировать своего персонажа")
     async def edit_character(
-        interaction: discord.Interaction, персонаж: str, имя: str, тотем: str, слово: str = ""
+        interaction: discord.Interaction, персонаж: str, имя: str, тотем: str, биография: str = ""
     ):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         emoji = await checked_emoji(тотем, interaction.guild, bot)
         await bot.community.profiles.character(
-            interaction.user.id, имя, emoji, слово, edit=персонаж
+            interaction.user.id, имя, emoji, биография, edit=персонаж
         )
         await interaction.followup.send("Персонаж обновлён.", ephemeral=True)
+
+    @character.autocomplete("тотем")
+    @characters.get_command("создать").autocomplete("тотем")
+    @edit_character.autocomplete("тотем")
+    async def suggest_totem(interaction: discord.Interaction, current: str):
+        if interaction.guild_id != bot.config.guild_id or not interaction.guild:
+            return []
+        query = current.strip(" :").casefold()
+        return [
+            app_commands.Choice(name=f":{e.name}:", value=str(e))
+            for e in interaction.guild.emojis
+            if e.available and query in e.name.casefold()
+        ][:25]
 
     @profile.command(name="убрать_персонажа", description="Удалить своего персонажа из профиля")
     async def delete_character(

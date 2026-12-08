@@ -7,7 +7,7 @@ from .access import require_home
 from .community_ui import CommunityView, Form
 from .domain import UserError
 from .factions import RIGHTS, change, create, save_template
-from .ui import escaped
+from .ui import add_back_button, escaped
 
 
 class NewFaction(Form, title="Создать фракцию"):
@@ -71,6 +71,10 @@ class TemplateForm(Form, title="Шаблон полномочий"):
 
 
 class FactionsPanel(CommunityView):
+    def __init__(self, bot, user_id, *, return_to=None):
+        super().__init__(bot, user_id)
+        self.return_to = return_to
+
     async def render(self):
         uid = self.user_id
         rows = await self.bot.db.rows(
@@ -147,6 +151,8 @@ class FactionsPanel(CommunityView):
 
                 button.callback = turn
                 self.add_item(button)
+        if self.return_to:
+            add_back_button(self, self.return_to, label="Назад", row=4)
         return embed
 
 

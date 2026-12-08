@@ -18,6 +18,7 @@ from .domain import (
     UserError,
     assignee_ids,
     date_range,
+    event_stage,
     parse_time,
     task_stage,
 )
@@ -641,10 +642,10 @@ class TaskView(SafeView):
         if event["deadline"] is not None:
             schedule += f"\nДедлайн · {stamp(event['deadline'], tz)}"
         embed.description = (
-            f"**{EVENT_STATES[event['state']]}** · {display_groups(event)}\n"
+            f"**{event['side']} · {EVENT_STATES[event['state']]}** · {display_groups(event)}\n"
             f"{schedule}\n"
             f"Ведут событие · {display_people(event, limit=4)}\n"
-            f"📋 Готово задач: {done}/{len(self.rows)} · Заблокировано: {blocked}"
+            f"📋 Закрыто задач: {done}/{len(self.rows)} · Проблемы: {blocked}"
         )
         parent_ids = {row["parent_id"] for row in self.rows if row["parent_id"] is not None}
         if not page_rows:
@@ -706,16 +707,17 @@ class TaskView(SafeView):
             self.add_item(select)
         for label, state in [
             ("В работу", "doing"),
-            ("Готово", "done"),
+            ("Завершить", "completed"),
             ("Вернуть в очередь", "todo"),
             ("Проблема", "blocked"),
+            ("Отменить задачу", "canceled"),
         ]:
             button = discord.ui.Button(
                 label=label,
                 row=1,
                 disabled=self.selected is None,
                 style=discord.ButtonStyle.success
-                if state == "done"
+                if state == "completed"
                 else discord.ButtonStyle.secondary,
             )
 
@@ -723,7 +725,10 @@ class TaskView(SafeView):
                 task_id = self.selected
                 if task_id is None:
                     raise UserError("Сначала выбери задачу.")
-                if new_state == "blocked":
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                if new_state == "canceled":
+                    await confirm_task_cancel(self, task_id, interaction)
+                elif new_state == "blocked":
                     await interaction.response.send_modal(
                         JournalEntryModal(self, self.event_id, task_id=task_id, problem=True)
                     )
@@ -819,7 +824,8 @@ class TaskView(SafeView):
                 row=3,
             )
 
-        actions = discord.ui.Button(label="Действия события", emoji="⚙️", row=4)
+        await add_event_stage(self, event, row=4)
+        actions = discord.ui.Button(label="Действия события", emoji="⚙️", row=3)
 
         async def open_actions(interaction):
             await replace_view(interaction, EventActions(self))
@@ -831,7 +837,7 @@ class TaskView(SafeView):
                 discord.ui.Button(
                     label="Открыть в Discord",
                     url=native_event_url(self.bot, event["discord_id"]),
-                    row=4,
+                    row=2,
                 )
             )
         return embed
@@ -841,6 +847,92 @@ async def send_tasks(bot, interaction, event_id):
     require_organizer(bot, interaction)
     view = TaskView(bot, interaction.user.id, event_id)
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+
+class CancelEventPrompt(SafeView):
+    def __init__(self, card):
+        super().__init__(card.bot, card.user_id)
+        self.card = card
+        add_back_button(self, card, label="Назад", row=0)
+
+    @discord.ui.button(label="Отменить событие", style=discord.ButtonStyle.danger, row=0)
+    async def confirm(self, interaction, button):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await interaction.response.defer()
+        await self.bot.roles.cancel_event(self.card.event_id, self.user_id)
+        await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
+        self.stop()
+
+
+async def add_event_stage(view, event, *, row):
+    """Use the same transitions on the event card and its settings page."""
+    state = event["state"]
+    native = bool(event["discord_id"])
+    stages = []
+    if (
+        state == "done"
+        and event["side"] == "MEM"
+        and await view.bot.db.one(
+            "SELECT 1 FROM event_closures WHERE event_id=? AND recorded_at IS NOT NULL",
+            (view.event_id,),
+        )
+    ):
+        return
+    if not native or state in ("draft", "planning", "ready"):
+        stages.extend([("draft", "В планах"), ("planning", "В работе")])
+    if state not in ("canceled", "done"):
+        stages.append(("done", "Завершить"))
+        if state != "live" or not native:
+            stages.append(("canceled", "Отменить"))
+    elif state == "done" and event["side"] == "MEM":
+        stages.append(("done", "Сверить явку"))
+    if not stages:
+        return
+    menu = discord.ui.Select(
+        placeholder="Статус события",
+        row=row,
+        options=[
+            discord.SelectOption(
+                label=label,
+                value=key,
+                emoji={"draft": "🗓️", "planning": "🔧", "done": "✅", "canceled": "❌"}[key],
+                default=key in ("draft", "planning") and event_stage(state) == key,
+            )
+            for key, label in stages
+        ],
+    )
+
+    async def change(interaction):
+        require_organizer(view.bot, interaction, user_id=view.user_id)
+        target = menu.values[0]
+        current = await view.bot.planner.event(view.event_id)
+        if not current or any(current[k] != event[k] for k in ("side", "state", "discord_id")):
+            raise UserError("Событие изменилось. Обнови карточку.")
+        if target == "canceled":
+            prompt = CancelEventPrompt(view)
+            await interaction.response.edit_message(
+                embed=discord.Embed(
+                    title=f"Отменить событие #{view.event_id}?",
+                    description=escaped(current["title"]),
+                    color=0xD95757,
+                ),
+                view=prompt,
+            )
+            return
+        if target == "done" and current["side"] == "MEM":
+            from .community_ui import AttendanceView
+
+            await interaction.response.defer()
+            entry, candidates = await view.bot.roles.preview_attendance(view.event_id)
+            panel = AttendanceView(view.bot, view.user_id, entry, candidates, return_to=view)
+            await interaction.edit_original_response(embed=await panel.render(), view=panel)
+            return
+        await interaction.response.defer()
+        await view.bot.planner.edit_event(view.event_id, view.user_id, state=target)
+        await interaction.edit_original_response(embed=await view.render(), view=view)
+
+    menu.callback = change
+    view.add_item(menu)
 
 
 class EventActions(SafeView):
@@ -855,41 +947,12 @@ class EventActions(SafeView):
             raise UserError("Событие уже в архиве.")
         embed = discord.Embed(
             title=f"Событие #{self.event_id} · {event['title']}"[:256],
-            description=f"**{EVENT_STATES[event['state']]}**\n"
-            f"Ведут событие · {display_people(event, limit=8)}\n"
-            f"Явка · /с событие завершить событие:{self.event_id}",
+            description=f"**{event['side']} · {EVENT_STATES[event['state']]}**\n"
+            f"Ведут событие · {display_people(event, limit=8)}",
             color=0xA878FF,
         )
         self.clear_items()
-        planning = ("draft", "planning", "ready")
-        stages = (
-            ("draft", "planning", "ready")
-            if not event["discord_id"]
-            else planning
-            if event["state"] in planning
-            else ()
-        )
-        if stages:
-            stage = discord.ui.Select(
-                placeholder="Этап события",
-                row=0,
-                options=[
-                    discord.SelectOption(
-                        label=EVENT_STATES[key], value=key, default=event["state"] == key
-                    )
-                    for key in stages
-                ],
-            )
-
-            async def set_stage(interaction):
-                await interaction.response.defer()
-                await self.bot.planner.edit_event(
-                    self.event_id, self.user_id, state=stage.values[0]
-                )
-                await interaction.edit_original_response(embed=await self.render(), view=self)
-
-            stage.callback = set_stage
-            self.add_item(stage)
+        await add_event_stage(self, event, row=0)
 
         async def people(interaction):
             current = await self.bot.planner.event(self.event_id)
@@ -913,19 +976,6 @@ class EventActions(SafeView):
             if current is None:
                 raise UserError("Событие уже в архиве.")
             await interaction.response.send_modal(EventReminderForm(self, current))
-
-        if event["side"] == "MEM" and event["state"] != "canceled":
-
-            async def attendance(interaction):
-                from .community_ui import open_attendance
-
-                require_organizer(self.bot, interaction, user_id=self.user_id)
-                await interaction.response.defer(ephemeral=True, thinking=True)
-                await open_attendance(self.bot, interaction, self.event_id)
-
-            finish = discord.ui.Button(label="Завершить и сверить явку", emoji="✅", row=1)
-            finish.callback = attendance
-            self.add_item(finish)
 
         custom = event["reminder_offsets"]
         embed.add_field(
@@ -982,30 +1032,27 @@ class EventActions(SafeView):
 class EventReminderForm(discord.ui.Modal, title="Напоминания до старта"):
     def __init__(self, view, event):
         super().__init__(timeout=600)
-        from .setup_wizard import interval_unit
 
         self.view = view
         custom = event["reminder_offsets"]
-        self.unit = interval_unit()
         self.intervals = discord.ui.TextInput(
             required=False,
             max_length=240,
             placeholder=EXAMPLE,
             default=", ".join(f"{n} мин" for n in json.loads(custom)) if custom else None,
         )
-        self.add_item(discord.ui.Label(text="Единица для чисел без подписи", component=self.unit))
         self.add_item(
             discord.ui.Label(
                 text="Интервалы",
                 component=self.intervals,
-                description="0 — в момент начала. Пусто — по правилам группы или сервера.",
+                description="Числа — минуты, 0 — в момент начала. Пусто — по умолчанию.",
             )
         )
 
     async def on_submit(self, interaction):
         view = self.view
         require_organizer(view.bot, interaction, user_id=view.user_id)
-        offsets = event_offsets(str(self.intervals), self.unit.values[0])
+        offsets = event_offsets(str(self.intervals))
         await interaction.response.defer()
         await view.bot.planner.set_event_reminders(view.event_id, view.user_id, offsets)
         await interaction.edit_original_response(embed=await view.render(), view=view)
@@ -1765,20 +1812,13 @@ class TaskSettings(SafeView):
     async def start(self, interaction, button):
         await self.set_state(interaction, "doing")
 
-    @discord.ui.button(label="Готово", row=1, style=discord.ButtonStyle.success)
-    async def done(self, interaction, button):
-        await self.set_state(interaction, "done")
-
-    @discord.ui.button(label="Завершить", row=1)
+    @discord.ui.button(label="Завершить", row=1, style=discord.ButtonStyle.success)
     async def complete(self, interaction, button):
         await self.set_state(interaction, "completed")
 
     @discord.ui.button(label="Отменить задачу", row=1)
     async def cancel_task(self, interaction, button):
-        view = ConfirmCancellation(self)
-        await interaction.response.send_message(
-            f"Отменить задачу #{self.task_id}?", view=view, ephemeral=True
-        )
+        await confirm_task_cancel(self, self.task_id, interaction)
 
     @discord.ui.button(label="Вернуть в очередь", row=1)
     async def reset(self, interaction, button):
@@ -1844,16 +1884,27 @@ class TaskSettings(SafeView):
         )
 
 
+async def confirm_task_cancel(card, task_id, interaction):
+    require_organizer(card.bot, interaction, user_id=card.user_id)
+    await interaction.response.edit_message(
+        embed=discord.Embed(title=f"Отменить задачу #{task_id}?", color=0xD95757),
+        view=ConfirmCancellation(card, task_id),
+    )
+
+
 class ConfirmCancellation(SafeView):
-    def __init__(self, card):
+    def __init__(self, card, task_id):
         super().__init__(card.bot, card.user_id)
         self.card = card
+        self.task_id = task_id
+        add_back_button(self, card, label="Назад", row=0)
 
     @discord.ui.button(label="Подтвердить отмену", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        await self.bot.planner.change_task(self.card.task_id, self.user_id, state="canceled")
-        await interaction.response.edit_message(content="Задача отменена.", view=None)
+        await interaction.response.defer()
+        await self.bot.planner.change_task(self.task_id, self.user_id, state="canceled")
+        await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
         self.stop()
 
 
@@ -1903,7 +1954,7 @@ class EventsView(ResultsView):
 
             for row in rows:
                 row["group_ids"] = json.loads(row["group_ids"])
-                row["display_state"] = "planning" if row["state"] == "live" else row["state"]
+                row["display_state"] = event_stage(row["state"])
             if self.assignee_filter:
                 rows = [r for r in rows if self.assignee_filter in assignee_ids(r)]
             rows = filter_rows(rows, self)
@@ -2225,9 +2276,7 @@ def audit_value(key, value):
     if key == "state":
         return EVENT_STATES.get(
             value,
-            {"todo": "Открыта", "doing": "В работе", "blocked": "Проблема", "done": "Готово"}.get(
-                value, value
-            ),
+            TASK_STATE_LABELS.get(value, value),
         )
     return escaped(value)
 

@@ -740,10 +740,11 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await choose_values(card, interaction, child)
     await click_button(card, interaction, "Раскрыть подзадачи")
     await choose_values(card, interaction, grandchild)
-    await click_button(card, interaction, "Готово")
+    await click_button(card, interaction, "Завершить")
     refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert any(
-        "Следующий уровень" in field.name and "Готово" in field.value for field in refreshed.fields
+        "Следующий уровень" in field.name and "Завершено" in field.value
+        for field in refreshed.fields
     )
     assert (await planner.task(grandchild))["state"] == "done"
     await click_button(card, interaction, "Открыть задачу")
@@ -859,7 +860,16 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     actions = EventActions(view)
     await actions.render()
     assert not any(getattr(component, "label", "") == "В архив" for component in actions.children)
-    assert "canceled" not in {option.value for option in actions.children[0].options}
+    stage = actions.children[0]
+    assert {option.value for option in stage.options} == {"draft", "planning", "done", "canceled"}
+    stage._values = ["canceled"]
+    await stage.callback(interaction)
+    prompt = interaction.response.edit_message.await_args.kwargs["view"]
+    assert (await planner.event(event_id))["state"] != "canceled"
+    interaction.user.roles = []
+    with pytest.raises(UserError):
+        await prompt.confirm.callback(interaction)
+    interaction.user.roles = [SimpleNamespace(id=3)]
 
     await events.get_command("отменить").callback(interaction, событие=event_id, подтвердить=True)
     assert (await planner.event(event_id))["state"] == "canceled"
@@ -921,3 +931,40 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     )
     assert (await planner.task(task_id))["reminder_mode"] == "custom"
     await client.close()
+
+
+async def test_card_completes_internal_work_and_member_attendance(task_ui, planner, eid):
+    card, i, *_ = task_ui
+
+    async def transition(view, stage):
+        await view.render()
+        menu = next(c for c in view.children if getattr(c, "placeholder", None) == "Статус события")
+        menu._values = [stage]
+        await menu.callback(i)
+
+    await planner.add_group("Команда", "ADM", actor=42)
+    internal = await planner.create_event(
+        "План", None, None, "Команда", None, 42, description="Подготовка"
+    )
+    admin = TaskView(card.bot, 42, internal)
+    assert "ADM" in (await admin.render()).description
+    tid = await planner.add_task(internal, "Тест", None, None, None, 42)
+    assert "В очереди" in (await admin.render()).fields[0].value
+    await planner.change_task(tid, 42, state="blocked", problem="Проверка")
+    assert "Проблема" in (await admin.render()).fields[0].value
+    with pytest.raises(UserError):
+        await transition(admin, "done")
+    await planner.change_task(tid, 42, state="todo")
+    await click_button(admin, i, "Завершить")
+    await transition(admin, "done")
+    assert (await planner.event(internal))["state"] == "done"
+    assert not await card.bot.db.one("SELECT 1 FROM event_closures")
+    assert "MEM" in (await card.render()).description
+    await transition(card, "done")
+    panel = i.edit_original_response.await_args.kwargs["view"]
+    assert (await planner.event(eid))["state"] != "done"
+    panel.additional = {43}
+    await click_button(panel, i, "Записать отметки")
+    assert (await planner.event(eid))["state"] == "done"
+    assert await card.bot.db.one("SELECT 1 FROM attendance WHERE user_id=43 AND status='present'")
+    assert await card.bot.db.one("SELECT 1 FROM jobs WHERE kind='review_setup'")

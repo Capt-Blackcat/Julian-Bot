@@ -86,7 +86,7 @@ def install_player_panel(bot, org):
         имя: str,
         новое_имя: str | None = None,
         тотем: str | None = None,
-        слово: str = "",
+        биография: str = "",
         причина: str | None = None,
         подтвердить: bool = False,
     ):
@@ -109,7 +109,7 @@ def install_player_panel(bot, org):
                 участник.id,
                 новое_имя or имя,
                 await checked_emoji(тотем, interaction.guild, bot),
-                слово,
+                биография,
                 edit=имя if действие == "изменить" else None,
                 actor=interaction.user.id,
             )

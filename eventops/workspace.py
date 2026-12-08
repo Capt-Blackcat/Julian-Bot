@@ -4,7 +4,7 @@ import json
 
 import discord
 
-from .domain import EVENT_SIDE, EVENT_STATES, TASK_STATE_LABELS, UserError, task_stage
+from .domain import EVENT_SIDE, EVENT_STATES, TASK_STATE_LABELS, UserError, event_stage, task_stage
 from .task_dm import MemberTask
 from .ui import (
     ResultsView,
@@ -38,9 +38,13 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
             options=[
                 discord.SelectOption(label=v, value=k, default=k == view.state_filter)
                 for k, v in {
-                    "draft": "Черновик",
-                    "planning": "В процессе",
-                    "ready": "Готово",
+                    "draft": "В очереди"
+                    if personal and view.section == "task"
+                    else "В планах / в очереди"
+                    if personal and view.section != "event"
+                    else "В планах",
+                    "planning": "В работе",
+                    **({"blocked": "Проблема"} if personal and view.section != "event" else {}),
                     "done": "Завершено",
                     "canceled": "Отменено",
                 }.items()
@@ -150,7 +154,7 @@ class MyWorkspace(ResultsView):
                 params,
             )
             for row in rows:
-                row["display_state"] = "planning" if row["state"] == "live" else row["state"]
+                row["display_state"] = event_stage(row["state"])
                 row["label"] = EVENT_STATES[row["state"]]
                 row["relation"] = " · ".join(
                     label
@@ -164,7 +168,7 @@ class MyWorkspace(ResultsView):
         else:
             rows = await self.bot.db.rows(
                 f"""
-                SELECT t.id,t.title,t.state,t.conclusion,t.deadline,
+                SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,
                        CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
@@ -184,7 +188,8 @@ class MyWorkspace(ResultsView):
                 row["display_state"] = {
                     "todo": "draft",
                     "doing": "planning",
-                    "done": "ready",
+                    "done": "done",
+                    "blocked": "blocked",
                     "completed": "done",
                     "canceled": "canceled",
                 }[stage]

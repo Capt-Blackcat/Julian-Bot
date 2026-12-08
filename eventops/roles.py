@@ -472,7 +472,7 @@ class RoleSync:
         if event["discord_id"] and replaced_id is None:
             raise UserError("Это событие уже связано с нативным событием Discord.")
         if replaced_id is None and event["state"] not in ("draft", "planning", "ready"):
-            raise UserError("Для анонса переведи событие в подготовку или готово.")
+            raise UserError("Для анонса выбери «В планах» или «В работе».")
         if event["starts"] is None:
             raise UserError("Для анонса укажи дату и время начала в команде или карточке события.")
         if event["starts"] <= time.time():

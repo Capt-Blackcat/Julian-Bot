@@ -920,3 +920,55 @@ async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(co
     )
     assert state.score == -1 and state.strikes == 1
     assert len(await bot.db.rows("SELECT * FROM attendance")) == 1
+
+
+async def test_member_guide_to_character_with_server_totem(community_env):
+    bot, guild, _, member, *_ = community_env
+    icon = discord.PartialEmoji(name="forest_fox", animated=True, id=123456789012345678)
+    emoji = Mock(id=icon.id, available=True)
+    emoji.name = icon.name
+    emoji.__str__ = Mock(return_value=str(icon))
+    guild.emojis = [emoji]
+    bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    install_commands(bot)
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=member,
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_modal=AsyncMock(), send_message=AsyncMock()
+        ),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await bot.tree.get_command("помощь").callback(i)
+    payload = i.response.send_message.await_args.kwargs
+    assert "/гайд" in payload["embed"].description
+    await payload["view"].children[0].callback(i)
+
+    def current():
+        return i.edit_original_response.await_args.kwargs["view"]
+
+    assert not any("организатор" in c.label.lower() for c in current().children)
+    await next(c for c in current().children if c.label == "Персонажи").callback(i)
+    await next(
+        c for c in current().children if getattr(c, "label", "") == "Создать с эмодзи сервера"
+    ).callback(i)
+    picker = current()
+    assert picker.to_components()[0]["components"][0]["options"][0]["emoji"]["animated"]
+    select = picker.children[0]
+    select._values = [str(icon.id)]
+    await select.callback(i)
+    form = i.response.send_modal.await_args.args[0]
+    assert form.emoji_input.default == str(icon)
+    form.name_input._value = "Лис"
+    form.emoji_input._value = str(icon)
+    form.story_input._value = "Биография героя"
+    form.status._values = ["alive"]
+    await form.on_submit(i)
+    record = await bot.db.one("SELECT emoji,story FROM characters WHERE user_id=?", (member.id,))
+    assert record == {"emoji": str(icon), "story": "Биография героя"}
+    create = bot.tree.get_command("персонажи").get_command("создать")
+    assert "биография" in create._params
+    choices = await create._params["тотем"].autocomplete(i, "fox")
+    assert choices[0].value == str(icon)

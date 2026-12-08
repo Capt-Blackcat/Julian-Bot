@@ -6,7 +6,7 @@ from discord import app_commands
 from .access import require_home, require_setup
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
-from .domain import TASK_STATES, UserError, group_key, task_stage
+from .domain import TASK_STATE_LABELS, TASK_STATES, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
 from .notifications import (
     REMINDER_TYPES,
@@ -299,7 +299,7 @@ def install_commands(bot):
         mention = f"с упоминанием <@&{role_id}>" if role_id else "без упоминания"
         await saved(interaction, f"Пост-анонс в <#{channel_id}> {mention}.")
 
-    @event.command(name="удалить", description="Архивировать черновик")
+    @event.command(name="удалить", description="В архив до публикации")
     async def delete_event(interaction: discord.Interaction, событие: int, подтвердить: bool):
         await privileged(bot, interaction)
         confirmation_required(подтвердить)
@@ -497,6 +497,14 @@ def install_commands(bot):
             embed=await view.render(member=interaction.user), view=view, ephemeral=True
         )
 
+    @bot.tree.command(name="гайд", description="Быстрые переходы к панелям участника")
+    async def guide(interaction: discord.Interaction):
+        from .dashboard import MemberGuide
+
+        require_home(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await MemberGuide(bot, interaction.user.id).open(interaction)
+
     for name in ("помощь", "help"):
         bot.tree.command(name=name, description="Справка участника")(help_command)
 
@@ -627,6 +635,7 @@ class AssignedView(ResultsView):
             embed.add_field(
                 name=f"{TASK_STATES[task_stage(task)]} {task['title']}",
                 value=(
+                    f"{TASK_STATE_LABELS[task_stage(task)]} · "
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"
                     f"Кто назначил · {assigner}"
                 ),

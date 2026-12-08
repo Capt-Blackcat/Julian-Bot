@@ -165,7 +165,7 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
                 guild.me = object()
                 guild.get_channel = {55: channel}.get
                 form.channel._handle_submit(interaction, {"values": ["55"]}, {})
-                form.unit._handle_submit(interaction, {"values": ["мин"]}, {})
+                assert not hasattr(form, "unit")
                 form.delivery._handle_submit(interaction, {"values": ["channel"]}, {})
                 form.intervals._value = "15"
                 await form.on_submit(interaction)

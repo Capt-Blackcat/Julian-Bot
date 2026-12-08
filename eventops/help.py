@@ -23,6 +23,7 @@ HELP_SECTIONS = (
         "**ADM** — внутренняя работа команды. **MEM** — события для участников, "
         "которые можно анонсировать в Discord.",
         (
+            ("гайд", "Быстрые переходы к панелям участника."),
             ("с панель", "Сводка и быстрые переходы к разделам."),
             (
                 "с джул",
@@ -177,7 +178,7 @@ HELP_SECTIONS = (
             ("профиль персонаж", "Добавляет или обновляет очерк персонажа с именем и тотемом."),
             ("профиль убрать_персонажа", "Убирает своего персонажа по имени."),
             ("персонажи список", "Мои персонажи и их ID."),
-            ("персонажи создать", "Создать персонажа с именем, тотемом и словом."),
+            ("персонажи создать", "Создать персонажа с именем, тотемом и биографией."),
             ("персонажи изменить", "Редактировать своего персонажа."),
             ("персонажи удалить", "Удалить своего персонажа."),
             ("ачивки", "Ваши ачивки и звёзды."),
@@ -240,7 +241,7 @@ MEMBER_FOLDERS = (
         "Персонажи и ачивки",
         (
             ("персонажи список", "Список ваших персонажей с ID."),
-            ("персонажи создать", "Имя, тотем и слово. До двух созданий за локальные сутки."),
+            ("персонажи создать", "Имя, тотем и биография. До двух созданий за локальные сутки."),
             ("персонажи изменить", "Редактирует существующую запись."),
             ("персонажи удалить", "Удаляет собственного персонажа."),
             ("ачивки", "Ваши ачивки и полученные звёзды."),
@@ -270,10 +271,27 @@ class MemberHelpView(SafeView):
         self.clear_items()
         label, entries = MEMBER_FOLDERS[page]
         embed = discord.Embed(title=f"Julian · {label}", color=0xA878FF)
+        embed.description = (
+            "🧭 **/гайд** · Профиль, персонажи, задачи, события и фракции в один клик."
+        )
+        guide = discord.ui.Button(
+            label="Открыть гайд", emoji="🧭", style=discord.ButtonStyle.primary, row=0
+        )
+
+        async def navigate(interaction):
+            from .dashboard import MemberGuide
+            from .ui import replace_view
+
+            if await self.interaction_check(interaction):
+                await replace_view(interaction, MemberGuide(self.bot, self.user_id))
+
+        guide.callback = navigate
+        self.add_item(guide)
         for command, description in entries:
             embed.add_field(name=f"/{command}", value=description, inline=False)
         menu = discord.ui.Select(
             placeholder="Раздел справки",
+            row=1,
             options=[
                 discord.SelectOption(label=folder[0], value=str(i), default=i == page)
                 for i, folder in enumerate(MEMBER_FOLDERS)

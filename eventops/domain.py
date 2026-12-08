@@ -7,24 +7,38 @@ from zoneinfo import ZoneInfo
 from .reminder_intervals import normalize_offsets
 
 EVENT_STATES = {
-    "draft": "Черновик",
-    "planning": "В процессе",
-    "ready": "Готово",
-    "live": "В процессе",
+    "draft": "В планах",
+    "planning": "В работе",
+    "ready": "В работе",
+    "live": "В работе",
     "done": "Завершено",
     "canceled": "Отменено",
 }
-TASK_STATES = {"todo": "⬜", "doing": "🔧", "done": "✅", "completed": "✔", "canceled": "✕"}
+TASK_STATES = {
+    "blocked": "⚠️",
+    "todo": "⬜",
+    "doing": "🔧",
+    "done": "✅",
+    "completed": "✅",
+    "canceled": "✕",
+}
 TASK_STATE_LABELS = {
-    "todo": "Черновик",
-    "doing": "В процессе",
-    "done": "Готово",
+    "todo": "В очереди",
+    "doing": "В работе",
+    "done": "Завершено",
     "completed": "Завершено",
     "canceled": "Отменено",
+    "blocked": "Проблема",
 }
 
 
+def event_stage(state):
+    return "planning" if state in ("ready", "live") else state
+
+
 def task_stage(row):
+    if row.get("problem"):
+        return "blocked"
     return row["conclusion"] or row["state"]
 
 
@@ -884,7 +898,7 @@ class Planner:
                 raise UserError("Событие закрыто. Сначала открой его.")
             new = dict(old)
             if old["problem"] and state in ("doing", "done", "completed"):
-                raise UserError("Сначала сними блокировку, вернув задачу в черновик.")
+                raise UserError("Сначала сними блокировку, вернув задачу в очередь.")
             if state == "blocked":
                 if old["state"] == "done":
                     raise UserError("Сначала открой задачу.")
