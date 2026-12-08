@@ -566,6 +566,9 @@ def install_commands(bot):
     from .role_admin import install_roles
 
     install_roles(bot, org)
+    from .role_guard import install_guard
+
+    guard_commands = install_guard(bot, service)
 
     async def check_org(interaction):
         if not organizer(bot, interaction):
@@ -580,7 +583,7 @@ def install_commands(bot):
         return True
 
     for command in org.walk_commands():
-        if isinstance(command, app_commands.Command):
+        if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
                 0, check_setup if command is org.get_command("джул") else check_org
             )

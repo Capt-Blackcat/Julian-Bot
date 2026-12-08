@@ -201,41 +201,60 @@ class AchievementCatalog(OrganizerCatalog):
 
             async def grant(interaction):
                 require_organizer(self.bot, interaction, user_id=self.user_id)
-                await interaction.response.send_modal(AchievementForm(self, selected))
+                await interaction.response.send_modal(
+                    AchievementGrant(self.bot, self.user_id, selected, self)
+                )
 
             action(self, "Выдать", "🏅", 1, grant)
         return embed
 
 
-class AchievementForm(discord.ui.Modal):
-    def __init__(self, view, chosen=None):
-        super().__init__(title="Выдать ачивку" if chosen else "Новая ачивка", timeout=600)
-        self.view, self.chosen = view, chosen
-        if chosen:
-            self.recipient = discord.ui.UserSelect()
-            self.add_item(discord.ui.Label(text="Участник", component=self.recipient))
+class AchievementGrant(discord.ui.Modal, title="Выдать ачивку"):
+    def __init__(self, bot, actor, award, catalog=None):
+        super().__init__(timeout=600)
+        self.bot, self.actor, self.award, self.catalog = bot, actor, award, catalog
+        self.people = discord.ui.UserSelect(min_values=1, max_values=25)
+        self.add_item(
+            discord.ui.Label(text="Кому выдать", description=award["name"], component=self.people)
+        )
+
+    async def on_submit(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.actor)
+        recipients = selected_people(interaction, self.people.values)
+        await interaction.response.defer(ephemeral=True, thinking=self.catalog is None)
+        added = await self.bot.community.profiles.grant_many(
+            self.award["name"], recipients, self.actor, achievement_id=self.award["id"]
+        )
+        text = f"Выдано: {added}. Уже имели ачивку: {len(recipients) - added}."
+        if self.catalog:
+            await interaction.edit_original_response(
+                embed=await self.catalog.render(), view=self.catalog
+            )
+            await interaction.followup.send(text, ephemeral=True)
         else:
-            self.name = discord.ui.TextInput(max_length=60, placeholder="Например, первый доклад")
-            self.emoji = discord.ui.TextInput(max_length=256, placeholder="Например, 🏅")
-            self.add_item(discord.ui.Label(text="Название", component=self.name))
-            self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
+            await interaction.edit_original_response(content=text)
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class AchievementForm(discord.ui.Modal, title="Новая ачивка"):
+    def __init__(self, view):
+        super().__init__(timeout=600)
+        self.view = view
+        self.name = discord.ui.TextInput(max_length=60, placeholder="Например, первый доклад")
+        self.emoji = discord.ui.TextInput(max_length=256, placeholder="Например, 🏅")
+        self.add_item(discord.ui.Label(text="Название", component=self.name))
+        self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
 
     async def on_submit(self, interaction):
         view = self.view
         require_organizer(view.bot, interaction, user_id=view.user_id)
         await interaction.response.defer()
-        profiles = view.bot.community.profiles
-        if self.chosen:
-            (user_id,) = selected_people(interaction, self.recipient.values)
-            current = await view.bot.db.one(
-                "SELECT name FROM achievements WHERE id=? AND archived=0", (self.chosen["id"],)
-            )
-            if not current:
-                raise UserError("Ачивка недоступна.")
-            await profiles.grant(current["name"], user_id, view.user_id)
-        else:
-            icon = await checked_emoji(str(self.emoji), interaction.guild, view.bot)
-            view.selected = await profiles.achievement(str(self.name), icon, view.user_id)
+        icon = await checked_emoji(str(self.emoji), interaction.guild, view.bot)
+        view.selected = await view.bot.community.profiles.achievement(
+            str(self.name), icon, view.user_id
+        )
         await interaction.edit_original_response(embed=await view.render(), view=view)
 
     async def on_error(self, interaction, error):
@@ -294,11 +313,11 @@ class ContributionEditForm(discord.ui.Modal):
     def __init__(self, view, chosen=None):
         super().__init__(title="Изменить вклад" if chosen else "Новый вклад", timeout=600)
         self.view, self.chosen = view, chosen
-        self.name = discord.ui.TextInput(
-            max_length=60, default=chosen["name"] if chosen else None
-        )
+        self.name = discord.ui.TextInput(max_length=60, default=chosen["name"] if chosen else None)
         self.emoji = discord.ui.TextInput(
-            max_length=256, required=False, default=chosen["emoji"] if chosen else None,
+            max_length=256,
+            required=False,
+            default=chosen["emoji"] if chosen else None,
             placeholder="Например, 🎭 или :fire:",
         )
         self.add_item(discord.ui.Label(text="Название", component=self.name))
@@ -314,7 +333,9 @@ class ContributionEditForm(discord.ui.Modal):
         else:
             icon = await checked_emoji(raw, interaction.guild, view.bot) if raw else ""
         view.selected = await view.bot.community.profiles.set_contribution_type(
-            str(self.name), icon, view.user_id,
+            str(self.name),
+            icon,
+            view.user_id,
             type_id=self.chosen["id"] if self.chosen else None,
             expected=self.chosen,
         )
@@ -345,8 +366,12 @@ class ContributionArchive(SafeView):
             require_organizer(self.bot, interaction, user_id=self.user_id)
             await interaction.response.defer()
             await self.bot.community.profiles.set_contribution_type(
-                self.chosen["name"], self.chosen["emoji"], self.user_id,
-                type_id=self.chosen["id"], archived=True, expected=self.chosen,
+                self.chosen["name"],
+                self.chosen["emoji"],
+                self.user_id,
+                type_id=self.chosen["id"],
+                archived=True,
+                expected=self.chosen,
             )
             self.parent.selected = None
             await interaction.edit_original_response(

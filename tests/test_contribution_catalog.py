@@ -32,7 +32,9 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         await bot.tree.get_command("с").get_command("вклад").callback(interaction)
         view = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(view, ContributionCatalog)
-        create = next(button for button in view.children if getattr(button, "label", None) == "Создать")
+        create = next(
+            button for button in view.children if getattr(button, "label", None) == "Создать"
+        )
         await create.callback(interaction)
         form = interaction.response.send_modal.await_args.args[0]
         assert isinstance(form, ContributionEditForm)
@@ -40,7 +42,9 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         form.emoji._value = "🎭"
         await form.on_submit(interaction)
         item_id = view.selected
-        edit = next(button for button in view.children if getattr(button, "label", None) == "Изменить")
+        edit = next(
+            button for button in view.children if getattr(button, "label", None) == "Изменить"
+        )
         await edit.callback(interaction)
         form = interaction.response.send_modal.await_args.args[0]
         form.name._value = "Маппер"
@@ -49,11 +53,14 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         row = await bot.db.one("SELECT * FROM contribution_types WHERE id=?", (item_id,))
         assert (row["name"], row["emoji"], row["archived"]) == ("Маппер", "🔥", 0)
 
-        delete = next(button for button in view.children if getattr(button, "label", None) == "Удалить")
+        delete = next(
+            button for button in view.children if getattr(button, "label", None) == "Удалить"
+        )
         await delete.callback(interaction)
         confirmation = interaction.edit_original_response.await_args.kwargs["view"]
         confirm = next(
-            button for button in confirmation.children
+            button
+            for button in confirmation.children
             if getattr(button, "label", None) == "Подтвердить удаление"
         )
         user.roles = []

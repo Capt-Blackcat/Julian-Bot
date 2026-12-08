@@ -1,3 +1,5 @@
+import re
+
 import discord
 from discord import app_commands
 
@@ -5,13 +7,16 @@ from .access import organizer, require_home, require_owner
 from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
+    PAGE,
+    BalanceEdit,
     CommunityView,
+    DebugAttendance,
     ProfileView,
     ReputationView,
     open_attendance,
     require_staff,
 )
-from .domain import UserError
+from .domain import UserError, group_key
 from .profiles import (
     ACHIEVEMENT_LIMIT,
     CONTRIBUTIONS,
@@ -25,6 +30,49 @@ from .profiles import (
 def require_human(member):
     if member.bot:
         raise UserError("Выбери участника сервера.")
+
+
+# Positive IDs are catalog achievements; negative IDs identify participation awards in profiles.
+AWARDS = """
+    SELECT id,name,name_key AS search,emoji FROM achievements
+    UNION ALL SELECT -e.id,e.title,e.title,'🎟️' FROM events e WHERE e.archived=0
+    AND EXISTS (SELECT 1 FROM attendance a WHERE a.event_id=e.id AND a.status='present')
+    AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id
+                WHERE m.event_id=e.id AND g.side='MEM' AND g.archived=0)
+"""
+
+
+class AchievementHolders(CommunityView):
+    def __init__(self, bot, actor, award):
+        super().__init__(bot, actor, organizer=True)
+        self.award = award
+
+    async def render(self):
+        award = await self.bot.db.one(f"SELECT * FROM ({AWARDS}) WHERE id=?", (self.award,))
+        if not award:
+            raise UserError("Ачивка недоступна.")
+        source = (
+            "achievement_grants WHERE achievement_id=?"
+            if self.award > 0
+            else "attendance WHERE event_id=? AND status='present'"
+        )
+        key = abs(self.award)
+        total = (await self.bot.db.one(f"SELECT count(*) AS n FROM {source}", (key,)))["n"]
+        pages = max(1, (total + PAGE - 1) // PAGE)
+        self.page = min(self.page, pages - 1)
+        rows = await self.bot.db.rows(
+            f"SELECT user_id FROM {source} ORDER BY user_id LIMIT ? OFFSET ?",
+            (key, PAGE, self.page * PAGE),
+        )
+        self.clear_items()
+        if total > PAGE:
+            self.pager(total)
+        embed = discord.Embed(
+            title=f"{award['emoji']} {award['name']}",
+            description="\n".join(f"<@{r['user_id']}>" for r in rows) or "Пока никто не получил.",
+        )
+        embed.set_footer(text=f"Участников: {total} · Страница {self.page + 1}/{pages}")
+        return embed
 
 
 class StarConfirmation(CommunityView):
@@ -88,6 +136,13 @@ def install_community_commands(bot, org, event, service):
             for label, k in choices
             if current.casefold() in label.casefold()
         ][:25]
+
+    @event.command(name="тест", description="Тест явки и отзывов без события")
+    async def debug_attendance(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await DebugAttendance(bot, interaction.user.id, interaction.id).open(interaction)
 
     @event.command(name="завершить", description="Завершить и записать явку")
     async def finish(interaction: discord.Interaction, событие: int):
@@ -213,6 +268,15 @@ def install_community_commands(bot, org, event, service):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await ReputationView(bot, interaction.user.id, участник.id if участник else None).open(
             interaction
+        )
+
+    @moderation.command(name="баланс", description="Изменить баланс без события")
+    async def adjust_balance(interaction: discord.Interaction, участник: discord.Member):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        require_human(участник)
+        await interaction.response.send_modal(
+            BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)
         )
 
     @moderation.command(name="исправить", description="Исправить отметку явки")
@@ -378,17 +442,66 @@ def install_community_commands(bot, org, event, service):
         )
 
     @achievement.command(name="выдать", description="Выдать ачивку")
+    @app_commands.describe(участник="Один получатель. Оставь пустым для выбора нескольких.")
     async def grant(
         interaction: discord.Interaction,
-        участник: discord.Member,
         название: app_commands.Range[str, 1, ACHIEVEMENT_LIMIT],
+        участник: discord.Member | None = None,
     ):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
+        if участник is None:
+            from .dashboard import AchievementGrant
+
+            award = await bot.db.one(
+                "SELECT id,name FROM achievements WHERE name_key=? AND archived=0",
+                (group_key(название),),
+            )
+            if not award:
+                raise UserError("Выбери ачивку из каталога.")
+            await interaction.response.send_modal(AchievementGrant(bot, interaction.user.id, award))
+            return
         require_human(участник)
         await interaction.response.defer(ephemeral=True)
         await bot.community.profiles.grant(название, участник.id, interaction.user.id)
         await interaction.followup.send("Ачивка в профиле участника.", ephemeral=True)
+
+    @achievement.command(name="участники", description="Кто получил ачивку")
+    @app_commands.describe(ачивка="Название или выбор из списка")
+    async def holders(interaction: discord.Interaction, ачивка: str):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
+        if re.fullmatch(r"#-?[0-9]{1,18}", ачивка):
+            award_id = int(ачивка[1:])
+        else:
+            matches = await bot.db.rows(
+                f"SELECT id FROM ({AWARDS}) WHERE search=? OR name=? LIMIT 2",
+                (group_key(ачивка), ачивка),
+            )
+            if len(matches) != 1:
+                raise UserError("Выбери ачивку из подсказок по названию.")
+            award_id = matches[0]["id"]
+        await AchievementHolders(bot, interaction.user.id, award_id).open(interaction)
+
+    @holders.autocomplete("ачивка")
+    async def holder_options(interaction, current):
+        try:
+            require_home(bot, interaction)
+            await require_staff(bot, interaction)
+        except UserError:
+            return []
+        rows = await bot.db.rows(
+            f"SELECT * FROM ({AWARDS}) WHERE instr(search,?) OR instr(name,?) "
+            "ORDER BY name,id LIMIT 25",
+            (group_key(current), current),
+        )
+        return [
+            app_commands.Choice(
+                name=f"{r['emoji']} {r['name'][:72]} · #{abs(r['id'])}"[:100], value=f"#{r['id']}"
+            )
+            for r in rows
+        ]
 
     @grant.autocomplete("название")
     async def achievement_names(interaction, current):

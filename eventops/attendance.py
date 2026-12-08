@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one, record_change, require_event
@@ -72,7 +72,7 @@ async def replay(conn, user_id, now):
     limits = await fetch_one(
         conn, "SELECT rep_first,rep_extra,rep_max FROM instance WHERE id=1", ()
     )
-    return calculate_reputation(
+    state = calculate_reputation(
         history,
         now,
         reset=reset,
@@ -80,6 +80,13 @@ async def replay(conn, user_id, now):
         extra=limits["rep_extra"],
         maximum=limits["rep_max"],
     )
+    manual = await fetch_one(
+        conn,
+        "SELECT coalesce(sum(delta),0) AS total FROM reputation_actions "
+        "WHERE user_id=? AND action='balance'",
+        (user_id,),
+    )
+    return replace(state, score=state.score + manual["total"])
 
 
 async def recompute(conn, user_id, now):
@@ -206,6 +213,50 @@ class Attendance:
                 return asdict(await replay(self.db.conn, user_id, now))
         return row or {"score": 0, "strikes": 0, "blocked_until": None}
 
+    async def debug_roll_call(self, request_id, actor, roster, absent, excused):
+        roster, absent, excused = set(roster), set(absent), set(excused)
+        if not 1 <= len(roster) <= 25 or not (absent | excused) <= roster or absent & excused:
+            raise UserError("Проверь список участников и отметки.")
+        now = int(time.time())
+        async with self.db.transaction() as conn:
+            if await fetch_one(
+                conn,
+                "SELECT 1 FROM jobs WHERE kind='debug_attendance' AND subject_id=?",
+                (request_id,),
+            ):
+                raise UserError("Тест уже запущен.")
+            template = await fetch_one(conn, "SELECT review_criteria FROM instance WHERE id=1", ())
+            config = (
+                await fetch_one(
+                    conn, "SELECT anonymous,comment_required FROM feedback_template WHERE id=1", ()
+                )
+                or {}
+            )
+            for uid in sorted(roster):
+                mark = "absent" if uid in absent else "excused" if uid in excused else "present"
+                await enqueue(
+                    conn,
+                    f"debug-attendance:{request_id}:{uid}",
+                    "debug_attendance",
+                    request_id,
+                    uid,
+                    actor=actor,
+                    mark=mark,
+                    expires=now + 3600,
+                    criteria=template["review_criteria"],
+                    config=config,
+                )
+            await record_change(
+                conn,
+                actor,
+                "attendance",
+                "attendance.debug",
+                "debug",
+                request_id,
+                {"recipients": len(roster), "present": len(roster - absent - excused)},
+            )
+        return len(roster - absent - excused)
+
     async def roster(self, event_id):
         rows = await self.db.rows(
             "SELECT user_id FROM roster WHERE event_id=? ORDER BY user_id", (event_id,)
@@ -310,6 +361,41 @@ class Attendance:
                 await enqueue(
                     conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
                 )
+
+    async def adjust_balance(self, user_id, actor, delta, reason, request_id):
+        if type(delta) is not int or not 1 <= abs(delta) <= 9999:
+            raise UserError("Укажи изменение от −9999 до +9999, кроме нуля.")
+        reason = clean_entry(reason, 240, "Причина")
+        now = int(time.time())
+        async with self.db.transaction() as conn:
+            cur = await conn.execute(
+                "INSERT INTO reputation_actions"
+                "(user_id,actor_id,action,reason,created,delta,request_id) "
+                "VALUES(?,?,'balance',?,?,?,?) ON CONFLICT DO NOTHING",
+                (user_id, actor, reason, now, delta, request_id),
+            )
+            if not cur.rowcount:
+                raise UserError("Эта корректировка уже применена.")
+            state = await recompute(conn, user_id, now)
+            await record_change(
+                conn,
+                actor,
+                "reputation",
+                "reputation.balance",
+                "member",
+                user_id,
+                {"delta": delta, "score": state.score, "reason": reason},
+            )
+            await enqueue(
+                conn,
+                f"rep-balance:{request_id}",
+                "reputation_dm",
+                0,
+                user_id,
+                delta=delta,
+                reason=reason,
+            )
+        return state
 
     async def reset(self, user_id, actor, days, reason, *, now=None):
         if not 0 <= days <= 90:

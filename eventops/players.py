@@ -154,7 +154,9 @@ def install_player_panel(bot, org):
     @org.command(name="вклад", description="Виды и учёт вклада")
     async def contribution(
         interaction: discord.Interaction,
-        действие: Literal["список", "создать", "изменить", "архивировать", "назначить", "снять"] = "список",
+        действие: Literal[
+            "список", "создать", "изменить", "архивировать", "назначить", "снять"
+        ] = "список",
         тип: int | None = None,
         название: str | None = None,
         эмодзи: str | None = None,

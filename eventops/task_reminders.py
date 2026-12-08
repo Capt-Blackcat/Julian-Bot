@@ -3,6 +3,7 @@ import json
 import discord
 
 from .access import staff_channel
+from .bot_feedback import interaction_text
 from .domain import UserError, audit, fetch_one, record_change, require_task
 from .notifications import REMINDER_OFFSETS, destination
 from .ui import error_reply, require_organizer
@@ -167,7 +168,9 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
         if self.wizard:
             await self.wizard.redraw(interaction)
         else:
-            await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
+            await interaction.followup.send(
+                interaction_text(interaction, "Напоминания сохранены."), ephemeral=True
+            )
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
@@ -249,7 +252,9 @@ class ReminderDM(discord.ui.Modal, title="Напоминания о задаче
             group_id=int(group) if group else None,
             config=config,
         )
-        await interaction.followup.send("Напоминания сохранены.", ephemeral=True)
+        await interaction.followup.send(
+            interaction_text(interaction, "Напоминания сохранены."), ephemeral=True
+        )
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)

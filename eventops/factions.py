@@ -365,6 +365,7 @@ async def sync_one(bot, guild, row, uid):
             getattr(bot.config, "setup_role_id", None),
             (settings or {}).get("restriction_role"),
         )
+        or role.id in getattr(bot, "protected_role_ids", ())
         or role.managed
         or role.permissions.value
         or role >= guild.me.top_role

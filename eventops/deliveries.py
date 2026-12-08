@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 
 from .access import organizer, require_home, staff, staff_channel, verified_member
+from .bot_feedback import dm_text, interaction_text
 from .domain import UserError, assignee_ids, group_key, record_change
 from .notifications import destination
 from .ui import SafeView, error_reply, escaped, matching_events, require_organizer, selected_channel
@@ -187,7 +188,8 @@ async def delivery_body(bot, guild, row):
     if data.get("embed"):
         opts["embed"] = discord.Embed(description=data["text"][:1800])
         body = role.mention if role else None
-    return member or channel, body[:1950] if body else None, opts
+    content = body[:1950] if body else None
+    return member or channel, dm_text(content) if member else content, opts
 
 
 async def process_delivery(bot):
@@ -260,7 +262,10 @@ class DeliveryConfirmation(SafeView):
         await interaction.response.defer()
         await enqueue_delivery(self.bot.db, self.operation, self.user_id, self.targets)
         await interaction.edit_original_response(
-            content=f"В очереди {len(self.targets)}. Код для проверки доставки: {self.operation}.",
+            content=interaction_text(
+                interaction,
+                f"В очереди {len(self.targets)}. Код для проверки доставки: {self.operation}.",
+            ),
             view=None,
             embed=None,
         )
@@ -271,7 +276,7 @@ async def preview(interaction, bot, targets, body, *, task_card=None):
     if not targets or len(targets) > 50:
         raise UserError("Выбери от 1 до 50 допустимых получателей.")
     await interaction.followup.send(
-        content=body[:1950],
+        content=interaction_text(interaction, body[:1950]),
         view=DeliveryConfirmation(bot, interaction.user.id, targets, task_card=task_card),
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),

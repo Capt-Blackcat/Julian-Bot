@@ -5,6 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
+from .bot_feedback import dm_text, feedback_command
 from .commands import install_commands
 from .community import Community
 from .community_ui import CommunityButton
@@ -59,15 +60,24 @@ class EventBot(discord.Client):
             except UserError as exc:
                 log.warning("Publication receipt for event %s: %s", receipt["event_id"], exc)
         await load_settings(self)
+        from .role_guard import refresh_protection
+
+        await refresh_protection(self)
         self.add_view(PublicPanel(self))
         self.add_dynamic_items(CommunityButton, OpenTask)
-        guild = discord.Object(id=self.config.guild_id)
-        self.tree.copy_global_to(guild=guild)
-        # Register only in the configured guild: instant updates, no global command exposure.
-        await self.tree.sync(guild=guild)
+        await self.sync_commands()
         self.worker.start()
         self.notification_worker.start()
         self.community_worker.start()
+
+    async def sync_commands(self):
+        guild = discord.Object(id=self.config.guild_id)
+        if self.tree.get_command("отзыв") is None:
+            self.tree.copy_global_to(guild=guild)
+            self.tree.clear_commands(guild=None)
+            self.tree.add_command(feedback_command(self))
+        await self.tree.sync(guild=guild)
+        await self.tree.sync()
 
     async def close(self):
         import asyncio
@@ -123,7 +133,7 @@ class EventBot(discord.Client):
         ):
             try:
                 await message.channel.send(
-                    "Я пока не читаю обращения в личных сообщениях. Напишите в чат на сервере.",
+                    dm_text("Я пока не читаю обращения в ЛС. С вопросами пишите в чат сервера."),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.Forbidden:

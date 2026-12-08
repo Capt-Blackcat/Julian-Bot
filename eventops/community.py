@@ -7,6 +7,7 @@ import discord
 from .access import staff
 from .access import staff_channel as private_log
 from .attendance import reputation_name, reputation_text
+from .bot_feedback import DM_HINT
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
@@ -100,6 +101,17 @@ async def review_questions(db, event_id):
         return await freeze_questions(conn, event_id)
 
 
+def validate_review(criteria, ratings, comment, required):
+    comment = clean_entry(comment, REVIEW_COMMENT_LIMIT, "Комментарий", optional=True)
+    if len(ratings) != len(criteria) or any(
+        type(rate) is not int or rate not in range(1, 6) for rate in ratings
+    ):
+        raise UserError("Выбери по одной оценке от 1 до 5 в каждом пункте.")
+    if (required or not criteria) and not comment:
+        raise UserError("Добавь комментарий.")
+    return comment
+
+
 def feedback_embed(title, entry, *, internal):
     user_id = entry["user_id"]
     identity = f"<@{user_id}>" if internal or not entry["anonymous"] else "Аноним"
@@ -137,6 +149,7 @@ class Community:
         role = guild.get_role(role_id)
         if (
             not role
+            or role.id in getattr(self.bot, "protected_role_ids", ())
             or role.id in (guild.id, getattr(self.bot.config, "setup_role_id", None), *reserved)
             or role.managed
             or role.permissions.value
@@ -253,7 +266,6 @@ class Community:
                 log.warning("Could not update restriction role for %s: %s", row["user_id"], exc)
 
     async def feedback(self, event_id, user_id, anonymous, ratings, comment, *, revision=None):
-        comment = clean_entry(comment, REVIEW_COMMENT_LIMIT, "Комментарий", optional=True)
         async with self.db.transaction() as conn:
             valid = await fetch_one(
                 conn,
@@ -272,12 +284,7 @@ class Community:
             ):
                 raise UserError("Срок приёма отзывов истёк.")
             criteria = await freeze_questions(conn, event_id)
-            if len(ratings) != len(criteria) or any(
-                type(rate) is not int or rate not in range(1, 6) for rate in ratings
-            ):
-                raise UserError("Выбери по одной оценке от 1 до 5 в каждом пункте.")
-            if (valid["required"] or not criteria) and not comment:
-                raise UserError("Добавь комментарий.")
+            comment = validate_review(criteria, ratings, comment, valid["required"])
             old = await fetch_one(
                 conn, "SELECT * FROM feedback WHERE event_id=? AND user_id=?", (event_id, user_id)
             )
@@ -368,6 +375,7 @@ class Community:
                             escaped(task["event_title"]) if visible_event else "Закрытое событие"
                         )
                         await member.send(
+                            content=DM_HINT,
                             embed=discord.Embed(
                                 title=f"Тебе назначили задачу #{task['id']} · {task['title']}",
                                 description=(
@@ -492,6 +500,16 @@ class Community:
             ):
                 return "skipped"
             return await share_profile(self, channel, data["card"], requester=requester.id)
+        if kind == "debug_attendance":
+            from .access import verified_member
+
+            actor = await verified_member(guild, data["actor"])
+            if (
+                not actor
+                or not staff(guild, actor, self.bot.config.organizer_role_id)
+                or data["expires"] <= time.time()
+            ):
+                return "skipped"
         if kind == "roll_call_dm":
             from .access import verified_member
 
@@ -642,7 +660,11 @@ class Community:
                 embed.add_field(
                     name="До правки", value=(summary + "\n" + escaped(before["comment"]))[:1024]
                 )
-            await channel.send(embed=embed, allowed_mentions=NO_PINGS)
+            await channel.send(
+                content=None if private else DM_HINT,
+                embed=embed,
+                allowed_mentions=NO_PINGS,
+            )
             async with self.db.transaction() as conn:
                 key = (
                     f"review-post:{feedback_id}"
@@ -728,7 +750,18 @@ class Community:
 
         kind, subject = job["kind"], job["subject_id"]
         view, color = None, 0xA878FF
-        if kind in ("review_dm", "roll_call_dm", "attendance_dm"):
+        if kind == "debug_attendance":
+            from .attendance import ATTENDANCE_LABELS
+
+            title = "🧪 Тест явки · " + ATTENDANCE_LABELS[data["mark"]]
+            blurb = "Проверка без события. Статистика и репутация не изменятся."
+            if data["mark"] == "present":
+                blurb += (
+                    "\nОткрой форму, чтобы проверить отзыв. Результат увидишь только ты. "
+                    f"Форма доступна до <t:{data['expires']}:t>."
+                )
+                view = entry_view(subject, ("debug_feedback", "Проверить отзыв"))
+        elif kind in ("review_dm", "roll_call_dm", "attendance_dm"):
             event = await self.bot.planner.event(subject)
             if not event:
                 return "skipped"
@@ -839,7 +872,12 @@ class Community:
             blurb += "\nКнопкой можно отключить и снова включить напоминания об этом событии."
         elif kind == "reputation_dm":
             title = "Репутация на сервере"
-            if "reason" in data:
+            if "delta" in data:
+                blurb = (
+                    f"Организатор изменил баланс на {data['delta']:+d}."
+                    f"\nПричина · {escaped(data['reason'])}"
+                )
+            elif "reason" in data:
                 blurb = f"Организатор изменил статус.\nПричина · {escaped(data['reason'])}"
             else:
                 blurb = "Срок ограничения на выдачу роли закончился."
@@ -867,7 +905,7 @@ class Community:
             title, blurb = "Запрос на профиль", f"<@{data['owner']}> отклонил запрос."
         elif kind == "achievement":
             title = "Новое достижение"
-            blurb = f"{data['emoji']} **{escaped(data['name'])}** · выдал <@{data['actor']}>."
+            blurb = f"{data['emoji']} **{escaped(data['name'])}**"
         elif kind == "star":
             title = "Тебе подарили звёздочку"
             blurb = f"⭐ От <@{data['actor']}>\n{escaped(data['message'])}"
@@ -875,6 +913,7 @@ class Community:
             raise RuntimeError(f"Unknown DM kind: {kind}")
         options = {"view": view} if view else {}
         await member.send(
+            content=DM_HINT,
             embed=discord.Embed(title=title[:256], description=blurb, color=color),
             allowed_mentions=NO_PINGS,
             **options,
