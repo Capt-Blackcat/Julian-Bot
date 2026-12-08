@@ -706,3 +706,142 @@ async def test_dm_bot_feedback_requires_membership_and_configured_destination(co
     with pytest.raises(UserError, match="участникам"):
         await command.callback(dm, "Ушёл")
     channel.send.assert_awaited_once()
+
+
+async def test_debug_roll_call_and_private_review_without_event(community_env):
+    bot, guild, actor, member, absent, log, forum, *_ = community_env
+    bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    install_commands(bot)
+    command = bot.tree.get_command("с").get_command("событие").get_command("тест")
+    i = SimpleNamespace(
+        client=bot,
+        guild=guild,
+        guild_id=1,
+        id=123,
+        user=member,
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_modal=AsyncMock(), send_message=AsyncMock()
+        ),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    with pytest.raises(UserError):
+        await command.callback(i)
+    i.user = actor
+    await command.callback(i)
+    panel = i.followup.send.await_args.kwargs["view"]
+    assert panel.candidates == [actor.id]
+    panel.candidates = [member.id, absent.id, actor.id]
+    panel.absent = {absent.id}
+    panel.excused = {actor.id}
+    await panel.render()
+    assert len(panel.to_components()) <= 5
+    send = next(child for child in panel.children if isinstance(child, discord.ui.Button))
+    await send.callback(i)
+    with pytest.raises(UserError, match="уже"):
+        await send.callback(i)
+    await bot.db.write("UPDATE instance SET review_criteria='[]'")
+    await bot.community.process()
+    await bot.community.process()
+    assert member.send.await_count == 1
+    assert "view" not in absent.send.await_args.kwargs
+    assert "view" not in actor.send.await_args.kwargs
+    button = member.send.await_args.kwargs["view"].children[0]
+    i.guild_id, i.guild, i.user = None, None, absent
+    with pytest.raises(UserError):
+        await button.open_entry(i)
+    i.user = member
+    await button.open_entry(i)
+    form = i.response.send_modal.await_args.args[0]
+    assert len(form.rating_inputs) == 5 and form.more
+    for field in form.rating_inputs:
+        field._values = ["4"]
+    await form.on_submit(i)
+    bridge = i.response.send_message.await_args.kwargs["view"]
+    await bridge.children[0].callback(i)
+    comment = i.response.send_modal.await_args.args[0]
+    comment.identity._values = ["yes"]
+    comment.comment._value = "Пример"
+    await comment.on_submit(i)
+    preview = i.followup.send.await_args.kwargs["embed"].description
+    assert "Аноним" in preview and "Пример" in preview and "4/5" in preview
+    for table in (
+        "events",
+        "attendance",
+        "event_closures",
+        "feedback",
+        "reputation",
+        "reputation_actions",
+    ):
+        assert not await bot.db.rows(f"SELECT * FROM {table}")
+    forum.create_thread.assert_not_awaited()
+    log.send.assert_not_awaited()
+    await bot.db.write("UPDATE jobs SET data=json_set(data,'$.expires',0)")
+    with pytest.raises(UserError):
+        await comment.on_submit(i)
+
+
+async def test_debug_dispatch_rechecks_organizer(community_env):
+    bot, _, actor, member, *_ = community_env
+    await bot.roles.attendance.debug_roll_call(1, actor.id, [member.id], [], [])
+    actor.roles = []
+    await bot.community.process()
+    member.send.assert_not_awaited()
+    assert (await bot.db.one("SELECT status FROM jobs"))["status"] == "skipped"
+
+
+async def test_balance_survives_attendance_changes_and_reset(community_env):
+    bot, guild, actor, member, *_ = community_env
+    attendance = bot.roles.attendance
+    uid = member.id
+    for delta, reason in [(0, "Ошибка"), (1, "  "), (-10000, "Ошибка")]:
+        with pytest.raises(UserError):
+            await attendance.adjust_balance(uid, actor.id, delta, reason, 333)
+    result = await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
+    assert (result.score, result.strikes, result.blocked_until) == (3, 0, None)
+    with pytest.raises(UserError, match="уже"):
+        await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
+    assert not await bot.db.rows("SELECT id FROM events")
+    assert len(await bot.db.rows("SELECT 1 FROM jobs WHERE kind='reputation_dm'")) == 1
+    await bot.community.process()
+    assert "+3" in member.send.await_args.kwargs["embed"].description
+    eid = await bot.planner.create_event(
+        "Проверка", None, None, "Ивент", None, actor.id, description="Описание"
+    )
+    await bot.planner.edit_event(eid, actor.id, state="done")
+    await attendance.close(eid, None, actor.id, {uid}, {uid})
+    result = await attendance.adjust_balance(uid, actor.id, -1, "Уточнение", 334)
+    assert (result.score, result.strikes) == (1, 1)
+    await attendance.correct(eid, uid, actor.id, "present", "Исправление")
+    assert (await attendance.reputation(uid))["score"] == 3
+    assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 3
+    result = await attendance.adjust_balance(uid, actor.id, -3, "Вычет", 335)
+    assert result.score == 0 and result.blocked_until
+    assert len(await bot.db.rows("SELECT 1 FROM changes WHERE operation='reputation.balance'")) == 3
+
+
+async def test_balance_modal_rechecks_staff_and_target(community_env):
+    from eventops.community_ui import BalanceEdit
+
+    bot, guild, actor, member, *_ = community_env
+    i = SimpleNamespace(
+        user=actor,
+        guild=guild,
+        guild_id=1,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    form = BalanceEdit(bot, actor.id, member.id, 123)
+    form.delta._value = "−2"
+    form.reason._value = "Причина"
+    roles = actor.roles
+    actor.roles = []
+    with pytest.raises(UserError):
+        await form.on_submit(i)
+    actor.roles = roles
+    member.bot = True
+    with pytest.raises(UserError):
+        await form.on_submit(i)
+    member.bot = False
+    await form.on_submit(i)
+    assert (await bot.roles.attendance.reputation(member.id))["score"] == -2

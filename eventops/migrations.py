@@ -303,6 +303,12 @@ MIGRATIONS = {
             PRIMARY KEY(role_id,channel_id)
         )""",
     ),
+    40102: (
+        "ALTER TABLE reputation_actions ADD COLUMN delta INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN request_id INTEGER",
+        "CREATE UNIQUE INDEX reputation_request ON reputation_actions(request_id) "
+        "WHERE request_id IS NOT NULL",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

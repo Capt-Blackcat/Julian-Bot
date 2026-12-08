@@ -8,7 +8,9 @@ from .attendance import ATTENDANCE_LABELS, reputation_text
 from .community import postable_channel
 from .community_ui import (
     PAGE,
+    BalanceEdit,
     CommunityView,
+    DebugAttendance,
     ProfileView,
     ReputationView,
     open_attendance,
@@ -135,6 +137,13 @@ def install_community_commands(bot, org, event, service):
             if current.casefold() in label.casefold()
         ][:25]
 
+    @event.command(name="тест", description="Тест явки и отзывов без события")
+    async def debug_attendance(interaction: discord.Interaction):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await DebugAttendance(bot, interaction.user.id, interaction.id).open(interaction)
+
     @event.command(name="завершить", description="Завершить и записать явку")
     async def finish(interaction: discord.Interaction, событие: int):
         require_home(bot, interaction)
@@ -259,6 +268,15 @@ def install_community_commands(bot, org, event, service):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await ReputationView(bot, interaction.user.id, участник.id if участник else None).open(
             interaction
+        )
+
+    @moderation.command(name="баланс", description="Изменить баланс без события")
+    async def adjust_balance(interaction: discord.Interaction, участник: discord.Member):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        require_human(участник)
+        await interaction.response.send_modal(
+            BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)
         )
 
     @moderation.command(name="исправить", description="Исправить отметку явки")
