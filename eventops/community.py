@@ -872,7 +872,13 @@ class Community:
             blurb += "\nКнопкой можно отключить и снова включить напоминания об этом событии."
         elif kind == "reputation_dm":
             title = "Репутация на сервере"
-            if "delta" in data:
+            if "mark" in data:
+                from .attendance import ATTENDANCE_LABELS
+
+                blurb = (
+                    f"{ATTENDANCE_LABELS[data['mark']]} · {data['day']}\n{escaped(data['reason'])}"
+                )
+            elif "delta" in data:
                 blurb = (
                     f"Организатор изменил баланс на {data['delta']:+d}."
                     f"\nПричина · {escaped(data['reason'])}"

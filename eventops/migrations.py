@@ -309,6 +309,18 @@ MIGRATIONS = {
         "CREATE UNIQUE INDEX reputation_request ON reputation_actions(request_id) "
         "WHERE request_id IS NOT NULL",
     ),
+    40103: (
+        """CREATE TABLE manual_marks (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            reason_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('present','absent','excused')),
+            happened_at INTEGER NOT NULL,
+            UNIQUE(user_id,day,reason_key)
+        )""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

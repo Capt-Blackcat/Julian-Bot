@@ -270,38 +270,58 @@ def install_community_commands(bot, org, event, service):
             interaction
         )
 
-    @moderation.command(name="баланс", description="Изменить баланс без события")
-    async def adjust_balance(interaction: discord.Interaction, участник: discord.Member):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        require_human(участник)
-        await interaction.response.send_modal(
-            BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)
-        )
-
-    @moderation.command(name="исправить", description="Исправить отметку явки")
+    @moderation.command(name="исправить", description="Исправить явку или баланс")
+    @app_commands.describe(
+        событие="Номер в Julian. Для внешней встречи пропусти",
+        дата="ГГГГ-ММ-ДД. Пусто — сегодня",
+        причина="Для ручной явки — название встречи",
+    )
     @app_commands.choices(
         отметка=[
             app_commands.Choice(name=label, value=key) for key, label in ATTENDANCE_LABELS.items()
         ]
+        + [app_commands.Choice(name="Изменить баланс", value="balance")]
     )
     async def fix_attendance(
         interaction: discord.Interaction,
-        событие: int,
         участник: discord.Member,
         отметка: str,
         причина: app_commands.Range[str, 1, 240],
+        событие: int | None = None,
+        дата: str | None = None,
     ):
         require_home(bot, interaction)
         await require_staff(bot, interaction)
         require_human(участник)
+        if отметка == "balance":
+            if событие is not None or дата is not None:
+                raise UserError("Для правки баланса оставь событие и дату пустыми.")
+            form = BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)
+            form.reason.default = причина
+            await interaction.response.send_modal(form)
+            return
+        if событие is not None and дата is not None:
+            raise UserError("Дата нужна только для встреч без номера в Julian.")
         await interaction.response.defer(ephemeral=True)
-        await bot.roles.attendance.correct(
-            событие, участник.id, interaction.user.id, отметка, причина
-        )
+        attendance = bot.roles.attendance
+        if событие is None:
+            await attendance.manual_mark(
+                участник.id,
+                interaction.user.id,
+                отметка,
+                причина,
+                interaction.id,
+                bot.config.timezone,
+                дата,
+            )
+        else:
+            await attendance.correct(событие, участник.id, interaction.user.id, отметка, причина)
         bot.roles.requested = True
+        state = await attendance.reputation(участник.id)
         await interaction.followup.send(
-            "Отметка исправлена, репутация пересчитана.", ephemeral=True
+            f"{ATTENDANCE_LABELS[отметка]} · <@{участник.id}>\n{reputation_text(state)}",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @profile.command(name="показать", description="Мой профиль или публичная репутация участника")

@@ -845,3 +845,78 @@ async def test_balance_modal_rechecks_staff_and_target(community_env):
     member.bot = False
     await form.on_submit(i)
     assert (await bot.roles.attendance.reputation(member.id))["score"] == -2
+
+
+async def test_external_meeting_reputation_and_corrections(community_env):
+    bot, guild, actor, member, *_ = community_env
+    bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    install_commands(bot)
+    group = bot.tree.get_command("с").get_command("репутация")
+    assert group.get_command("баланс") is None
+    cmd = group.get_command("исправить")
+    assert not next(p for p in cmd.parameters if p.name == "событие").required
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=member,
+        id=100,
+        response=SimpleNamespace(defer=AsyncMock(), send_modal=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", "Игра")
+    i.user = actor
+    await cmd.callback(i, member, "balance", "Помощь")
+    assert i.response.send_modal.await_args.args[0].reason.default == "Помощь"
+    await cmd.callback(i, member, "absent", "Игра")
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", "Игра")
+    i.id += 1
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", " ИГРА ")
+    await cmd.callback(i, member, "absent", "Вторая игра")
+    i.id += 1
+    await cmd.callback(i, member, "absent", "Третья игра")
+    attendance = bot.roles.attendance
+    state = await attendance.reputation(member.id)
+    assert state["score"] == -3 and state["strikes"] == 3 and state["blocked_until"]
+    i.id += 1
+    await cmd.callback(i, member, "excused", " ИГРА ")
+    state = await attendance.reputation(member.id)
+    assert state["score"] == -2 and state["strikes"] == 2 and not state["blocked_until"]
+    assert not await bot.db.rows("SELECT id FROM events")
+    assert not await bot.db.rows("SELECT * FROM attendance")
+    assert len(await bot.db.rows("SELECT id FROM manual_marks")) == 3
+    assert len(await bot.db.rows("SELECT id FROM jobs")) == 4
+    panel = await ReputationView(bot, actor.id, member.id).render()
+    assert "Вторая игра" in panel.fields[-1].value
+    await bot.community.process()
+    assert member.send.await_count == 4
+    assert "Уважительная причина" in member.send.await_args.kwargs["embed"].description
+
+
+async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(community_env, eid):
+    bot, _, actor, member, *_ = community_env
+    attendance = bot.roles.attendance
+    tz = ZoneInfo("UTC")
+    now = 100 * DAY + 3600
+    for date in ["1970-02-31", "1970-04-12"]:
+        with pytest.raises(UserError):
+            await attendance.manual_mark(
+                member.id, actor.id, "absent", "Игра", 42, tz, date, now=now
+            )
+    state = await attendance.manual_mark(
+        member.id, actor.id, "absent", "Игра", 42, tz, "1970-01-01", now=now
+    )
+    assert state.score == -1 and state.strikes == 0
+    await bot.planner.edit_event(eid, actor.id, state="done")
+    await attendance.close(eid, None, actor.id, set(), set(), now=now)
+    await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
+    await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
+    state = await attendance.reputation(member.id, now=now)
+    assert state["score"] == -2 and state["strikes"] == 1
+    state = await attendance.manual_mark(
+        member.id, actor.id, "present", "Игра", 43, tz, "1970-04-10", now=now
+    )
+    assert state.score == -1 and state.strikes == 1
+    assert len(await bot.db.rows("SELECT * FROM attendance")) == 1

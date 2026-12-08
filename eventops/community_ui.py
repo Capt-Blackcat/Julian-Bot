@@ -486,6 +486,21 @@ class ReputationView(CommunityView):
             ),
             inline=False,
         )
+        external = await self.bot.db.rows(
+            "SELECT day,reason,status FROM manual_marks WHERE user_id=? "
+            "ORDER BY happened_at DESC,id DESC LIMIT 5",
+            (self.selected,),
+        )
+        if external:
+            embed.add_field(
+                name="Последние отметки без события",
+                value="\n".join(
+                    f"{m['day']} · {ATTENDANCE_LABELS[m['status']]} · "
+                    + escaped(" ".join(m["reason"].split()))[:140]
+                    for m in external
+                ),
+                inline=False,
+            )
         marks = await self.bot.db.rows(
             "SELECT a.event_id,a.status,e.title FROM attendance a "
             "JOIN events e ON e.id=a.event_id WHERE a.user_id=? "
