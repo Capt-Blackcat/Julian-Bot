@@ -65,6 +65,9 @@ async def test_local_and_application_emojis(sources):
     for value in (
         str(LOCAL),
         ":guild_fox:",
+        "guild_fox",
+        str(LOCAL.id),
+        f"[:guild_fox:](https://cdn.discordapp.com/emojis/{LOCAL.id}.webp?size=64)",
         f"https://cdn.discordapp.com/emojis/{LOCAL.id}.gif?size=128&quality=lossless",
     ):
         assert await checked_emoji(value, guild, bot) == str(LOCAL)

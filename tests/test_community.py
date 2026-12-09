@@ -845,3 +845,130 @@ async def test_balance_modal_rechecks_staff_and_target(community_env):
     member.bot = False
     await form.on_submit(i)
     assert (await bot.roles.attendance.reputation(member.id))["score"] == -2
+
+
+async def test_external_meeting_reputation_and_corrections(community_env):
+    bot, guild, actor, member, *_ = community_env
+    bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    install_commands(bot)
+    group = bot.tree.get_command("с").get_command("репутация")
+    assert group.get_command("баланс") is None
+    cmd = group.get_command("исправить")
+    assert not next(p for p in cmd.parameters if p.name == "событие").required
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=member,
+        id=100,
+        response=SimpleNamespace(defer=AsyncMock(), send_modal=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", "Игра")
+    i.user = actor
+    await cmd.callback(i, member, "balance", "Помощь")
+    assert i.response.send_modal.await_args.args[0].reason.default == "Помощь"
+    await cmd.callback(i, member, "absent", "Игра")
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", "Игра")
+    i.id += 1
+    with pytest.raises(UserError):
+        await cmd.callback(i, member, "absent", " ИГРА ")
+    await cmd.callback(i, member, "absent", "Вторая игра")
+    i.id += 1
+    await cmd.callback(i, member, "absent", "Третья игра")
+    attendance = bot.roles.attendance
+    state = await attendance.reputation(member.id)
+    assert state["score"] == -3 and state["strikes"] == 3 and state["blocked_until"]
+    i.id += 1
+    await cmd.callback(i, member, "excused", " ИГРА ")
+    state = await attendance.reputation(member.id)
+    assert state["score"] == -2 and state["strikes"] == 2 and not state["blocked_until"]
+    assert not await bot.db.rows("SELECT id FROM events")
+    assert not await bot.db.rows("SELECT * FROM attendance")
+    assert len(await bot.db.rows("SELECT id FROM manual_marks")) == 3
+    assert len(await bot.db.rows("SELECT id FROM jobs")) == 4
+    panel = await ReputationView(bot, actor.id, member.id).render()
+    assert "Вторая игра" in panel.fields[-1].value
+    await bot.community.process()
+    assert member.send.await_count == 4
+    assert "Уважительная причина" in member.send.await_args.kwargs["embed"].description
+
+
+async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(community_env, eid):
+    bot, _, actor, member, *_ = community_env
+    attendance = bot.roles.attendance
+    tz = ZoneInfo("UTC")
+    now = 100 * DAY + 3600
+    for date in ["1970-02-31", "1970-04-12"]:
+        with pytest.raises(UserError):
+            await attendance.manual_mark(
+                member.id, actor.id, "absent", "Игра", 42, tz, date, now=now
+            )
+    state = await attendance.manual_mark(
+        member.id, actor.id, "absent", "Игра", 42, tz, "1970-01-01", now=now
+    )
+    assert state.score == -1 and state.strikes == 0
+    await bot.planner.edit_event(eid, actor.id, state="done")
+    await attendance.close(eid, None, actor.id, set(), set(), now=now)
+    await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
+    await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
+    state = await attendance.reputation(member.id, now=now)
+    assert state["score"] == -2 and state["strikes"] == 1
+    state = await attendance.manual_mark(
+        member.id, actor.id, "present", "Игра", 43, tz, "1970-04-10", now=now
+    )
+    assert state.score == -1 and state.strikes == 1
+    assert len(await bot.db.rows("SELECT * FROM attendance")) == 1
+
+
+async def test_member_guide_to_character_with_server_totem(community_env):
+    bot, guild, _, member, *_ = community_env
+    icon = discord.PartialEmoji(name="forest_fox", animated=True, id=123456789012345678)
+    emoji = Mock(id=icon.id, available=True)
+    emoji.name = icon.name
+    emoji.__str__ = Mock(return_value=str(icon))
+    guild.emojis = [emoji]
+    bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    install_commands(bot)
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=member,
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_modal=AsyncMock(), send_message=AsyncMock()
+        ),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    await bot.tree.get_command("помощь").callback(i)
+    payload = i.response.send_message.await_args.kwargs
+    assert "/гайд" in payload["embed"].description
+    await payload["view"].children[0].callback(i)
+
+    def current():
+        return i.edit_original_response.await_args.kwargs["view"]
+
+    assert not any("организатор" in c.label.lower() for c in current().children)
+    await next(c for c in current().children if c.label == "Персонажи").callback(i)
+    await next(
+        c for c in current().children if getattr(c, "label", "") == "Создать с эмодзи сервера"
+    ).callback(i)
+    picker = current()
+    assert picker.to_components()[0]["components"][0]["options"][0]["emoji"]["animated"]
+    select = picker.children[0]
+    select._values = [str(icon.id)]
+    await select.callback(i)
+    form = i.response.send_modal.await_args.args[0]
+    assert form.emoji_input.default == str(icon)
+    form.name_input._value = "Лис"
+    form.emoji_input._value = str(icon)
+    form.story_input._value = "Биография героя"
+    form.status._values = ["alive"]
+    await form.on_submit(i)
+    record = await bot.db.one("SELECT emoji,story FROM characters WHERE user_id=?", (member.id,))
+    assert record == {"emoji": str(icon), "story": "Биография героя"}
+    create = bot.tree.get_command("персонажи").get_command("создать")
+    assert "биография" in create._params
+    choices = await create._params["тотем"].autocomplete(i, "fox")
+    assert choices[0].value == str(icon)

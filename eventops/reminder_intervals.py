@@ -34,7 +34,7 @@ def parse_offsets(text, default_unit="мин"):
         match = re.fullmatch(r"\s*([0-9]{1,6})\s*([a-zа-я]*)\.?\s*", part)
         unit = (match[2] or default_unit) if match else None
         if unit not in MULTIPLIERS:
-            raise ValueError(f"Укажи число и единицу. Пример: {EXAMPLE}.")
+            raise ValueError(f"Числа без подписи означают минуты. Пример: {EXAMPLE}.")
         offsets.append(int(match[1]) * MULTIPLIERS[unit])
     return normalize_offsets(offsets)
 

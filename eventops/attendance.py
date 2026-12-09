@@ -1,9 +1,18 @@
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 
 from .community_db import enqueue
-from .domain import UserError, clean_entry, fetch_one, record_change, require_event
+from .domain import (
+    UserError,
+    clean_entry,
+    fetch_one,
+    group_key,
+    parse_time,
+    record_change,
+    require_event,
+)
 
 DAY = 86_400
 WINDOW = 30 * DAY
@@ -60,8 +69,10 @@ def calculate_reputation(history, now, *, reset=None, first=14, extra=7, maximum
 
 async def replay(conn, user_id, now):
     history = await conn.execute_fetchall(
-        "SELECT status,happened_at FROM attendance WHERE user_id=? ORDER BY happened_at,event_id",
-        (user_id,),
+        "SELECT status,happened_at,0 AS source,event_id AS seq FROM attendance WHERE user_id=? "
+        "UNION ALL SELECT status,happened_at,1,id FROM manual_marks WHERE user_id=? "
+        "ORDER BY happened_at,source,seq",
+        (user_id, user_id),
     )
     reset = await fetch_one(
         conn,
@@ -337,14 +348,17 @@ class Attendance:
                 conn, "SELECT * FROM event_closures WHERE event_id=?", (event_id,)
             )
             if not closed or closed["recorded_at"] is None:
-                raise UserError("Сначала запиши явку по событию.")
+                raise UserError(
+                    "Сначала запиши явку через /с событие завершить. "
+                    "Если встречи нет в Julian, оставь поле «событие» пустым."
+                )
             row = await fetch_one(
                 conn,
                 "SELECT additional FROM attendance WHERE event_id=? AND user_id=?",
                 (event_id, user_id),
             )
             if not row:
-                raise UserError("У этого участника нет отметки в ведомости события.")
+                await require_event(conn, event_id)
             await change_mark(
                 conn,
                 event_id,
@@ -354,13 +368,78 @@ class Attendance:
                 reason,
                 closed["closed_at"],
                 now,
-                additional=bool(row["additional"]),
+                additional=not row or bool(row["additional"]),
             )
 
             if status == "present" and closed["feedback_thread"]:
                 await enqueue(
                     conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
                 )
+
+    async def manual_mark(
+        self, user_id, actor, status, reason, request_id, tz, day=None, *, now=None
+    ):
+        """One external meeting per participant, local date and normalized meeting name."""
+        if status not in ATTENDANCE_LABELS:
+            raise UserError("Неизвестная отметка явки.")
+        reason = clean_entry(reason, 240, "Причина")
+        now = int(time.time()) if now is None else now
+        today = datetime.fromtimestamp(now, tz).date().isoformat()
+        day = day.strip() if day is not None else today
+        try:
+            if len(day) != 10 or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+                raise ValueError
+        except ValueError:
+            raise UserError("Введи дату встречи в формате 2026-12-07.") from None
+        if day > today:
+            raise UserError("Дата явки не может быть в будущем.")
+        happened = now if day == today else parse_time(day, tz, end_of_day=True) - 1
+        key = (user_id, day, group_key(reason))
+        async with self.db.transaction() as conn:
+            old = await fetch_one(
+                conn,
+                "SELECT id,status,happened_at FROM manual_marks WHERE user_id=? AND day=? "
+                "AND reason_key=?",
+                key,
+            )
+            if await fetch_one(
+                conn, "SELECT 1 FROM reputation_actions WHERE request_id=?", (request_id,)
+            ):
+                raise UserError("Эта правка уже обработана.")
+            if old and old["status"] == status:
+                raise UserError("Такая отметка за эту встречу уже есть.")
+            await conn.execute(
+                "INSERT INTO manual_marks(user_id,day,reason_key,reason,status,happened_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,day,reason_key) DO UPDATE SET "
+                "status=excluded.status",
+                (*key, reason, status, happened),
+            )
+            await conn.execute(
+                "INSERT INTO reputation_actions(user_id,actor_id,action,reason,created,request_id) "
+                "VALUES(?,?,?,?,?,?)",
+                (user_id, actor, status, reason, now, request_id),
+            )
+            await record_change(
+                conn,
+                actor,
+                "reputation",
+                "attendance.manual",
+                "member",
+                user_id,
+                {"day": day, "before": old, "status": status, "reason": reason},
+            )
+            state = await recompute(conn, user_id, now)
+            await enqueue(
+                conn,
+                f"manual-mark:{request_id}",
+                "reputation_dm",
+                0,
+                user_id,
+                mark=status,
+                day=day,
+                reason=reason,
+            )
+        return state
 
     async def adjust_balance(self, user_id, actor, delta, reason, request_id):
         if type(delta) is not int or not 1 <= abs(delta) <= 9999:

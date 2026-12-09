@@ -61,7 +61,7 @@ class CloneForm(discord.ui.Modal):
                 discord.SelectOption(label=label, value=key) for key, label in OPTIONS.items()
             ],
         )
-        self.add_item(discord.ui.Label(text="Название нового черновика", component=self.name))
+        self.add_item(discord.ui.Label(text="Название копии", component=self.name))
         self.add_item(
             discord.ui.Label(
                 text="ID групп через запятую" if kind == "event" else "ID целевого события",
@@ -111,7 +111,8 @@ class CloneForm(discord.ui.Modal):
         )
         picked = ", ".join(OPTIONS[k] for k in self.options.values) or "только название и описание"
         content = (
-            f"**{escaped(plan.title)}** · Черновик\nНазначение · {target}\n"
+            f"**{escaped(plan.title)}** · {'В планах' if self.kind == 'event' else 'В очереди'}\n"
+            f"Назначение · {target}\n"
             f"Переносятся · {picked}\nЗадач в копии · {preview['tasks']}. "
             f"Внешних зависимостей пропущено · {preview['external']}."
         )

@@ -16,7 +16,7 @@ from .notifications import (
     event_offsets,
     save_group_reminder,
 )
-from .reminder_intervals import EXAMPLE, UNITS, format_offsets
+from .reminder_intervals import EXAMPLE, format_offsets
 from .settings import format_settings, save_settings
 from .task_reminders import ReminderForm
 from .timezones import EXAMPLES
@@ -594,15 +594,6 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
         await wizard.redraw(interaction)
 
 
-def interval_unit():
-    return discord.ui.Select(
-        options=[
-            discord.SelectOption(label=label, value=unit, default=unit == "мин")
-            for unit, label in zip(UNITS, ("Минуты", "Часы", "Дни", "Недели"), strict=True)
-        ]
-    )
-
-
 class ResetGroupRule(WizardForm, title="Вернуть напоминания сервера"):
     def __init__(self, wizard, group, schedules):
         super().__init__(wizard)
@@ -653,7 +644,6 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             delivery_select(saved.get("send_dm", False)),
             "В общем канале для событий ADM отображается только тип напоминания и время.",
         )
-        self.unit = self.field("Единица для чисел без подписи", interval_unit())
         self.intervals = self.field(
             "За сколько напоминать",
             discord.ui.TextInput(
@@ -663,9 +653,9 @@ class GroupEventForm(WizardForm, title="Напоминания о события
                 default=", ".join(str(n) + " мин" for n in json.loads(saved.get("offsets", "[]")))
                 or None,
             ),
-            "Через запятую. 0 — в момент начала."
+            "Числа — минуты. 0 — в момент начала. Пример: 1 день, 30, 0."
             if kind in ("discord", "internal")
-            else "Положительные интервалы через запятую.",
+            else "Числа — минуты. Пример: 1 день, 30.",
         )
         self.role = self.field(
             "Роль участников",
@@ -692,7 +682,7 @@ class GroupEventForm(WizardForm, title="Напоминания о события
             self.group_id,
             kind,
             channel_id=channel,
-            offsets=event_offsets(str(self.intervals), self.unit.values[0]) or (),
+            offsets=event_offsets(str(self.intervals)) or (),
             role_id=self.role.values[0].id if self.role.values else None,
             send_dm=self.delivery.values == ["both"],
         )

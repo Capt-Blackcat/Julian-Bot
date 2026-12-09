@@ -467,8 +467,35 @@ class MemberCabinet(CommunityView):
             1,
             lambda: MyWorkspace(self.bot, uid, admin=False, return_to=self),
         )
-        follow(self, "Фракции", "🏳️", 1, lambda: FactionsPanel(self.bot, uid))
+        follow(self, "Фракции", "🏳️", 1, lambda: FactionsPanel(self.bot, uid, return_to=self))
         follow(self, "Опубликовать профиль", "📣", 2, lambda: PublishProfile(self), primary=True)
+        return embed
+
+
+class MemberGuide(MemberCabinet):
+    async def render(self):
+        from .workspace import MyWorkspace
+
+        embed = await super().render()
+        embed.title = "🧭 Гайд · быстрые переходы"
+        embed.description = "Выбери раздел, чтобы сразу открыть его панель."
+
+        def events():
+            view = MyWorkspace(self.bot, self.user_id, admin=False, return_to=self)
+            view.section = "event"
+            return view
+
+        follow(self, "Мои события", "🗓️", 1, events)
+
+        async def stars(interaction):
+            await self.check(interaction)
+            await interaction.response.defer()
+            snapshot = await self.bot.community.profiles.snapshot(self.user_id)
+            view = ProfileView(self.bot, self.user_id, snapshot, return_to=self)
+            view.tab = "kudos"
+            await interaction.edit_original_response(embed=await view.render(), view=view)
+
+        action(self, "Звёзды", "⭐", 0, stars)
         return embed
 
 

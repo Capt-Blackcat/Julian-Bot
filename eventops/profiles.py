@@ -62,6 +62,15 @@ async def checked_emoji(emoji, guild, bot):
     value = emoji.strip()
     if value.startswith("\\<"):
         value = value[1:]
+    value = value.strip(chr(96))
+    pasted = re.fullmatch(
+        r"\[[^\]]*\]\((https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/emojis/[^)\s]+)\)",
+        value,
+    )
+    if pasted:
+        value = pasted[1]
+    if value.startswith("<https://") and value.endswith(">"):
+        value = value[1:-1]
     link = UNICODE_LINK.fullmatch(value)
     if link:
         value = link[1]
@@ -70,12 +79,12 @@ async def checked_emoji(emoji, guild, bot):
 
     custom = CUSTOM_EMOJI.fullmatch(value) or EMOJI_CDN.fullmatch(value)
     shortcode = EMOJI_NAME.fullmatch(value)
-    emoji_id = int(custom[1]) if custom else None
+    emoji_id = (
+        int(custom[1]) if custom else int(value) if re.fullmatch(r"[0-9]{15,22}", value) else None
+    )
     name = shortcode[1].casefold() if shortcode else None
-    if name:
-        converted = emoji_data.emojize(f":{name}:", language="alias")
-        if unicode_emoji(converted):
-            return converted
+    if not name and not emoji_id and re.fullmatch(r"[a-zA-Z0-9_]{2,32}", value):
+        name = value.casefold()
 
     if emoji_id is not None or name:
 
@@ -83,6 +92,15 @@ async def checked_emoji(emoji, guild, bot):
             return item.id == emoji_id if emoji_id is not None else item.name.casefold() == name
 
         local = next((item for item in guild.emojis if matches(item)), None)
+        if local is None and shortcode:
+            converted = emoji_data.emojize(f":{name}:", language="alias")
+            if unicode_emoji(converted):
+                return converted
+        if local is None and hasattr(guild, "fetch_emojis"):
+            try:
+                local = next((item for item in await guild.fetch_emojis() if matches(item)), None)
+            except discord.HTTPException:
+                pass
         if local is not None:
             if local.available:
                 return str(local)
@@ -241,7 +259,7 @@ class Profiles:
         previous=None,
     ):
         name = clean_entry(name, NAME_LIMIT, "Имя персонажа")
-        story = clean_entry(story, STORY_LIMIT, "Слово", optional=True)
+        story = clean_entry(story, STORY_LIMIT, "Биография", optional=True)
         if not emoji or len(emoji) > 64:
             raise UserError("Укажи тотем персонажа.")
         if status is not None and status not in CHARACTER_STATUSES:

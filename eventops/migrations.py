@@ -309,6 +309,36 @@ MIGRATIONS = {
         "CREATE UNIQUE INDEX reputation_request ON reputation_actions(request_id) "
         "WHERE request_id IS NOT NULL",
     ),
+    40103: (
+        """CREATE TABLE manual_marks (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            reason_key TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('present','absent','excused')),
+            happened_at INTEGER NOT NULL,
+            UNIQUE(user_id,day,reason_key)
+        )""",
+    ),
+    40104: (
+        """CREATE TABLE adm_notices (
+            kind TEXT NOT NULL CHECK(kind IN ('event','task')), subject_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL, role_id INTEGER, actor_id INTEGER NOT NULL,
+            days INTEGER NOT NULL CHECK(days BETWEEN 0 AND 365), next_at INTEGER,
+            revision INTEGER NOT NULL, PRIMARY KEY(kind,subject_id)
+        )""",
+        "CREATE INDEX adm_due ON adm_notices(next_at) WHERE next_at IS NOT NULL",
+        """CREATE TRIGGER stop_adm_event AFTER UPDATE OF state,archived ON events
+            WHEN NEW.archived OR NEW.state IN ('done','canceled') BEGIN
+            DELETE FROM adm_notices WHERE (kind='event' AND subject_id=NEW.id)
+            OR (kind='task' AND subject_id IN (SELECT id FROM tasks WHERE event_id=NEW.id));
+            END""",
+        """CREATE TRIGGER stop_adm_task AFTER UPDATE OF state,archived ON tasks
+            WHEN NEW.archived OR NEW.state='done' BEGIN
+            DELETE FROM adm_notices WHERE kind='task' AND subject_id=NEW.id;
+            END""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

@@ -28,6 +28,7 @@ class EventBot(discord.Client):
     def __init__(self, config):
         intents = discord.Intents.none()
         intents.guilds = True
+        intents.emojis_and_stickers = True
         intents.members = True
         intents.dm_messages = True
         intents.guild_scheduled_events = True

@@ -157,17 +157,13 @@ class MemberTask(discord.ui.View):
     async def start(self, interaction, button):
         await self.mutate(interaction, "doing")
 
-    @discord.ui.button(label="Готово", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Завершить", style=discord.ButtonStyle.success)
     async def done(self, interaction, button):
-        await self.mutate(interaction, "done")
+        await self.mutate(interaction, "completed")
 
-    @discord.ui.button(label="В черновик")
+    @discord.ui.button(label="В очередь")
     async def reset(self, interaction, button):
         await self.mutate(interaction, "todo")
-
-    @discord.ui.button(label="Завершить")
-    async def complete(self, interaction, button):
-        await self.mutate(interaction, "completed")
 
     @discord.ui.button(label="Проблема", row=1)
     async def block(self, interaction, button):

@@ -23,49 +23,54 @@ async def enqueue_delivery(db, operation, actor, targets):
     if not targets or len(targets) > 50:
         raise UserError("За раз доступно от 1 до 50 получателей.")
     async with db.transaction() as conn:
-        prior = await conn.execute_fetchall(
-            "SELECT actor_id FROM deliveries WHERE operation=? LIMIT 1", (operation,)
+        await store_delivery(conn, operation, actor, targets)
+
+
+async def store_delivery(conn, operation, actor, targets, *, scheduled=False):
+    prior = await conn.execute_fetchall(
+        "SELECT actor_id FROM deliveries WHERE operation=? LIMIT 1", (operation,)
+    )
+    if prior:
+        if prior[0][0] != actor:
+            raise UserError("Открой свой предпросмотр.")
+        return
+    used = (
+        await conn.execute_fetchall(
+            "SELECT count(*) FROM deliveries WHERE actor_id=? AND created>unixepoch()-86400 "
+            "AND operation NOT LIKE 'auto-adm:%'",
+            (actor,),
         )
-        if prior:
-            if prior[0][0] != actor:
-                raise UserError("Открой свой предпросмотр.")
-            return
-        used = (
-            await conn.execute_fetchall(
-                "SELECT count(*) FROM deliveries WHERE actor_id=? AND created>unixepoch()-86400",
-                (actor,),
-            )
-        )[0][0]
-        if used + len(targets) > 100:
-            raise UserError("Доступно до 100 доставок в сутки на организатора.")
-        pending = (
-            await conn.execute_fetchall(
-                "SELECT count(*) FROM deliveries WHERE status IN ('queued','sending')"
-            )
-        )[0][0]
-        if pending + len(targets) > 1000:
-            raise UserError("Очередь заполнена. Повтори позже.")
-        await conn.executemany(
-            "INSERT INTO deliveries(operation,actor_id,kind,target,data) VALUES(?,?,?,?,?)",
-            [
-                (operation, actor, k, target, json.dumps(data, ensure_ascii=False))
-                for k, target, data in targets
-            ],
+    )[0][0]
+    if not scheduled and used + len(targets) > 100:
+        raise UserError("Доступно до 100 доставок в сутки на организатора.")
+    pending = (
+        await conn.execute_fetchall(
+            "SELECT count(*) FROM deliveries WHERE status IN ('queued','sending')"
         )
-        object_id = (
-            await conn.execute_fetchall(
-                "SELECT min(id) FROM deliveries WHERE operation=?", (operation,)
-            )
-        )[0][0]
-        await record_change(
-            conn,
-            actor,
-            "publish",
-            "delivery.enqueue",
-            "delivery",
-            object_id,
-            {"recipients": len(targets), "operation": operation},
+    )[0][0]
+    if pending + len(targets) > 1000:
+        raise UserError("Очередь заполнена. Повтори позже.")
+    await conn.executemany(
+        "INSERT INTO deliveries(operation,actor_id,kind,target,data) VALUES(?,?,?,?,?)",
+        [
+            (operation, actor, k, target, json.dumps(data, ensure_ascii=False))
+            for k, target, data in targets
+        ],
+    )
+    object_id = (
+        await conn.execute_fetchall(
+            "SELECT min(id) FROM deliveries WHERE operation=?", (operation,)
         )
+    )[0][0]
+    await record_change(
+        conn,
+        actor,
+        "publish",
+        "delivery.enqueue",
+        "delivery",
+        object_id,
+        {"recipients": len(targets), "operation": operation},
+    )
 
 
 async def delivery_body(bot, guild, row):
@@ -93,6 +98,10 @@ async def delivery_body(bot, guild, row):
     source = data["source"]
     view = None
     summary = None
+    if source == "adm_notice":
+        from .adm_notices import delivery
+
+        return await delivery(bot, guild, data, member, channel, role, is_staff)
     if source == "post":
         body = data["text"]
     elif source == "task":

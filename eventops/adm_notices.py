@@ -1,0 +1,444 @@
+"""Per-item ADM notification routes and persistent, anchored repeat schedules."""
+
+import logging
+import re
+import time
+
+import discord
+
+from .access import staff, staff_channel
+from .bot_feedback import dm_text
+from .deliveries import store_delivery
+from .domain import EVENT_SIDE, UserError, assignee_ids, audit, fetch_one
+from .notifications import destination, event_notice, mention_content
+from .ui import SafeView, error_reply, escaped, require_organizer
+
+DAY = 86400
+log = logging.getLogger(__name__)
+
+
+def interval(text):
+    if not text.strip():
+        return 0
+    match = re.fullmatch(
+        r"([0-9]{1,3})\s*(д|день|дня|дней|нед|неделя|неделю|недели|недель)?", text.strip().lower()
+    )
+    if match:
+        days = int(match[1]) * (7 if (match[2] or "").startswith("нед") else 1)
+        if 1 <= days <= 365:
+            return days
+    raise UserError("Укажи от 1 до 365 дней, например 2 дня или 1 неделя.")
+
+
+async def settings(db, kind, subject):
+    return await db.one("SELECT * FROM adm_notices WHERE kind=? AND subject_id=?", (kind, subject))
+
+
+async def subject_row(conn, kind, subject):
+    if kind not in ("event", "task"):
+        raise UserError("Неизвестный тип уведомления.")
+    task = kind == "task"
+    source = "t" if task else "e"
+    join = "JOIN tasks t ON t.event_id=e.id" if task else ""
+    extra = "AND t.archived=0 AND t.state!='done'" if task else ""
+    return await fetch_one(
+        conn,
+        f"""SELECT e.id AS event_id,{source}.title,e.starts,{source}.deadline,
+            (SELECT group_concat(user_id) FROM {kind}_assignees
+             WHERE {kind}_id={source}.id) AS assignees
+            FROM events e {join} WHERE {source}.id=? AND e.archived=0
+            AND e.state NOT IN ('done','canceled') AND {EVENT_SIDE}='ADM' {extra}""",
+        (subject,),
+    )
+
+
+def recipients(guild, rule, item):
+    rid = rule["role_id"]
+    if rid:
+        role = guild.get_role(rid)
+        if not role or rid == guild.id:
+            raise UserError("Выбери существующую роль, кроме @everyone.")
+        return sorted({m.id for m in role.members if not m.bot})
+    return assignee_ids(item)
+
+
+def validate_channel(bot, guild, actor, rule):
+    channel, role = destination(guild, rule["channel_id"], rule["role_id"], actor=actor)
+    if rule["kind"] == "task" and not staff_channel(guild, channel, bot.config.organizer_role_id):
+        raise UserError("Для задачи ADM выбери канал, закрытый для @everyone.")
+    return channel, role
+
+
+async def queue(conn, guild, rule, item, operation, *, timing=None, scheduled=True):
+    ids = recipients(guild, rule, item)
+    data = {
+        "source": "adm_notice",
+        "kind": rule["kind"],
+        "id": rule["subject_id"],
+        "revision": rule["revision"],
+        "role": rule["role_id"],
+        "audience_role": rule["role_id"],
+        "timing": timing,
+    }
+    targets = [("channel", rule["channel_id"], data)]
+    targets.extend(("dm", uid, data) for uid in ids)
+    if not scheduled and len(targets) > 50:
+        raise UserError("Для отправки сейчас доступно до 49 участников и один канал.")
+    await store_delivery(conn, operation, rule["actor_id"], targets, scheduled=scheduled)
+
+
+async def save(bot, guild, actor, rule, expected, mode, *, now=None):
+    now = int(time.time()) if now is None else now
+    kind, subject = rule["kind"], rule["subject_id"]
+    if (
+        mode not in ("off", "now", "later")
+        or rule["actor_id"] != actor.id
+        or guild.id != bot.config.guild_id
+        or actor.bot
+        or not staff(guild, actor, bot.config.organizer_role_id)
+    ):
+        raise UserError("Открой свои настройки на сервере Julian.")
+    if mode != "off":
+        validate_channel(bot, guild, actor, rule)
+        if mode == "later" and not rule["days"] and kind == "task":
+            raise UserError("Укажи период повторов задачи.")
+    async with bot.db.transaction() as conn:
+        item = await subject_row(conn, kind, subject)
+        if not item:
+            raise UserError("Нужна открытая задача или событие ADM.")
+        previous = await fetch_one(
+            conn, "SELECT revision FROM adm_notices WHERE kind=? AND subject_id=?", (kind, subject)
+        )
+        if (previous or {}).get("revision") != expected:
+            raise UserError("Настройки изменились. Открой карточку заново.")
+        await conn.execute("DELETE FROM adm_notices WHERE kind=? AND subject_id=?", (kind, subject))
+        if mode != "off":
+            days = rule["days"]
+            await conn.execute(
+                "INSERT INTO adm_notices"
+                "(kind,subject_id,channel_id,role_id,actor_id,days,next_at,revision) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    kind,
+                    subject,
+                    rule["channel_id"],
+                    rule["role_id"],
+                    actor.id,
+                    days,
+                    now + days * DAY if days else None,
+                    rule["revision"],
+                ),
+            )
+            if mode == "now":
+                await queue(conn, guild, rule, item, f"adm:{rule['revision']}", scheduled=False)
+        await audit(
+            conn,
+            item["event_id"],
+            actor.id,
+            f"{kind}.adm_notice",
+            {
+                "mode": mode,
+                "channel": rule["channel_id"],
+                "role": rule["role_id"],
+                "days": rule["days"],
+            },
+            task_id=subject if kind == "task" else None,
+        )
+
+
+async def run_due(db, guild, now):
+    rows = await db.rows(
+        "SELECT * FROM adm_notices WHERE next_at<=? ORDER BY next_at LIMIT 50", (now,)
+    )
+    for rule in rows:
+        try:
+            async with db.transaction() as conn:
+                period = rule["days"] * DAY
+                due = rule["next_at"]
+                # Skip missed periods after downtime, preserving the original cadence.
+                following = due + ((now - due) // period + 1) * period
+                cur = await conn.execute(
+                    "UPDATE adm_notices SET next_at=? WHERE kind=? AND subject_id=? "
+                    "AND revision=? AND next_at=?",
+                    (following, rule["kind"], rule["subject_id"], rule["revision"], due),
+                )
+                if not cur.rowcount:
+                    continue
+                item = await subject_row(conn, rule["kind"], rule["subject_id"])
+                if item and (not rule["role_id"] or guild.get_role(rule["role_id"])):
+                    await queue(conn, guild, rule, item, f"auto-adm:{rule['revision']}:{due}")
+        except UserError as exc:
+            log.warning("ADM reminder %s deferred: %s", rule["revision"], exc)
+
+
+async def route_event(db, guild, row, kind, minutes):
+    """Override the audience, keeping the event/group/server reminder times."""
+    async with db.transaction() as conn:
+        rule = await fetch_one(
+            conn,
+            "SELECT * FROM adm_notices WHERE kind='event' AND subject_id=?",
+            (row["event_id"],),
+        )
+        if not rule:
+            return False
+        key = f"auto-adm:{kind}:{row['event_id']}:{row['due']}:{minutes}"
+        if await fetch_one(conn, "SELECT 1 FROM deliveries WHERE operation=? LIMIT 1", (key,)):
+            return True
+        item = await subject_row(conn, "event", row["event_id"])
+        if item:
+            await queue(conn, guild, rule, item, key, timing=[kind, row["due"], minutes])
+        return True
+
+
+async def delivery(bot, guild, data, member, channel, role, is_staff):
+    """Recheck the active rule and recipients when the queue actually sends."""
+    kind, subject = data["kind"], data["id"]
+    task = kind == "task"
+    async with bot.db.transaction() as conn:
+        rule = await fetch_one(
+            conn,
+            "SELECT * FROM adm_notices WHERE kind=? AND subject_id=? AND revision=?",
+            (kind, subject, data["revision"]),
+        )
+        item = await subject_row(conn, kind, subject)
+        if not rule or not item:
+            return None
+        if member:
+            if rule["role_id"] and not any(r.id == rule["role_id"] for r in member.roles):
+                return None
+            if not rule["role_id"] and member.id not in assignee_ids(item):
+                return None
+            if not task and await fetch_one(
+                conn,
+                "SELECT 1 FROM muted_planner_reminders WHERE event_id=? AND user_id=?",
+                (subject, member.id),
+            ):
+                return None
+        elif channel.id != rule["channel_id"] or getattr(role, "id", None) != rule["role_id"]:
+            return None
+    private = (
+        not is_staff if member else not staff_channel(guild, channel, bot.config.organizer_role_id)
+    )
+    if task and channel and private:
+        return None
+    if data["timing"]:
+        reminder, due, minutes = data["timing"]
+        if item["deadline" if reminder == "event_deadline" else "starts"] != due:
+            return None
+        body = event_notice(guild.id, reminder, item | {"due": due}, private, minutes)
+    else:
+        title = "Задача" if task else "Событие"
+        body = f"🔔 {title} ADM"
+        if not private:
+            body += f" #{subject} · **{escaped(item['title'])}**"
+        if not task and item["starts"]:
+            body += f"\nНачало · <t:{item['starts']}:F>"
+        if item["deadline"]:
+            body += f"\nСрок · <t:{item['deadline']}:F>"
+    if channel:
+        users = []
+        if not role:
+            for uid in assignee_ids(item):
+                person = guild.get_member(uid)
+                if person and not person.bot and channel.permissions_for(person).view_channel:
+                    users.append(person)
+        tags, allowed = mention_content(role, users)
+        return channel, (f"{tags}\n{body}" if tags else body), {"allowed_mentions": allowed}
+    target = guild.get_channel(rule["channel_id"])
+    if target and target.permissions_for(member).view_channel:
+        body += f"\nКанал · <#{target.id}>"
+    opts = {"allowed_mentions": discord.AllowedMentions.none()}
+    if not task:
+        from .community_ui import entry_view
+
+        opts["view"] = entry_view(subject, ("mute_reminders", "Отключить напоминания"))
+    elif is_staff or member.id in assignee_ids(item):
+        from .task_dm import task_link
+
+        opts["view"] = await task_link(bot, subject, member.id)
+    return member, dm_text(body), opts
+
+
+def audience_label(rule):
+    return f"<@&{rule['role_id']}>" if rule["role_id"] else "Ответственные"
+
+
+def cadence(days):
+    if not days:
+        return "без повторов"
+    if days == 1:
+        return "ежедневно"
+    if days == 7:
+        return "раз в неделю"
+    return f"раз в {days} дн."
+
+
+async def add_controls(card, embed, kind, subject, row):
+    saved = await settings(card.bot.db, kind, subject)
+    if saved:
+        next_time = f" · следующий повтор <t:{saved['next_at']}:R>" if saved["next_at"] else ""
+        embed.add_field(
+            name="📣 Канал и ЛС",
+            value=f"<#{saved['channel_id']}> · {audience_label(saved)} · "
+            f"{cadence(saved['days'])}{next_time}",
+            inline=False,
+        )
+    button = discord.ui.Button(label="Роль и повторы", emoji="📣", row=row)
+
+    async def open_form(interaction):
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        defaults = dict(saved or {})
+        if defaults.get("role_id") and not interaction.guild.get_role(defaults["role_id"]):
+            defaults["role_id"] = None
+        if defaults.get("channel_id") and not interaction.guild.get_channel(defaults["channel_id"]):
+            defaults["channel_id"] = None
+        await interaction.response.send_modal(NoticeForm(card, kind, subject, defaults))
+
+    button.callback = open_form
+    card.add_item(button)
+
+
+class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные сообщения"):
+    def __init__(self, card, kind, subject, saved):
+        super().__init__(timeout=600)
+        from .setup_wizard import channel_select, role_select
+
+        self.card, self.kind, self.subject, self.expected = (
+            card,
+            kind,
+            subject,
+            saved.get("revision"),
+        )
+        self.mode = discord.ui.Select(
+            options=[
+                discord.SelectOption(
+                    label="Сохранить без отправки сейчас", value="later", default=bool(saved)
+                ),
+                discord.SelectOption(
+                    label="Сохранить и отправить сейчас", value="now", default=not saved
+                ),
+                discord.SelectOption(label="Убрать правило и повторы", value="off"),
+            ]
+        )
+        self.channel = channel_select(
+            [discord.ChannelType.text, discord.ChannelType.news], saved.get("channel_id")
+        )
+        self.role = role_select(saved.get("role_id"))
+        self.period = discord.ui.TextInput(
+            placeholder="2 дня или 1 неделя",
+            required=False,
+            max_length=24,
+            default=str(saved["days"]) if saved.get("days") else None,
+        )
+        self.add_item(discord.ui.Label(text="Действие", component=self.mode))
+        self.add_item(
+            discord.ui.Label(
+                text="Канал для упоминания",
+                component=self.channel,
+                description="Обязателен при сохранении. Для задачи нужен закрытый канал.",
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Кого упоминать и уведомлять в ЛС",
+                component=self.role,
+                description="Пусто — ответственные. Роль заменяет их только в уведомлениях.",
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Как часто повторять",
+                component=self.period,
+                description="Число означает дни. Пусто — без повторов.",
+            )
+        )
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        mode = self.mode.values[0]
+        rule = dict(
+            kind=self.kind,
+            subject_id=self.subject,
+            actor_id=card.user_id,
+            role_id=self.role.values[0].id if self.role.values else None,
+            channel_id=self.channel.values[0].id if self.channel.values else None,
+            days=interval(str(self.period)) if mode != "off" else 0,
+            revision=interaction.id,
+        )
+        async with card.bot.db.transaction() as conn:
+            item = await subject_row(conn, self.kind, self.subject)
+        if not item:
+            raise UserError("Нужна открытая задача или событие ADM.")
+        embed = discord.Embed(title="📣 " + escaped(item["title"])[:220], color=0xA878FF)
+        if mode == "off":
+            embed.description = (
+                "Убрать выбранный канал и повторы? Обычные настройки напоминаний останутся."
+            )
+        else:
+            if not rule["channel_id"]:
+                raise UserError("Выбери канал для уведомлений.")
+            channel, _ = validate_channel(card.bot, interaction.guild, interaction.user, rule)
+            count = len(recipients(interaction.guild, rule, item))
+            if mode == "now" and count > 49:
+                raise UserError(
+                    "Сразу можно отправить до 49 ЛС и в канал. Выбери отправку по расписанию."
+                )
+            if count >= 1000:
+                raise UserError("Слишком большая роль. Для одного правила доступно до 999 ЛС.")
+            if mode == "later" and self.kind == "task" and not rule["days"]:
+                raise UserError("Укажи период повторов или выбери отправку сейчас.")
+            embed.description = (
+                f"Канал · <#{channel.id}>\nУпоминание и ЛС · {audience_label(rule)} "
+                f"({count} чел. до проверки подписок)\nПовторы · {cadence(rule['days'])}\n"
+                + (
+                    "Первое сообщение уйдёт сразу."
+                    if mode == "now"
+                    else "Сейчас сообщений не будет."
+                )
+            )
+            if self.kind == "event":
+                if (
+                    mode == "later"
+                    and not rule["days"]
+                    and not (item["starts"] or item["deadline"])
+                ):
+                    embed.description += (
+                        "\nУ события нет дат. Укажи дату или включи повторы для отправки."
+                    )
+                embed.description += (
+                    "\nНапоминания о старте и сроке события тоже пойдут этим адресатам."
+                )
+                if not staff_channel(interaction.guild, channel, card.bot.config.organizer_role_id):
+                    embed.description += "\nВ открытом канале название события скрыто."
+            else:
+                embed.description += "\nНапоминания о дедлайне задачи настраиваются отдельно."
+        await interaction.response.edit_message(
+            embed=embed, view=ConfirmNotice(card, rule, self.expected, mode)
+        )
+
+
+class ConfirmNotice(SafeView):
+    def __init__(self, card, rule, expected, mode):
+        super().__init__(card.bot, card.user_id)
+        from .ui import add_back_button
+
+        self.card, self.rule, self.expected, self.mode = card, rule, expected, mode
+        add_back_button(self, card, label="Назад", row=0)
+
+    @discord.ui.button(label="Подтвердить", style=discord.ButtonStyle.primary, row=0)
+    async def confirm(self, interaction, button):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if self.is_finished():
+            raise UserError("Это подтверждение уже закрыто.")
+        await interaction.response.defer()
+        await save(
+            self.bot, interaction.guild, interaction.user, self.rule, self.expected, self.mode
+        )
+        self.stop()
+        await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
+        if self.mode == "now":
+            await interaction.followup.send("Отправка поставлена в очередь.", ephemeral=True)

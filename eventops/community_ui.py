@@ -101,9 +101,10 @@ class Form(discord.ui.Modal):
 
 
 class AttendanceView(CommunityView):
-    def __init__(self, bot, actor, event, candidates, *, dm=False):
+    def __init__(self, bot, actor, event, candidates, *, dm=False, return_to=None):
         super().__init__(bot, actor, organizer=True, allow_dm=dm)
         self.event, self.candidates = event, sorted(candidates)
+        self.return_to = return_to
         self.absent, self.additional, self.excused = set(), set(), set()
 
     async def render(self):
@@ -213,6 +214,8 @@ class AttendanceView(CommunityView):
 
             additional.callback = extra_dm
             self.add_item(additional)
+        if self.return_to:
+            add_back_button(self, self.return_to, label="К событию", row=2)
         for label, all_present in (("Все пришли", True), ("Записать отметки", False)):
             control = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=2)
 
@@ -227,6 +230,15 @@ class AttendanceView(CommunityView):
                     self.additional,
                     excused=() if everyone else self.excused,
                 )
+                if self.return_to:
+                    await interaction.edit_original_response(
+                        embed=await self.return_to.render(), view=self.return_to
+                    )
+                    await interaction.followup.send(
+                        f"Явка записана. Пришли {present}, не пришли {absent}.", ephemeral=True
+                    )
+                    self.stop()
+                    return
                 await interaction.edit_original_response(
                     content=interaction_text(
                         interaction, f"Явка записана. Пришли {present}, не пришли {absent}."
@@ -486,6 +498,21 @@ class ReputationView(CommunityView):
             ),
             inline=False,
         )
+        external = await self.bot.db.rows(
+            "SELECT day,reason,status FROM manual_marks WHERE user_id=? "
+            "ORDER BY happened_at DESC,id DESC LIMIT 5",
+            (self.selected,),
+        )
+        if external:
+            embed.add_field(
+                name="Последние отметки без события",
+                value="\n".join(
+                    f"{m['day']} · {ATTENDANCE_LABELS[m['status']]} · "
+                    + escaped(" ".join(m["reason"].split()))[:140]
+                    for m in external
+                ),
+                inline=False,
+            )
         marks = await self.bot.db.rows(
             "SELECT a.event_id,a.status,e.title FROM attendance a "
             "JOIN events e ON e.id=a.event_id WHERE a.user_id=? "
@@ -571,14 +598,64 @@ def profile_embed(snapshot):
     return embed
 
 
+class TotemPicker(CommunityView):
+    def __init__(self, card):
+        super().__init__(card.bot, card.user_id, allow_dm=card.allow_dm)
+        self.card = card
+
+    async def check(self, interaction):
+        await self.card.check(interaction)
+        if self.card.snapshot["user_id"] != interaction.user.id:
+            raise UserError("Открой свой профиль.")
+
+    async def render(self):
+        self.clear_items()
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        icons = sorted((e for e in guild.emojis if e.available), key=lambda e: e.name.casefold())
+        self.page = min(self.page, max(0, (len(icons) - 1) // PAGE))
+        if icons:
+            menu = discord.ui.Select(
+                placeholder="Тотем нового персонажа",
+                row=0,
+                options=[
+                    discord.SelectOption(label=e.name, value=str(e.id), emoji=str(e))
+                    for e in icons[self.page * PAGE : (self.page + 1) * PAGE]
+                ],
+            )
+
+            async def pick(interaction):
+                await self.check(interaction)
+                selected = next(
+                    (e for e in guild.emojis if str(e.id) == menu.values[0] and e.available), None
+                )
+                if not selected:
+                    raise UserError("Эмодзи недоступен. Открой список заново.")
+                form = CharacterEditor(self.card, None)
+                form.emoji_input.default = str(selected)
+                await interaction.response.send_modal(form)
+
+            menu.callback = pick
+            self.add_item(menu)
+        if len(icons) > PAGE:
+            self.pager(len(icons), row=1)
+        add_back_button(self, self.card, label="К персонажам", row=2)
+        return discord.Embed(
+            title="Тотем · эмодзи сервера",
+            color=COLOR,
+            description="Выбери эмодзи, чтобы открыть создание персонажа."
+            if icons
+            else "Нет доступных эмодзи сервера.",
+        )
+
+
 class CharacterEditor(Form, title="Персонаж"):
     def __init__(self, card, previous):
         super().__init__()
         self.card, self.previous = card, previous
         for key, label, limit, example in (
             ("name", "Имя", 50, "Имя персонажа"),
-            ("emoji", "Тотем", 256, "Например, 🦊 или :fox:"),
-            ("story", "Слово", 350, "Что рассказать о персонаже?"),
+            ("emoji", "Тотем", 256, "🦊, :имя_эмодзи: или ссылка на эмодзи Discord"),
+            ("story", "Биография", 350, "Что рассказать о персонаже?"),
             ("quote", "Цитата", 240, "Фраза персонажа после события"),
         ):
             field = discord.ui.TextInput(
@@ -715,6 +792,18 @@ class ProfileView(CommunityView):
                 self.add_item(button)
 
             editor("Создать персонажа", None)
+            guild = self.bot.get_guild(self.bot.config.guild_id)
+            if guild and any(e.available for e in getattr(guild, "emojis", ())):
+                from .ui import replace_view
+
+                pick = discord.ui.Button(label="Создать с эмодзи сервера", emoji="😀", row=2)
+
+                async def pick_totem(interaction):
+                    await self.check(interaction)
+                    await replace_view(interaction, TotemPicker(self))
+
+                pick.callback = pick_totem
+                self.add_item(pick)
             if self.selected is not None and records[self.selected].get("status") != "dead":
                 editor("Редактировать", records[self.selected])
         if not records:
