@@ -8,6 +8,7 @@ from .access import require_setup
 from .community import forum_tag, private_log
 from .community_db import enqueue
 from .domain import UserError, fetch_one, record_change, require_event
+from .select_search import SearchableSelect
 from .ui import SafeView, consume_confirmation, escaped, require_organizer
 
 
@@ -163,7 +164,7 @@ class TemplateTag(SafeView):
         ]
         if not channel.flags.require_tag:
             options.insert(0, discord.SelectOption(label="Без тега", value="none"))
-        select = discord.ui.Select(placeholder="Выбери тег для новых обсуждений", options=options)
+        select = SearchableSelect(placeholder="Выбери тег для новых обсуждений", options=options)
 
         async def submit(interaction):
             form.check(interaction)

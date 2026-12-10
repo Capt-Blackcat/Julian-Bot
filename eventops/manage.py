@@ -71,8 +71,8 @@ class GrepView(SafeView):
         await interaction.response.edit_message(embed=await self.render(), view=self)
 
 
-def install_management(bot, org):
-    @org.command(name="греп", description="Поиск и откат действий")
+def install_management(bot, service):
+    @service.command(name="греп", description="Поиск и откат действий")
     @app_commands.choices(
         операция=[app_commands.Choice(name=value, value=key) for key, value in CATEGORIES.items()]
     )
@@ -140,7 +140,7 @@ def install_management(bot, org):
         view = GrepView(bot, interaction.user.id, filters)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-    @org.get_command("сервис").command(name="диагностика", description="Сверка, очередь и хранение")
+    @service.command(name="диагностика", description="Сверка, очередь и хранение")
     async def diagnostics(
         interaction: discord.Interaction,
         восстановление: app_commands.Range[int, 1, 90] | None = None,

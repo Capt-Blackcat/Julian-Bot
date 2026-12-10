@@ -40,6 +40,7 @@ from .notifications import (
     event_offsets,
 )
 from .reminder_intervals import EXAMPLE, reminder_timing
+from .select_search import SearchableModal, SearchableSelect
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 8
@@ -340,13 +341,16 @@ class CalendarView(SafeView):
         self.clear_items()
         selected = self.rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
         if self.private and selected:
-            select = discord.ui.Select(
+            options = [
+                discord.SelectOption(label=f"#{r['id']} {r['title']}"[:100], value=str(r["id"]))
+                for r in self.rows
+            ]
+            start = self.page * PAGE_SIZE
+            select = SearchableSelect(
                 placeholder="Открыть карточку",
                 row=0,
-                options=[
-                    discord.SelectOption(label=f"#{r['id']} {r['title']}"[:100], value=str(r["id"]))
-                    for r in selected
-                ],
+                options=options[start : start + PAGE_SIZE],
+                search_options=options,
             )
 
             async def choose(interaction):
@@ -777,8 +781,19 @@ class TaskView(SafeView):
                 embed.description += heading + description
         self.clear_items()
         if page_rows:
-            select = discord.ui.Select(
+            search_options = [
+                discord.SelectOption(
+                    label=f"{task_code(r)} · {r['title']}"[:100]
+                    if event["side"] == "ADM"
+                    else f"#{r['id']} · {r['title']}"[:100],
+                    description=r["title"][:100],
+                    value=str(r["id"]),
+                )
+                for r in self.rows
+            ]
+            select = SearchableSelect(
                 placeholder="Выбери задачу",
+                search_options=search_options,
                 row=0,
                 options=[
                     discord.SelectOption(
@@ -797,7 +812,8 @@ class TaskView(SafeView):
 
             async def choose(interaction):
                 self.selected = int(select.values[0])
-                await interaction.response.edit_message(embed=await self.render(), view=self)
+                embed = await self.render(focus_task_id=self.selected if select.query else None)
+                await interaction.response.edit_message(embed=embed, view=self)
 
             select.callback = choose
             self.add_item(select)
@@ -1027,7 +1043,7 @@ async def add_event_stage(view, event, *, row):
         stages.append(("done", "Сверить явку"))
     if not stages:
         return
-    menu = discord.ui.Select(
+    menu = SearchableSelect(
         placeholder={"event": "Статус события", "project": "Статус проекта", "meet": "Статус мита"}[
             entry_kind(event)
         ],
@@ -1486,7 +1502,7 @@ class PublishConfirmation(SafeView):
             )
 
 
-class ReminderSettingsModal(discord.ui.Modal):
+class ReminderSettingsModal(SearchableModal):
     def __init__(self, bot, user_id, kind, settings):
         super().__init__(title=REMINDER_TYPES[kind], timeout=600)
         self.bot, self.user_id, self.kind = bot, user_id, kind
@@ -1494,7 +1510,7 @@ class ReminderSettingsModal(discord.ui.Modal):
         choices = dict(REMINDER_OFFSETS)
         if kind in ("discord", "internal"):
             choices[0] = "В момент начала"
-        self.offsets = discord.ui.Select(
+        self.offsets = SearchableSelect(
             min_values=1,
             max_values=len(choices),
             options=[
@@ -1562,6 +1578,9 @@ class ReminderSettingsModal(discord.ui.Modal):
                 default_values=default_users([settings["user_id"]]) if settings["user_id"] else [],
             )
             self.add_item(discord.ui.Label(text="Участник для упоминания", component=self.user))
+
+    async def search_access(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
 
     async def on_submit(self, interaction):
         require_organizer(self.bot, interaction, user_id=self.user_id)
@@ -1719,9 +1738,7 @@ class MonthView(SafeView):
         else:
             embed.set_footer(text=f"В этом месяце событий нет · {tz.key}")
         self.clear_items()
-        add_event_picker(
-            self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE], in_place=True
-        )
+        add_event_picker(self, rows, in_place=True)
 
         async def today(interaction):
             self.month = datetime.now(tz).date().replace(day=1)
@@ -1779,25 +1796,28 @@ class MonthView(SafeView):
 def add_event_picker(view, rows, *, in_place=False):
     if not rows:
         return
-    select = discord.ui.Select(
+    options = [
+        discord.SelectOption(
+            label=r["title"][:100],
+            value=str(r["id"]),
+            description=(
+                f"#{r['id']} · {stamp(r['starts'], view.bot.config.timezone)}"
+                if r["starts"] is not None
+                else f"#{r['id']} · Без расписания"
+            ),
+        )
+        for r in rows
+    ]
+    first = view.page * PAGE_SIZE
+    select = SearchableSelect(
         placeholder={
             "meet": "Открыть мит",
             "project": "Открыть проект",
             "event": "Открыть событие",
         }.get(getattr(view, "kind", None), "Открыть запись"),
         row=0,
-        options=[
-            discord.SelectOption(
-                label=r["title"][:100],
-                value=str(r["id"]),
-                description=(
-                    f"#{r['id']} · {stamp(r['starts'], view.bot.config.timezone)}"
-                    if r["starts"] is not None
-                    else f"#{r['id']} · Без расписания"
-                ),
-            )
-            for r in rows
-        ],
+        options=options[first : first + PAGE_SIZE],
+        search_options=options,
     )
 
     async def choose(interaction):
@@ -2286,7 +2306,7 @@ class TaskNeighbors(ResultsView):
         shown = neighbors[self.page * 25 : self.page * 25 + 25]
         self.clear_items()
         if shown:
-            picker = discord.ui.Select(
+            picker = SearchableSelect(
                 placeholder="Перейти к задаче",
                 options=[
                     discord.SelectOption(
@@ -2373,9 +2393,7 @@ class EventsView(ResultsView):
         if not rows:
             embed.description = "По выбранным условиям записей нет."
         self.clear_items()
-        add_event_picker(
-            self, rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE], in_place=True
-        )
+        add_event_picker(self, rows, in_place=True)
         self.page_controls(total)
         if self.return_to is not None:
             add_back_button(self, self.return_to, label="Назад", row=1)
@@ -2554,17 +2572,18 @@ class GroupsView(ResultsView):
         )
         self.clear_items()
         if shown:
-            menu = discord.ui.Select(
+            options = [
+                discord.SelectOption(label=f"#{r['id']} · {r['name']}"[:100], value=str(r["id"]))
+                for r in groups
+            ]
+            first = self.page * PAGE_SIZE
+            menu = SearchableSelect(
                 placeholder="Открыть группу",
                 row=0,
-                options=[
-                    discord.SelectOption(
-                        label=f"#{row['id']} · {row['name']}"[:100], value=str(row["id"])
-                    )
-                    for row in shown
-                ],
+                options=options[first : first + PAGE_SIZE],
+                search_options=options,
             )
-            choices = {str(row["id"]): row for row in shown}
+            choices = {str(row["id"]): row for row in groups}
 
             async def choose(interaction):
                 view = EventsView(
@@ -2617,7 +2636,7 @@ class EventGroupsView(ResultsView):
         shown = catalogue[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
         self.clear_items()
         if shown:
-            menu = discord.ui.Select(
+            menu = SearchableSelect(
                 placeholder="Отметь нужные группы на этой странице",
                 row=0,
                 min_values=0,
@@ -2841,7 +2860,7 @@ class AuditView(ResultsView):
             embed.description = f"{author} · <t:{row['created']}:f>\n\n{text}"[:4096]
             embed.set_footer(text=f"{self.page + 1}/{max(1, total)}")
         self.clear_items()
-        select = discord.ui.Select(
+        select = SearchableSelect(
             placeholder="Что показать?",
             row=0,
             options=[

@@ -5,6 +5,7 @@ import discord
 from .bot_feedback import interaction_text
 from .cloning import ClonePlan, apply_clone, preview_clone
 from .domain import UserError
+from .select_search import SearchableModal, SearchableSelect
 from .ui import (
     SafeView,
     TaskSettings,
@@ -46,7 +47,7 @@ async def open_clone(interaction, card, kind):
     await interaction.response.send_modal(CloneForm(card, kind, source, destination))
 
 
-class CloneForm(discord.ui.Modal):
+class CloneForm(SearchableModal):
     def __init__(self, card, kind, source, destination):
         from .domain import ENTRY_NAMES, entry_kind
 
@@ -64,7 +65,7 @@ class CloneForm(discord.ui.Modal):
             max_length=250,
             placeholder="Например, 2, 5" if kind == "event" else "Номер проекта, мита или события",
         )
-        self.options = discord.ui.Select(
+        self.options = SearchableSelect(
             min_values=0,
             max_values=len(OPTIONS),
             required=False,
@@ -89,6 +90,9 @@ class CloneForm(discord.ui.Modal):
                 )
             )
         self.add_item(discord.ui.Label(text="Что перенести", component=self.options))
+
+    async def search_access(self, interaction):
+        await authorize(self.card, interaction)
 
     async def on_submit(self, interaction):
         card = self.card

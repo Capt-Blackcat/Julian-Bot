@@ -11,6 +11,7 @@ from .bot_feedback import dm_text
 from .deliveries import store_delivery
 from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, audit, fetch_one
 from .notifications import destination, event_notice, mention_content
+from .select_search import SearchableModal, SearchableSelect
 from .ui import SafeView, error_reply, escaped, require_organizer
 
 DAY = 86400
@@ -321,7 +322,7 @@ async def add_controls(card, embed, kind, subject, row):
     card.add_item(button)
 
 
-class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные сообщения"):
+class NoticeForm(SearchableModal, title="ADM · Канал и личные сообщения"):
     def __init__(self, card, kind, subject, saved):
         super().__init__(timeout=600)
         from .setup_wizard import channel_select, role_select
@@ -332,7 +333,7 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
             subject,
             saved.get("revision"),
         )
-        self.mode = discord.ui.Select(
+        self.mode = SearchableSelect(
             options=[
                 discord.SelectOption(
                     label="Сохранить без отправки сейчас", value="later", default=bool(saved)
@@ -378,6 +379,9 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
+
+    async def search_access(self, interaction):
+        require_organizer(self.card.bot, interaction, user_id=self.card.user_id)
 
     async def on_submit(self, interaction):
         card = self.card

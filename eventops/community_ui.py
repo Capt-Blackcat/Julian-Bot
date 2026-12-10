@@ -18,6 +18,7 @@ from .community import (
 )
 from .domain import UserError
 from .profiles import CHARACTER_STATUSES, CONTRIBUTIONS, DEAD_WARNING
+from .select_search import SearchableModal, SearchableSelect
 from .ui import (
     add_back_button,
     clear_dm_actions,
@@ -102,7 +103,7 @@ class CommunityView(discord.ui.View):
         )
 
 
-class Form(discord.ui.Modal):
+class Form(SearchableModal):
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
 
@@ -146,7 +147,7 @@ class AttendanceView(CommunityView):
                         label=label[:100], value=str(user_id), default=user_id in self.absent
                     )
                 )
-            select = discord.ui.Select(
+            select = SearchableSelect(
                 placeholder="Кто не пришёл на этой странице?",
                 min_values=0,
                 max_values=len(names),
@@ -164,7 +165,7 @@ class AttendanceView(CommunityView):
 
             select.callback = pick
             self.add_item(select)
-            excused = discord.ui.Select(
+            excused = SearchableSelect(
                 placeholder="Уважительные причины на этой странице",
                 min_values=0,
                 max_values=len(names),
@@ -411,7 +412,7 @@ class ReputationEdit(Form):
             label="Причина", max_length=240, placeholder="Почему нужно изменить запись?"
         )
         if event_id:
-            self.change = discord.ui.Select(
+            self.change = SearchableSelect(
                 options=[
                     discord.SelectOption(label=label, value=status)
                     for status, label in ATTENDANCE_LABELS.items()
@@ -424,6 +425,9 @@ class ReputationEdit(Form):
             )
             self.add_item(self.change)
         self.add_item(self.reason)
+
+    async def search_access(self, interaction):
+        await self.panel.check(interaction)
 
     async def on_submit(self, interaction):
         await self.panel.check(interaction)
@@ -461,7 +465,7 @@ class ReputationView(CommunityView):
         visible = rows[self.page * PAGE : (self.page + 1) * PAGE]
         embed = discord.Embed(title="⚖️ Неявки и ограничения", color=COLOR)
         if visible:
-            menu = discord.ui.Select(
+            menu = SearchableSelect(
                 placeholder="Выбрать участника для правки",
                 row=0,
                 options=[
@@ -526,7 +530,7 @@ class ReputationView(CommunityView):
             (self.selected,),
         )
         if marks:
-            mark = discord.ui.Select(
+            mark = SearchableSelect(
                 placeholder="Исправить отметку в событии",
                 row=1,
                 options=[
@@ -620,13 +624,14 @@ class TotemPicker(CommunityView):
         icons = sorted((e for e in guild.emojis if e.available), key=lambda e: e.name.casefold())
         self.page = min(self.page, max(0, (len(icons) - 1) // PAGE))
         if icons:
-            menu = discord.ui.Select(
+            choices = [
+                discord.SelectOption(label=e.name, value=str(e.id), emoji=str(e)) for e in icons
+            ]
+            menu = SearchableSelect(
                 placeholder="Тотем нового персонажа",
                 row=0,
-                options=[
-                    discord.SelectOption(label=e.name, value=str(e.id), emoji=str(e))
-                    for e in icons[self.page * PAGE : (self.page + 1) * PAGE]
-                ],
+                options=choices[self.page * PAGE : (self.page + 1) * PAGE],
+                search_options=choices,
             )
 
             async def pick(interaction):
@@ -672,7 +677,7 @@ class CharacterEditor(Form, title="Персонаж"):
             )
             setattr(self, key + "_input", field)
             self.add_item(discord.ui.Label(text=label, component=field))
-        self.status = discord.ui.Select(
+        self.status = SearchableSelect(
             options=[
                 discord.SelectOption(
                     label=label, value=key, default=key == (previous or {}).get("status", "alive")
@@ -683,6 +688,9 @@ class CharacterEditor(Form, title="Персонаж"):
         self.add_item(
             discord.ui.Label(text="Статус", description=DEAD_WARNING, component=self.status)
         )
+
+    async def search_access(self, interaction):
+        await self.card.check(interaction)
 
     async def on_submit(self, interaction):
         from .access import require_home
@@ -824,7 +832,7 @@ class ProfileView(CommunityView):
                 return f"⭐ {item['message']}"
             return f"#{item['id']} {item['name']}" if "id" in item else item["name"]
 
-        menu = discord.ui.Select(
+        menu = SearchableSelect(
             placeholder=f"{self.TABS[self.tab]} · выбрать запись",
             row=1,
             options=[
@@ -922,7 +930,7 @@ class FeedbackForm(Form, title="Впечатления о событии"):
         saved = review_scores(entry["ratings"]) if entry else {}
         if scores is None:
             for label in criteria:
-                select = discord.ui.Select(
+                select = SearchableSelect(
                     placeholder="Выберите оценку от 1 до 5",
                     options=[
                         discord.SelectOption(
@@ -940,7 +948,7 @@ class FeedbackForm(Form, title="Впечатления о событии"):
         if scores is not None:
             self.title = "Комментарий · шаг 2 из 2"
         anonymous = bool(entry["anonymous"]) if entry else self.config.get("anonymous", True)
-        self.identity = discord.ui.Select(
+        self.identity = SearchableSelect(
             options=[
                 discord.SelectOption(
                     label="Скрыть имя в обсуждении", value="yes", default=bool(anonymous)
@@ -963,6 +971,13 @@ class FeedbackForm(Form, title="Впечатления о событии"):
             placeholder="Что понравилось? Что стоит изменить?",
         )
         self.add_item(discord.ui.Label(text="Комментарий", component=self.comment))
+
+    async def search_access(self, interaction):
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if interaction.guild_id is not None or interaction.user.id != self.user_id or not guild:
+            raise UserError("Открой форму из своих личных сообщений.")
+        if self.debug_id is not None:
+            await debug_invite(self.bot, self.debug_id, self.user_id)
 
     async def on_submit(self, interaction):
         guild = self.bot.get_guild(self.bot.config.guild_id)

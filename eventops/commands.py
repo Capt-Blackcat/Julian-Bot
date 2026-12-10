@@ -16,6 +16,7 @@ from .notifications import (
     post_preferences,
 )
 from .reminder_intervals import format_offsets
+from .select_search import SearchableSelect
 from .settings import install_setup
 from .ui import (
     AuditView,
@@ -542,7 +543,7 @@ def install_commands(bot):
         org.add_command(command_group)
 
     org.command(name="события", description="Список событий")(event_list.callback)
-    org.command(name="группы", description="Открыть группы событий")(show_group.callback)
+    org.command(name="группы", description="Группы событий")(show_group.callback)
     org.command(name="задачи", description="Список задач")(personal_tasks.callback)
 
     @org.command(name="миты", description="Миты ADM")
@@ -559,11 +560,19 @@ def install_commands(bot):
 
     projects.autocomplete("поиск")(entry_suggestions("project"))
 
-    org.command(name="календарь", description="Календарь команды")(show)
+    org.command(name="календарь", description="Календарь")(show)
+
+    @org.command(name="очередь", description="Доставка сообщений")
+    async def delivery_queue(interaction: discord.Interaction):
+        from .queue_ui import DeliveryQueue
+
+        await privileged(bot, interaction)
+        view = DeliveryQueue(bot, interaction.user.id)
+        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     service.command(name="журнал", description="История записи")(show_log)
 
-    @org.command(name="помощь", description="Справка организатора и участника")
+    @org.command(name="помощь", description="Справка Julian")
     async def org_help(interaction: discord.Interaction):
         require_organizer(bot, interaction)
         view = HelpView(bot, interaction.user.id)
@@ -609,7 +618,7 @@ def install_commands(bot):
     install_player_panel(bot, org)
     from .manage import install_management
 
-    install_management(bot, org)
+    install_management(bot, service)
     from .feedback_setup import install_feedback_setup
 
     install_feedback_setup(bot, org)
@@ -720,17 +729,19 @@ class AssignedView(ResultsView):
         embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
         self.clear_items()
         if shown:
-            picker = discord.ui.Select(
+            options = [
+                discord.SelectOption(
+                    label=task_code(t) if t["side"] == "ADM" else t["title"][:100],
+                    value=str(t["id"]),
+                    description=f"{t['title']} · {t['event_title']}"[:100],
+                )
+                for t in rows
+            ]
+            picker = SearchableSelect(
                 placeholder="Открыть задачу",
                 row=0,
-                options=[
-                    discord.SelectOption(
-                        label=(task_code(t) if t["side"] == "ADM" else t["title"][:100]),
-                        value=str(t["id"]),
-                        description=t["event_title"][:100],
-                    )
-                    for t in shown
-                ],
+                options=options[self.page * 8 : (self.page + 1) * 8],
+                search_options=options,
             )
 
             async def choose(interaction):

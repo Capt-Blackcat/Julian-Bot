@@ -11,6 +11,7 @@ from .access import staff, staff_channel, verified_member
 from .bot_feedback import dm_text
 from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, fetch_one, record_change
 from .reminder_intervals import MAX_OFFSET, normalize_offsets, parse_offsets
+from .select_search import SearchableSelect
 
 
 def event_offsets(text, unit="мин"):
@@ -196,7 +197,7 @@ def event_destination(guild, channel_id, role_id=None, *, actor=None):
 
 
 def delivery_select(send_dm):
-    return discord.ui.Select(
+    return SearchableSelect(
         options=[
             discord.SelectOption(label="Только канал", value="channel", default=not send_dm),
             discord.SelectOption(

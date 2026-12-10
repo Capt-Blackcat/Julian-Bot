@@ -891,7 +891,7 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     change = await db.one(
         "SELECT id FROM changes WHERE operation='event.archive' AND object_id=?", (event_id,)
     )
-    grep = bot.tree.get_command("с").get_command("греп")
+    grep = bot.tree.get_command("с").get_command("сервис").get_command("греп")
     arguments = dict(восстановить=change["id"], причина="Вернуть событие")
     with pytest.raises(UserError, match="владельцу"):
         await grep.callback(interaction, **arguments)

@@ -7,6 +7,7 @@ from .bot_feedback import interaction_text
 from .domain import UserError, audit, fetch_one, record_change, require_task
 from .notifications import TEXT_CHANNEL_TYPES, checked_offsets, destination, event_offsets
 from .reminder_intervals import EXAMPLE
+from .select_search import SearchableModal, SearchableSelect
 from .ui import default_users, error_reply, require_organizer, selected_channel, selected_people
 
 
@@ -88,7 +89,7 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
             )
 
 
-class ReminderForm(discord.ui.Modal, title="Напоминания о сроке задач"):
+class ReminderForm(SearchableModal, title="Напоминания о сроке задач"):
     def __init__(
         self, bot, user_id, *, task=None, group_id=None, wizard=None, saved=None, groups=()
     ):
@@ -101,7 +102,7 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о сроке
         if task:
             self.title = "Напоминания о сроке задачи"
             choices.append(("group", "По правилам группы"))
-        self.mode = discord.ui.Select(
+        self.mode = SearchableSelect(
             options=[
                 discord.SelectOption(label=label, value=key, default=key == mode)
                 for key, label in choices
@@ -115,7 +116,7 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о сроке
         if task:
             group = task["reminder_group"] or (groups[0]["id"] if len(groups) == 1 else None)
             if 0 < len(groups) <= 25:
-                self.group = discord.ui.Select(
+                self.group = SearchableSelect(
                     placeholder="Выбери группу задачи",
                     min_values=0,
                     required=False,
@@ -217,6 +218,12 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о сроке
             group_id=group_id,
             saved=json.loads(row["task_reminders"] or "{}"),
         )
+
+    async def search_access(self, interaction):
+        if self.wizard:
+            self.wizard.check(interaction)
+        else:
+            require_organizer(self.bot, interaction, user_id=self.user_id)
 
     async def on_submit(self, interaction):
         if self.wizard:

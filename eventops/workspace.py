@@ -15,6 +15,7 @@ from .domain import (
     task_filter_stage,
     task_stage,
 )
+from .select_search import SearchableModal, SearchableSelect
 from .task_dm import MemberTask
 from .ui import (
     ResultsView,
@@ -34,7 +35,7 @@ async def open_filters(interaction, view, *, personal=False):
     await interaction.response.send_modal(ListFilter(view, personal=personal, groups=groups))
 
 
-class ListFilter(discord.ui.Modal, title="Фильтры"):
+class ListFilter(SearchableModal, title="Фильтры"):
     def __init__(self, view, *, personal=False, groups=()):
         super().__init__(timeout=600)
         self.view, self.personal = view, personal
@@ -47,7 +48,7 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
                 placeholder="Например, Разработка или #3",
             )
             if 0 < len(groups) <= 25:
-                self.group = discord.ui.Select(
+                self.group = SearchableSelect(
                     placeholder="Все группы",
                     min_values=0,
                     required=False,
@@ -62,7 +63,7 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
                 )
             self.add_item(discord.ui.Label(text="Название или номер группы", component=self.group))
         tasks = getattr(view, "section", None) == "task"
-        self.state = discord.ui.Select(
+        self.state = SearchableSelect(
             min_values=0,
             required=False,
             options=[
@@ -85,7 +86,7 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
             ],
         )
         self.add_item(discord.ui.Label(text="Статус", component=self.state))
-        self.sort = discord.ui.Select(
+        self.sort = SearchableSelect(
             options=[
                 discord.SelectOption(label=v, value=k, default=k == view.sort)
                 for k, v in {"date": "По дате", "due": "По дедлайну", "name": "По названию"}.items()
@@ -105,6 +106,12 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
                 min_values=0, required=False, placeholder="Все люди и роли", default_values=defaults
             )
             self.add_item(discord.ui.Label(text="Ответственный", component=self.assignee))
+
+    async def search_access(self, interaction):
+        if self.personal:
+            self.view.check(interaction)
+        else:
+            require_organizer(self.view.bot, interaction, user_id=self.view.user_id)
 
     async def on_submit(self, interaction):
         v = self.view
@@ -384,7 +391,7 @@ class MyWorkspace(ResultsView):
         if not shown:
             embed.description = "Список пуст."
         elif self.admin or self.section == "task":
-            picker = discord.ui.Select(
+            picker = SearchableSelect(
                 placeholder="Открыть карточку",
                 row=0,
                 options=[

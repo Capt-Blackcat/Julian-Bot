@@ -17,6 +17,7 @@ from .notifications import (
     save_group_reminder,
 )
 from .reminder_intervals import EXAMPLE, format_offsets
+from .select_search import SearchableModal, SearchableSelect
 from .settings import save_settings
 from .task_reminders import ReminderForm
 from .timezones import EXAMPLES
@@ -228,7 +229,7 @@ class SetupWizard(SafeView):
         ]
 
     def section_menu(self, indices):
-        menu = discord.ui.Select(
+        menu = SearchableSelect(
             placeholder="Что настроить?",
             row=0,
             options=[
@@ -319,17 +320,20 @@ class SetupWizard(SafeView):
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         self.page = min(self.page, pages - 1)
         if rows:
-            pick = discord.ui.Select(
+            choices = [
+                discord.SelectOption(
+                    label=f"{r['side']} · {r['name']}",
+                    value=str(r["id"]),
+                    default=r["id"] == self.group_id,
+                )
+                for r in rows
+            ]
+            first = self.page * PAGE_SIZE
+            pick = SearchableSelect(
                 placeholder="Выбрать группу",
                 row=1,
-                options=[
-                    discord.SelectOption(
-                        label=f"{r['side']} · {r['name']}",
-                        value=str(r["id"]),
-                        default=r["id"] == self.group_id,
-                    )
-                    for r in rows[self.page * PAGE_SIZE : (self.page + 1) * PAGE_SIZE]
-                ],
+                options=choices[first : first + PAGE_SIZE],
+                search_options=choices,
             )
 
             async def select(interaction):
@@ -493,11 +497,14 @@ class SetupWizard(SafeView):
         self.action("Закрыть", close, row=4)
 
 
-class WizardForm(discord.ui.Modal):
+class WizardForm(SearchableModal):
     def __init__(self, wizard):
         super().__init__(timeout=600)
         self.wizard = wizard
         self.revision = wizard.values.get("revision")
+
+    async def search_access(self, interaction):
+        self.wizard.check(interaction)
 
     def field(self, label, component, description=None):
         self.add_item(discord.ui.Label(text=label, component=component, description=description))
@@ -561,7 +568,7 @@ class GroupForm(WizardForm, title="Новая группа"):
         )
         self.side = self.field(
             "Пространство",
-            discord.ui.Select(
+            SearchableSelect(
                 options=[
                     discord.SelectOption(label="ADM · Работа команды", value="ADM"),
                     discord.SelectOption(label="MEM · События участников", value="MEM"),
@@ -705,7 +712,7 @@ class ResetGroupRule(WizardForm, title="Вернуть напоминания с
         self.group_id = group["id"]
         self.kind = self.field(
             "Какое правило группы убрать?",
-            discord.ui.Select(
+            SearchableSelect(
                 options=[
                     discord.SelectOption(label=REMINDER_TYPES[rule["kind"]], value=rule["kind"])
                     for rule in schedules
