@@ -40,7 +40,10 @@ async def open_clone(interaction, card, kind):
 
 class CloneForm(discord.ui.Modal):
     def __init__(self, card, kind, source, destination):
-        super().__init__(title="Копировать событие" if kind == "event" else "Копировать задачу")
+        from .domain import ENTRY_NAMES, entry_kind
+
+        name = ENTRY_NAMES[entry_kind(source)] if kind == "event" else "задачу"
+        super().__init__(title=f"Копировать {name}")
         self.card, self.kind, self.source = card, kind, source["id"]
         limit = 120 if kind == "event" else 160
         self.name = discord.ui.TextInput(
@@ -51,7 +54,7 @@ class CloneForm(discord.ui.Modal):
         self.destination = discord.ui.TextInput(
             default=destination,
             max_length=250,
-            placeholder="Например, 2, 5" if kind == "event" else "Номер события, например 12",
+            placeholder="Например, 2, 5" if kind == "event" else "Номер проекта, мита или события",
         )
         self.options = discord.ui.Select(
             min_values=0,
@@ -64,7 +67,7 @@ class CloneForm(discord.ui.Modal):
         self.add_item(discord.ui.Label(text="Название копии", component=self.name))
         self.add_item(
             discord.ui.Label(
-                text="ID групп через запятую" if kind == "event" else "ID целевого события",
+                text="ID групп через запятую" if kind == "event" else "ID карточки назначения",
                 component=self.destination,
             )
         )
@@ -107,7 +110,7 @@ class CloneForm(discord.ui.Modal):
         target = (
             ", ".join(escaped(n) for n in preview["groups"])
             if self.kind == "event"
-            else f"событие #{plan.destination}, родитель {parent or 'нет'}"
+            else f"карточка #{plan.destination}, родитель {parent or 'нет'}"
         )
         picked = ", ".join(OPTIONS[k] for k in self.options.values) or "только название и описание"
         content = (

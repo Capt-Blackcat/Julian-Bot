@@ -69,7 +69,7 @@ class OrganizerDashboard(SafeView):
         summary = await bot.db.one(
             """SELECT
                (SELECT count(*) FROM events
-                WHERE archived=0 AND state NOT IN ('done','canceled')) AS events,
+                WHERE archived=0 AND project=0 AND state NOT IN ('done','canceled')) AS events,
                (SELECT count(*) FROM tasks t JOIN events e ON e.id=t.event_id
                 WHERE t.archived=0 AND e.archived=0 AND t.state!='done'
                 AND e.state NOT IN ('done','canceled')) AS tasks,
@@ -82,7 +82,7 @@ class OrganizerDashboard(SafeView):
         embed = discord.Embed(title="Панель организатора", color=ADM_COLOR)
         dashboard_metrics(
             embed,
-            ("🗓 Активные события", summary["events"]),
+            ("🗓 Активные события и миты", summary["events"]),
             ("📋 Открытые задачи", summary["tasks"]),
             ("⏳ Просрочено", summary["overdue"]),
             ("⚖️ С неявками или ограничением", summary["strikes"]),
@@ -91,13 +91,14 @@ class OrganizerDashboard(SafeView):
         self.clear_items()
         for label, emoji, row, factory in (
             ("События", "🗓", 0, lambda: EventsView(bot, uid, "", return_to=self)),
+            ("Миты", "🕒", 0, lambda: EventsView(bot, uid, "", kind="meet", return_to=self)),
             (
-                "Проекты задач",
+                "Проекты",
                 "🗂",
                 0,
-                lambda: EventsView(bot, uid, "", return_to=self, projects=True),
+                lambda: EventsView(bot, uid, "", return_to=self, kind="project"),
             ),
-            ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, uid, return_to=self)),
+            ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, return_to=self)),
             ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
             ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),
             ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),

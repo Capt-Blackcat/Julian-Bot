@@ -4,7 +4,17 @@ import json
 
 import discord
 
-from .domain import EVENT_SIDE, EVENT_STATES, TASK_STATE_LABELS, UserError, event_stage, task_stage
+from .domain import (
+    EVENT_SIDE,
+    EVENT_STATES,
+    TASK_GROUP,
+    TASK_STATE_LABELS,
+    UserError,
+    event_stage,
+    task_code,
+    task_filter_stage,
+    task_stage,
+)
 from .task_dm import MemberTask
 from .ui import (
     ResultsView,
@@ -19,19 +29,39 @@ from .ui import (
 )
 
 
+async def open_filters(interaction, view, *, personal=False):
+    groups = await view.bot.planner.groups() if not personal or view.admin else []
+    await interaction.response.send_modal(ListFilter(view, personal=personal, groups=groups))
+
+
 class ListFilter(discord.ui.Modal, title="Фильтры"):
-    def __init__(self, view, *, personal=False):
+    def __init__(self, view, *, personal=False, groups=()):
         super().__init__(timeout=600)
         self.view, self.personal = view, personal
         self.group = None
         if not personal or view.admin:
             self.group = discord.ui.TextInput(
                 required=False,
-                max_length=19,
-                default=str(view.group_filter or ""),
-                placeholder="Номер из списка групп, например 3",
+                max_length=65,
+                default=getattr(view, "group_text", "") if view.group_filter else None,
+                placeholder="Например, Разработка или #3",
             )
-            self.add_item(discord.ui.Label(text="ID группы", component=self.group))
+            if 0 < len(groups) <= 25:
+                self.group = discord.ui.Select(
+                    placeholder="Все группы",
+                    min_values=0,
+                    required=False,
+                    options=[
+                        discord.SelectOption(
+                            label=f"#{g['id']} · {g['name']}"[:100],
+                            value=str(g["id"]),
+                            default=g["id"] == view.group_filter,
+                        )
+                        for g in groups
+                    ],
+                )
+            self.add_item(discord.ui.Label(text="Название или номер группы", component=self.group))
+        tasks = getattr(view, "section", None) == "task"
         self.state = discord.ui.Select(
             min_values=0,
             required=False,
@@ -39,12 +69,16 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
                 discord.SelectOption(label=v, value=k, default=k == view.state_filter)
                 for k, v in {
                     "draft": "В очереди"
-                    if personal and view.section == "task"
+                    if tasks
                     else "В планах / в очереди"
                     if personal and view.section != "event"
                     else "В планах",
                     "planning": "В работе",
-                    **({"blocked": "Проблема"} if personal and view.section != "event" else {}),
+                    **(
+                        {"blocked": "Проблема"}
+                        if tasks or personal and view.section != "event"
+                        else {}
+                    ),
                     "done": "Завершено",
                     "canceled": "Отменено",
                 }.items()
@@ -59,7 +93,17 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
         )
         self.add_item(discord.ui.Label(text="Сортировка", component=self.sort))
         if not personal:
-            self.assignee = discord.ui.UserSelect(min_values=0, required=False)
+            defaults = []
+            if view.assignee_filter:
+                kind = (
+                    discord.SelectDefaultValueType.role
+                    if getattr(view, "assignee_role", False)
+                    else discord.SelectDefaultValueType.user
+                )
+                defaults = [discord.SelectDefaultValue(id=view.assignee_filter, type=kind)]
+            self.assignee = discord.ui.MentionableSelect(
+                min_values=0, required=False, placeholder="Все люди и роли", default_values=defaults
+            )
             self.add_item(discord.ui.Label(text="Ответственный", component=self.assignee))
 
     async def on_submit(self, interaction):
@@ -68,16 +112,33 @@ class ListFilter(discord.ui.Modal, title="Фильтры"):
             v.check(interaction)
         else:
             require_organizer(v.bot, interaction, user_id=v.user_id)
-        raw = str(self.group).strip() if self.group is not None else ""
-        if raw and (not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) < 2**63):
-            raise UserError("Укажи ID группы числом.")
+        raw = (
+            next(iter(self.group.values), "")
+            if isinstance(self.group, discord.ui.Select)
+            else (str(self.group).strip() if self.group is not None else "")
+        )
         if self.personal and raw and not organizer(v.bot, interaction):
             raise UserError("Фильтр по группам доступен организатору.")
-        v.group_filter = int(raw) if raw else None
+        group = None
+        if raw:
+            from .ui import event_number
+
+            number = event_number(raw)
+            group = (
+                await v.bot.planner.group_by_id(number)
+                if number
+                else await v.bot.planner.group(raw)
+            )
+            if not group:
+                raise UserError("Группа не найдена. Укажи её название или номер.")
+        v.group_filter = group["id"] if group else None
+        v.group_text = group["name"] if group else ""
         v.state_filter = next(iter(self.state.values), None)
         v.sort = self.sort.values[0]
         if not self.personal:
-            v.assignee_filter = next((x.id for x in self.assignee.values), None)
+            selected = next(iter(self.assignee.values), None)
+            v.assignee_filter = getattr(selected, "id", None)
+            v.assignee_role = isinstance(selected, discord.Role)
         v.page = 0
         await replace_view(interaction, v)
 
@@ -184,6 +245,7 @@ class MyWorkspace(ResultsView):
             rows = await self.bot.db.rows(
                 f"""
                 SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,{EVENT_SIDE} AS side,
+                       {TASK_GROUP},
                        CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
@@ -200,14 +262,7 @@ class MyWorkspace(ResultsView):
             )
             for row in rows:
                 stage = task_stage(row)
-                row["display_state"] = {
-                    "todo": "draft",
-                    "doing": "planning",
-                    "done": "done",
-                    "blocked": "blocked",
-                    "completed": "done",
-                    "canceled": "canceled",
-                }[stage]
+                row["display_state"] = task_filter_stage(row)
                 row["label"] = TASK_STATE_LABELS[stage]
                 row["relation"] = "мне назначено" if row["assigned"] else "в моей работе"
                 if row["assigner"]:
@@ -216,7 +271,7 @@ class MyWorkspace(ResultsView):
             row["group_ids"] = json.loads(row["groups"]) if self.admin else []
             row["kind"] = kind
             row["short_name"] = (
-                f"ADM-{min(row['group_ids'])}-{row['id']}"
+                task_code(row)
                 if self.admin and kind == "task" and row["side"] == "ADM" and row["group_ids"]
                 else row["title"]
             )
@@ -249,6 +304,8 @@ class MyWorkspace(ResultsView):
         roles = await member_roles(self.bot, self.user_id)
         tasks = await self.records("task", roles) if self.section != "event" else []
         events = await self.records("event", roles) if self.section != "task" else []
+        if self.state_filter != "done":
+            events = [r for r in events if r["state"] != "done"]
         deadlines = sorted(
             (
                 row
@@ -273,7 +330,10 @@ class MyWorkspace(ResultsView):
             )
             self.add_records(embed, rows)
 
-        sections = [("Задачи", "📋", "task"), ("События", "🗓", "event")]
+        sections = [
+            ("Задачи", "📋", "task"),
+            ("Миты и события" if self.admin else "События", "🗓", "event"),
+        ]
         if self.admin:
             sections = [("Сводка", "🧭", "overview"), *sections, ("Дедлайны", "⏳", "due")]
         for label, emoji, section in sections:
@@ -292,7 +352,7 @@ class MyWorkspace(ResultsView):
 
             async def open_filter(interaction):
                 self.check(interaction)
-                await interaction.response.send_modal(ListFilter(self, personal=True))
+                await open_filters(interaction, self, personal=True)
 
             action(self, "Фильтры", "🔎", 1, open_filter)
         if self.admin:

@@ -58,14 +58,15 @@ UPCOMING = {
                state='live' AS started,
                e.reminder_offsets AS event_offsets
         FROM events e
-        WHERE archived=0 AND discord_id IS NULL AND state IN ('draft','planning','ready','live')
+        WHERE archived=0 AND project=0 AND discord_id IS NULL
+          AND state IN ('draft','planning','ready','live')
           AND starts>? AND starts<=?
     """,
     "event_deadline": f"""
         SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,e.discord_id AS native_id,
                title,deadline AS due
         FROM events e
-        WHERE archived=0 AND state NOT IN ('done','canceled')
+        WHERE archived=0 AND project=0 AND state NOT IN ('done','canceled')
           AND deadline>? AND deadline<=?
     """,
     "task_deadline": f"""

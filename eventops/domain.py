@@ -65,12 +65,33 @@ e.*, {EVENT_SIDE} AS side,
 EVENT_ORDER = (
     "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
 )
-TASK_FIELDS = """
-t.*, (SELECT min(group_id) FROM event_groups WHERE event_id=t.event_id) AS group_no,
+TASK_GROUP = """(SELECT min(group_id) FROM event_groups WHERE event_id=t.event_id) AS group_no,
+(SELECT g.name FROM event_groups eg JOIN groups g ON g.id=eg.group_id
+ WHERE eg.event_id=t.event_id ORDER BY eg.group_id LIMIT 1) AS group_name"""
+TASK_FIELDS = f"""
+t.*, {TASK_GROUP},
 (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
 (SELECT json_group_object(user_id,assigned_by) FROM task_assignees WHERE task_id=t.id)
  AS assignments
 """
+
+
+ENTRY_NAMES = {"meet": "мит", "project": "проект", "event": "событие"}
+ENTRY_GENITIVE = {"meet": "мита", "project": "проекта", "event": "события"}
+
+
+def task_code(task, side="ADM"):
+    letters = "".join(c for c in (task["group_name"] or "").upper() if c.isalpha())[:3]
+    return f"{side}-{task['group_no']}{letters}-{task['id']}"
+
+
+def entry_kind(event):
+    return "project" if event["project"] else "meet" if event["side"] == "ADM" else "event"
+
+
+def task_filter_stage(task):
+    stage = task_stage(task)
+    return {"todo": "draft", "doing": "planning", "completed": "done"}.get(stage, stage)
 
 
 class UserError(Exception):
@@ -470,7 +491,7 @@ class Planner:
             elif group:
                 entry = await fetch_one(
                     conn,
-                    "SELECT id,name FROM groups WHERE name_key=? AND archived=0",
+                    "SELECT id,name,side FROM groups WHERE name_key=? AND archived=0",
                     (group_key(group),),
                 )
             else:
@@ -642,7 +663,7 @@ class Planner:
 
     async def group(self, name):
         row = await self.db.one(
-            "SELECT id,name FROM groups WHERE name_key=? AND archived=0", (group_key(name),)
+            "SELECT id,name,side FROM groups WHERE name_key=? AND archived=0", (group_key(name),)
         )
         if row is None:
             raise UserError("Группа не найдена. Список доступен через /с группа показать.")
@@ -816,11 +837,14 @@ class Planner:
                 await conn.execute("DELETE FROM interests WHERE event_id=?", (event["discord_id"],))
             await audit(conn, event_id, actor, "event.cancel", {"title": event["title"]})
 
-    async def list_events(self, starts, ends, *, private, group=None):
+    async def list_events(self, starts, ends, *, private, group=None, completed=None):
         sql = (
             f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 AND starts<? "
             "AND (ends>? OR (open_end=1 AND state='live'))"
         )
+        sql += " AND project=0"
+        if completed is not None:
+            sql += " AND state='done'" if completed else " AND state!='done'"
         args = [ends, starts]
         if not private:
             sql += f" AND {EVENT_SIDE}='MEM' AND state IN ('planning','ready','live')"
@@ -1306,8 +1330,7 @@ class Planner:
 
     async def task_neighbors(self, task):
         return await self.db.rows(
-            """SELECT t.id,(SELECT min(group_id) FROM event_groups
-                WHERE event_id=t.event_id) AS group_no,
+            f"""SELECT t.id,{TASK_GROUP},
             CASE WHEN t.id=:parent THEN 'Родительская' WHEN t.parent_id=:id THEN 'Подзадача'
             WHEN t.id=:dep THEN 'Блокирует эту' WHEN t.depends_on=:id THEN 'Зависит от этой'
             ELSE 'Относится к' END AS relation FROM tasks t JOIN events e ON e.id=t.event_id
@@ -1318,16 +1341,18 @@ class Planner:
             {"id": task["id"], "dep": task["depends_on"], "parent": task["parent_id"]},
         )
 
-    async def assigned_tasks(self, user_id, *, roles=(), limit=-1):
+    async def assigned_tasks(self, user_id=None, *, roles=(), limit=-1):
         return await self.db.rows(
             f"""SELECT t.*,e.title AS event_title,a.assigned_by,{EVENT_SIDE} AS side,
-                (SELECT min(group_id) FROM event_groups WHERE event_id=t.event_id) AS group_no
+                {TASK_GROUP},e.starts,
+                (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
+                (SELECT json_group_array(group_id) FROM event_groups WHERE event_id=e.id) AS groups
                 FROM tasks t JOIN events e ON e.id=t.event_id LEFT JOIN task_assignees a
                 ON a.task_id=t.id AND a.user_id=? WHERE t.archived=0 AND e.archived=0 AND
-                (a.user_id IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(t.role_ids)
+                (? IS NULL OR a.user_id IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(t.role_ids)
                 WHERE value IN (SELECT value FROM json_each(?))))
                 ORDER BY t.state='done',t.deadline IS NULL,t.deadline,t.id LIMIT ?""",
-            (user_id, json.dumps(list(roles)), limit),
+            (user_id, user_id, json.dumps(list(roles)), limit),
         )
 
     async def sync_native(self, native, *, actor=None, notify=True):

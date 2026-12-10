@@ -26,6 +26,7 @@ from .ui import (
     ResultsView,
     TaskSettings,
     add_back_button,
+    display_people,
     error_reply,
     escaped,
     event_number,
@@ -33,9 +34,7 @@ from .ui import (
     organizer,
     parse_deadline,
     parse_event_datetime,
-    replace_view,
     require_organizer,
-    selected_people,
     send_event_list,
     send_month,
     send_tasks,
@@ -139,12 +138,12 @@ def install_commands(bot):
         )
         await saved(interaction, f"Событие #{событие} перенесено в **{escaped(target['name'])}**.")
 
-    @task.command(name="список", description="Задачи участника или мои")
+    @task.command(name="список", description="Список задач")
     async def personal_tasks(
         interaction: discord.Interaction, участник: discord.Member | None = None
     ):
         await privileged(bot, interaction)
-        view = AssignedView(bot, interaction.user.id, (участник or interaction.user).id)
+        view = AssignedView(bot, interaction.user.id, участник.id if участник else None)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @task.command(name="открыть", description="Карточка задачи")
@@ -182,6 +181,9 @@ def install_commands(bot):
                 "Для начала нужны и дата, и время. Если нужен только срок, укажи дедлайн."
             )
         start = parse_event_datetime(f"{day} {clock}", tz)
+        group_entry = await bot.planner.group(группа)
+        if group_entry["side"] != "MEM":
+            raise UserError("Для группы ADM открой /с миты или /с проекты.")
         eid = await bot.planner.create_event(
             название,
             start,
@@ -205,9 +207,14 @@ def install_commands(bot):
         if not organizer(bot, interaction):
             return []
         key = group_key(current)
-        rows = await bot.planner.groups()
-        names = [row["name"] for row in rows if key in group_key(row["name"])]
-        return [app_commands.Choice(name=name[:100], value=name[:100]) for name in names[:25]]
+        rows = await bot.planner.groups(
+            side="MEM" if getattr(interaction, "command", None) is add_event else None
+        )
+        return [
+            app_commands.Choice(name=f"#{row['id']} · {row['name']}"[:100], value=row["name"])
+            for row in rows
+            if key in group_key(row["name"]) or str(row["id"]) == current.strip().lstrip("#")
+        ][:25]
 
     @event.command(name="анонсировать", description="Опубликовать в Discord")
     @app_commands.describe(
@@ -299,10 +306,16 @@ def install_commands(bot):
         mention = f"с упоминанием <@&{role_id}>" if role_id else "без упоминания"
         await saved(interaction, f"Пост-анонс в <#{channel_id}> {mention}.")
 
+    async def require_mem_event(eid):
+        row = await bot.planner.event(eid)
+        if not row or row["side"] != "MEM":
+            raise UserError("Нужно событие MEM. Для мита или проекта открой его карточку.")
+
     @event.command(name="удалить", description="В архив до публикации")
     async def delete_event(interaction: discord.Interaction, событие: int, подтвердить: bool):
         await privileged(bot, interaction)
         confirmation_required(подтвердить)
+        await require_mem_event(событие)
         await bot.planner.archive_event(событие, interaction.user.id, unpublished_only=True)
         await saved(interaction, f"Событие #{событие} в архиве.")
 
@@ -310,6 +323,7 @@ def install_commands(bot):
     async def cancel_event(interaction: discord.Interaction, событие: int, подтвердить: bool):
         await privileged(bot, interaction)
         confirmation_required(подтвердить)
+        await require_mem_event(событие)
         await bot.roles.cancel_event(событие, interaction.user.id)
         await saved(interaction, "Событие отменено.")
 
@@ -322,28 +336,35 @@ def install_commands(bot):
             await send_event_list(bot, interaction)
             return
         event_id = event_number(query)
-        if event_id is not None and await bot.planner.event(event_id):
+        entry = await bot.planner.event(event_id) if event_id is not None else None
+        if entry and entry["side"] == "MEM":
             await send_tasks(bot, interaction, event_id)
             return
-        matches = await matching_events(bot, query)
+        matches = await matching_events(bot, query, kind="event")
         exact = [row for row in matches if row["title"].casefold() == query.casefold()]
         if len(exact or matches) == 1:
             await send_tasks(bot, interaction, (exact or matches)[0]["id"])
         else:
             await send_event_list(bot, interaction, query)
 
-    @open_event.autocomplete("событие")
-    async def suggest_event(interaction: discord.Interaction, current: str):
-        if not organizer(bot, interaction):
-            return []
-        rows = await matching_events(bot, current)
-        return [
-            app_commands.Choice(name=f"#{row['id']} · {row['title']}"[:100], value=f"#{row['id']}")
-            for row in rows[:25]
-        ]
+    def entry_suggestions(kind):
+        async def suggest(interaction: discord.Interaction, current: str):
+            if not organizer(bot, interaction):
+                return []
+            rows = await matching_events(bot, current, kind=kind)
+            return [
+                app_commands.Choice(name=f"#{r['id']} · {r['title']}"[:100], value=f"#{r['id']}")
+                for r in rows[:25]
+            ]
+
+        return suggest
+
+    open_event.autocomplete("событие")(entry_suggestions("event"))
 
     @task.command(name="добавить", description="Создать задачу")
+    @app_commands.rename(событие="родительская_карточка")
     @app_commands.describe(
+        событие="Номер проекта, мита или события",
         родитель="Номер родительской задачи",
         зависит_от="Номер задачи-предшественницы",
         описание="Подробности или готовый результат",
@@ -385,7 +406,8 @@ def install_commands(bot):
         await bot.planner.remove_task(задача, interaction.user.id)
         await saved(interaction, f"Задача #{задача} в архиве.")
 
-    @app_commands.describe(задача="Номер для фильтра по задаче")
+    @app_commands.rename(событие="карточка")
+    @app_commands.describe(событие="Номер проекта, мита или события", задача="Номер задачи")
     async def show_log(interaction: discord.Interaction, событие: int, задача: int | None = None):
         await privileged(bot, interaction)
         if задача is not None and not await bot.db.one(
@@ -521,10 +543,25 @@ def install_commands(bot):
 
     org.command(name="события", description="Список событий")(event_list.callback)
     org.command(name="группы", description="Открыть группы событий")(show_group.callback)
-    org.command(name="задачи", description="Задачи по ответственному")(personal_tasks.callback)
+    org.command(name="задачи", description="Список задач")(personal_tasks.callback)
+
+    @org.command(name="миты", description="Миты ADM")
+    async def meets(interaction: discord.Interaction, поиск: str | None = None):
+        await privileged(bot, interaction)
+        await send_event_list(bot, interaction, поиск or "", kind="meet")
+
+    meets.autocomplete("поиск")(entry_suggestions("meet"))
+
+    @org.command(name="проекты", description="Проекты ADM")
+    async def projects(interaction: discord.Interaction, поиск: str | None = None):
+        await privileged(bot, interaction)
+        await send_event_list(bot, interaction, поиск or "", kind="project")
+
+    projects.autocomplete("поиск")(entry_suggestions("project"))
+
     org.command(name="календарь", description="Календарь команды")(show)
 
-    org.command(name="журнал", description="История события или задачи")(show_log)
+    service.command(name="журнал", description="История записи")(show_log)
 
     @org.command(name="помощь", description="Справка организатора и участника")
     async def org_help(interaction: discord.Interaction):
@@ -618,23 +655,43 @@ def install_commands(bot):
 
 
 class AssignedView(ResultsView):
-    def __init__(self, bot, user_id, owner_id, *, return_to=None):
+    section = "task"
+
+    def __init__(self, bot, user_id, owner_id=None, *, return_to=None):
         super().__init__(bot, user_id)
-        self.owner_id = owner_id
+        self.assignee_filter = owner_id
+        self.assignee_role = False
+        self.state_filter = self.group_filter = None
+        self.sort = "due"
         self.return_to = return_to
 
     async def render(self):
-        from .domain import member_roles
+        import json
 
-        rows = await self.bot.planner.assigned_tasks(
-            self.owner_id, roles=await member_roles(self.bot, self.owner_id)
-        )
+        from .domain import member_roles, role_ids, task_code, task_filter_stage
+        from .workspace import filter_rows, open_filters
+
+        user = self.assignee_filter if not self.assignee_role else None
+        roles = await member_roles(self.bot, user) if user else ()
+        rows = await self.bot.planner.assigned_tasks(user, roles=roles)
+        if self.assignee_role:
+            rows = [r for r in rows if self.assignee_filter in role_ids(r)]
+        for row in rows:
+            row["group_ids"] = json.loads(row["groups"])
+            row["display_state"] = task_filter_stage(row)
+        rows = filter_rows(rows, self)
         total = max(1, (len(rows) + 7) // 8)
         self.page = max(0, min(self.page, total - 1))
         shown = rows[self.page * 8 : (self.page + 1) * 8]
         tz = self.bot.config.timezone
         embed = discord.Embed(
-            title="Назначенные задачи", description=f"<@{self.owner_id}>", color=0xA878FF
+            title="Задачи",
+            description=(
+                f"<@{'&' if self.assignee_role else ''}{self.assignee_filter}>"
+                if self.assignee_filter
+                else "Все ответственные"
+            ),
+            color=0xA878FF,
         )
         for task in shown:
             deadline = stamp(task["deadline"], tz) if task["deadline"] is not None else "не задан"
@@ -643,19 +700,23 @@ class AssignedView(ResultsView):
             )
             embed.add_field(
                 name=(
-                    f"ADM-{task['group_no']}-{task['id']}"
+                    task_code(task)
                     if task["side"] == "ADM"
                     else f"{TASK_STATES[task_stage(task)]} {task['title']}"
                 ),
                 value=(
                     f"{TASK_STATE_LABELS[task_stage(task)]} · "
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"
-                    f"Кто назначил · {assigner}"
+                    + (
+                        f"Кто назначил · {assigner}"
+                        if user
+                        else f"Ответственные · {display_people(task, limit=5)}"
+                    )
                 ),
                 inline=False,
             )
         if not shown:
-            embed.description += "\nНазначенных задач пока нет."
+            embed.description += "\nПо выбранным условиям задач нет."
         embed.set_footer(text=f"{self.page + 1}/{total} · задач {len(rows)}")
         self.clear_items()
         if shown:
@@ -664,11 +725,7 @@ class AssignedView(ResultsView):
                 row=0,
                 options=[
                     discord.SelectOption(
-                        label=(
-                            f"ADM-{t['group_no']}-{t['id']}"
-                            if t["side"] == "ADM"
-                            else t["title"][:100]
-                        ),
+                        label=(task_code(t) if t["side"] == "ADM" else t["title"][:100]),
                         value=str(t["id"]),
                         description=t["event_title"][:100],
                     )
@@ -685,17 +742,15 @@ class AssignedView(ResultsView):
 
             picker.callback = choose
             self.add_item(picker)
+        filters = discord.ui.Button(label="Фильтры", row=2)
+
+        async def change_filters(i):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            await open_filters(i, self)
+
+        filters.callback = change_filters
+        self.add_item(filters)
         if self.return_to is not None:
-            person = discord.ui.UserSelect(placeholder="Выбрать ответственного", row=2)
-
-            async def select_person(interaction):
-                require_organizer(self.bot, interaction, user_id=self.user_id)
-                (self.owner_id,) = selected_people(interaction, person.values)
-                self.page = 0
-                await replace_view(interaction, self)
-
-            person.callback = select_person
-            self.add_item(person)
             add_back_button(self, self.return_to, label="К панели", row=1)
         self.page_controls(total)
         return embed

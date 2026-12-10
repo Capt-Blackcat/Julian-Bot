@@ -723,7 +723,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await groups.get_command("показать").callback(interaction)
     menu = interaction.followup.send.await_args.kwargs["view"]
     assert isinstance(menu, GroupsView) and interaction.followup.send.await_args.kwargs["ephemeral"]
-    assert {"Дискорд", "Ивент"} <= {option.label for option in menu.children[0].options}
+    assert {"#2 · Дискорд", "#1 · Ивент"} <= {option.label for option in menu.children[0].options}
 
     parent = await planner.add_task(eid, "Основная задача", 42, None, None, 42)
     child = await planner.add_task(eid, "Первая подзадача", 42, parent, None, 42)
@@ -950,7 +950,11 @@ async def test_card_completes_internal_work_and_member_attendance(task_ui, plann
 
     async def transition(view, stage):
         await view.render()
-        menu = next(c for c in view.children if getattr(c, "placeholder", None) == "Статус события")
+        menu = next(
+            c
+            for c in view.children
+            if getattr(c, "placeholder", None) in ("Статус мита", "Статус события")
+        )
         menu._values = [stage]
         await menu.callback(i)
 

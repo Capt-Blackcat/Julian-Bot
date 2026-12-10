@@ -12,9 +12,25 @@ from discord import app_commands
 
 from .access import organizer, require_home, staff, staff_channel, verified_member
 from .bot_feedback import dm_text, interaction_text
-from .domain import UserError, assigned_member, audience_ids, group_key, record_change
+from .domain import (
+    ENTRY_NAMES,
+    UserError,
+    assigned_member,
+    audience_ids,
+    entry_kind,
+    group_key,
+    record_change,
+)
 from .notifications import destination
-from .ui import SafeView, error_reply, escaped, matching_events, require_organizer, selected_channel
+from .ui import (
+    SafeView,
+    error_reply,
+    escaped,
+    event_number,
+    matching_events,
+    require_organizer,
+    selected_channel,
+)
 
 log = logging.getLogger(__name__)
 
@@ -451,9 +467,10 @@ def install_delivery(bot, org):
         )
 
     @org.command(name="рассылка", description="Текст или сводка в ЛС")
+    @app_commands.rename(событие="карточка")
     @app_commands.describe(
         текст="Текст сообщения",
-        событие="Событие для сводки",
+        событие="Событие, мит или проект",
         группа="Группа для сводки",
         задачи_участника="Чьи задачи включить",
         участник="Получатель ЛС",
@@ -536,7 +553,9 @@ def install_delivery(bot, org):
             raise UserError("Кому отправить сводку? Выбери участника или роль.")
         guild = interaction.guild
         if source == "event":
-            matches = await matching_events(bot, str(pk))
+            matches = await matching_events(
+                bot, str(pk), include_done=event_number(str(pk).strip()) is not None
+            )
             exact = [e for e in matches if str(e["id"]) == str(pk).strip().lstrip("#")]
             if not exact:
                 exact = [e for e in matches if e["title"].casefold() == str(pk).strip().casefold()]
@@ -599,9 +618,9 @@ def install_delivery(bot, org):
             return []
         rows = await bot.planner.groups()
         return [
-            app_commands.Choice(name=r["name"], value=r["name"])
+            app_commands.Choice(name=f"#{r['id']} · {r['name']}"[:100], value=r["name"])
             for r in rows
-            if group_key(current) in group_key(r["name"])
+            if group_key(current) in group_key(r["name"]) or event_number(current) == r["id"]
         ][:25]
 
     @broadcast.autocomplete("событие")
@@ -609,6 +628,9 @@ def install_delivery(bot, org):
         if not organizer(bot, interaction):
             return []
         return [
-            app_commands.Choice(name=f"#{r['id']} · {r['title']}"[:100], value=str(r["id"]))
+            app_commands.Choice(
+                name=f"{ENTRY_NAMES[entry_kind(r)].capitalize()} #{r['id']} · {r['title']}"[:100],
+                value=str(r["id"]),
+            )
             for r in (await matching_events(bot, current))[:25]
         ]

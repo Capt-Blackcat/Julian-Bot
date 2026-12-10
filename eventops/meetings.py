@@ -560,5 +560,5 @@ async def meeting_card(card, event):
     if card.return_to:
         add_back_button(card, card.return_to, label="Назад", row=2)
     else:
-        add_all_events_button(card, row=2)
+        add_all_events_button(card, row=2, kind="meet")
     return embed
