@@ -9,7 +9,7 @@ import discord
 
 from .access import staff, staff_channel, verified_member
 from .bot_feedback import dm_text
-from .domain import EVENT_SIDE, UserError, assignee_ids, fetch_one, record_change
+from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, fetch_one, record_change
 from .reminder_intervals import normalize_offsets, parse_offsets
 
 
@@ -53,6 +53,7 @@ UPCOMING = {
     """,
     "internal": f"""
         SELECT {EVENT_SIDE} AS side,id AS event_id,id AS subject_id,e.discord_id AS native_id,
+               EXISTS (SELECT 1 FROM meeting_sessions WHERE event_id=e.id) AS invited,
                title,starts AS due,CASE WHEN open_end=0 THEN ends END AS end_time,
                state='live' AS started,
                e.reminder_offsets AS event_offsets
@@ -69,6 +70,7 @@ UPCOMING = {
     """,
     "task_deadline": f"""
         SELECT {EVENT_SIDE} AS side,t.id AS subject_id,t.title,t.deadline AS due,t.creator_id,
+               t.role_ids,
                CASE t.reminder_mode WHEN 'custom' THEN t.reminder_config
                  WHEN 'group' THEN (SELECT g.task_reminders FROM groups g JOIN event_groups m
                                     ON m.group_id=g.id WHERE m.event_id=e.id AND
@@ -461,7 +463,9 @@ class Notifier:
             for post in posts:
                 await self.post_announcement(post["native_id"], now=now)
         from .adm_notices import route_event, run_due
+        from .meetings import refresh_invitations
 
+        await refresh_invitations(self.db, guild)
         await run_due(self.db, guild, now)
         fallback = await self.db.one("SELECT channel_id FROM announcement_defaults WHERE id=1")
         group_max = {
@@ -484,6 +488,7 @@ class Notifier:
             settings = await self.settings(kind)
             has_groups = kind in group_max
             horizon = max(
+                15 if kind == "internal" else 0,
                 max(settings["offsets"], default=0),
                 group_max.get(kind, 0),
                 event_max["minutes"] if kind in ("discord", "internal") else 0,
@@ -525,6 +530,8 @@ class Notifier:
                             else settings["offsets"]
                         )
                     )
+                    if row.get("invited") and custom is None and not rules and not offsets:
+                        offsets = [15]
                     times = due_offsets(offsets, row["due"], now)
                     if times:
                         try:
@@ -561,7 +568,7 @@ class Notifier:
                     users = active.get("users", []) or (
                         [active["user_id"]] if active.get("user_id") else []
                     )
-                    for uid in set(users) & set(assignee_ids(row)):
+                    for uid in set(users) & set(audience_ids(guild, row)):
                         await self.send_reminder(
                             guild,
                             kind,
@@ -659,7 +666,7 @@ class Notifier:
         )
         user_ids = {settings["user_id"]} if settings["user_id"] else set()
         if kind == "task_deadline" and not role_id and not user_ids:
-            user_ids.update(assignee_ids(row))
+            user_ids.update(audience_ids(guild, row))
             if row["creator_id"]:
                 user_ids.add(row["creator_id"])
 
@@ -682,7 +689,7 @@ class Notifier:
                     if (
                         not task
                         or not member
-                        or member.id not in assignee_ids(task)
+                        or not assigned_member(task, member)
                         or task["deadline"] != row["due"]
                         or task["state"] == "done"
                     ):

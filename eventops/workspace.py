@@ -125,8 +125,21 @@ class MyWorkspace(ResultsView):
             return False
         return True
 
-    async def records(self, kind):
-        params = {"uid": self.user_id, "admin": self.admin}
+    async def records(self, kind, roles=None):
+        from .domain import member_roles
+
+        params = {
+            "uid": self.user_id,
+            "admin": self.admin,
+            "roles": json.dumps(
+                await member_roles(self.bot, self.user_id) if roles is None else roles
+            ),
+        }
+        task_role = (
+            "EXISTS (SELECT 1 FROM json_each(t.role_ids) WHERE value IN "
+            "(SELECT value FROM json_each(:roles)))"
+        )
+        event_role = task_role.replace("t.role_ids", "e.role_ids")
         membership = (
             "(SELECT json_group_array(m.group_id) FROM event_groups m WHERE m.event_id=e.id)"
         )
@@ -137,7 +150,8 @@ class MyWorkspace(ResultsView):
                     SELECT e.id,e.title,e.state,e.deadline,e.starts,{membership} AS groups,
                         (e.creator_id=:uid AND :admin) AS created,
                         EXISTS (SELECT 1 FROM event_assignees
-                            WHERE event_id=e.id AND user_id=:uid) AS assigned,
+                            WHERE event_id=e.id AND user_id=:uid) OR {event_role}
+                            OR e.lead_id=:uid AS assigned,
                         (EXISTS (SELECT 1 FROM interests
                                  WHERE event_id=e.discord_id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
@@ -145,7 +159,8 @@ class MyWorkspace(ResultsView):
                                     WHERE event_id=e.id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM contribution_grants
                                     WHERE event_id=e.id AND user_id=:uid)) AS participating
-                    FROM events e WHERE e.archived=0 AND (:admin OR ({EVENT_SIDE}='MEM' AND
+                    FROM events e WHERE e.archived=0 AND e.project=0
+                    AND (:admin OR ({EVENT_SIDE}='MEM' AND
                         (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
                             WHERE event_id=e.id AND user_id=:uid AND status='present'))))
                 )
@@ -168,16 +183,16 @@ class MyWorkspace(ResultsView):
         else:
             rows = await self.bot.db.rows(
                 f"""
-                SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,
+                SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,{EVENT_SIDE} AS side,
                        CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
                         WHERE task_id=t.id AND user_id=:uid) AS assigner,
                        EXISTS (SELECT 1 FROM task_assignees
-                        WHERE task_id=t.id AND user_id=:uid) AS assigned
+                        WHERE task_id=t.id AND user_id=:uid) OR {task_role} AS assigned
                 FROM tasks t JOIN events e ON e.id=t.event_id
                 WHERE t.archived=0 AND e.archived=0 AND (
-                    (:admin AND t.creator_id=:uid) OR EXISTS (
+                    (:admin AND t.creator_id=:uid) OR {task_role} OR EXISTS (
                         SELECT 1 FROM task_assignees a WHERE a.task_id=t.id
                         AND (a.user_id=:uid OR (:admin AND a.assigned_by=:uid))))
                 """,
@@ -200,6 +215,11 @@ class MyWorkspace(ResultsView):
         for row in rows:
             row["group_ids"] = json.loads(row["groups"]) if self.admin else []
             row["kind"] = kind
+            row["short_name"] = (
+                f"ADM-{min(row['group_ids'])}-{row['id']}"
+                if self.admin and kind == "task" and row["side"] == "ADM" and row["group_ids"]
+                else row["title"]
+            )
         return rows
 
     def summary(self, embed, tasks, events, deadlines):
@@ -213,7 +233,7 @@ class MyWorkspace(ResultsView):
             for row in rows[:3]:
                 due = row["deadline"] or row["starts"]
                 when = f" · <t:{due}:d>" if due else ""
-                lines.append(f"**{escaped(row['title'])[:135]}**{when}")
+                lines.append(f"**{escaped(row['short_name'])[:135]}**{when}")
             embed.add_field(name=label, value="\n".join(lines) or "Пока нет", inline=False)
 
     async def render(self):
@@ -224,8 +244,11 @@ class MyWorkspace(ResultsView):
             title="🧭 Моя работа" if self.admin else "📋 Мои задачи и события",
             color=0xA878FF if self.admin else 0x4DB6AC,
         )
-        tasks = await self.records("task") if self.section != "event" else []
-        events = await self.records("event") if self.section != "task" else []
+        from .domain import member_roles
+
+        roles = await member_roles(self.bot, self.user_id)
+        tasks = await self.records("task", roles) if self.section != "event" else []
+        events = await self.records("event", roles) if self.section != "task" else []
         deadlines = sorted(
             (
                 row
@@ -292,7 +315,9 @@ class MyWorkspace(ResultsView):
             due = row["deadline"] or row["starts"]
             when = f" · <t:{due}:f>" if due else ""
             embed.add_field(
-                name=f"#{row['id']} · {escaped(row['title'])}"[:256],
+                name=escaped(row["short_name"])
+                if row["short_name"] != row["title"]
+                else f"#{row['id']} · {escaped(row['title'])}"[:256],
                 value=f"{row['label']}{when} · {row['relation']}",
                 inline=False,
             )
@@ -304,7 +329,7 @@ class MyWorkspace(ResultsView):
                 row=0,
                 options=[
                     discord.SelectOption(
-                        label=f"#{r['id']} {r['title']}"[:100], value=f"{r['kind']}:{r['id']}"
+                        label=r["short_name"][:100], value=f"{r['kind']}:{r['id']}"
                     )
                     for r in shown
                 ],

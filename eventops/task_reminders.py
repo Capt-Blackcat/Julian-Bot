@@ -9,7 +9,7 @@ from .notifications import REMINDER_OFFSETS, destination
 from .ui import error_reply, require_organizer
 
 
-async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=None):
+async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=None, guild=None):
     if mode not in ("off", "custom", "group") or not (task_id or group_id):
         raise UserError("Выбери режим и объект.")
     if mode == "custom":
@@ -49,6 +49,10 @@ async def save_schedule(db, actor, mode, *, task_id=None, group_id=None, config=
                         "SELECT user_id FROM task_assignees WHERE task_id=?", (task_id,)
                     )
                 }
+                from .domain import audience_ids
+
+                if guild:
+                    assignees.update(audience_ids(guild, task | {"assignees": None}))
                 if not set(config["users"]) <= assignees:
                     raise UserError("Для личного напоминания выбери назначенных участников.")
             await conn.execute(
@@ -156,6 +160,7 @@ class ReminderForm(discord.ui.Modal, title="Напоминания о задач
             self.user_id,
             mode,
             task_id=self.task_id,
+            guild=interaction.guild,
             group_id=group,
             config={
                 "offsets": [int(v) for v in self.offset.values],
@@ -249,6 +254,7 @@ class ReminderDM(discord.ui.Modal, title="Напоминания о задаче
             card.user_id,
             mode,
             task_id=task["id"],
+            guild=card.bot.get_guild(card.guild_id),
             group_id=int(group) if group else None,
             config=config,
         )

@@ -9,7 +9,7 @@ import discord
 from .access import staff, staff_channel
 from .bot_feedback import dm_text
 from .deliveries import store_delivery
-from .domain import EVENT_SIDE, UserError, assignee_ids, audit, fetch_one
+from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, audit, fetch_one
 from .notifications import destination, event_notice, mention_content
 from .ui import SafeView, error_reply, escaped, require_organizer
 
@@ -43,7 +43,7 @@ async def subject_row(conn, kind, subject):
     extra = "AND t.archived=0 AND t.state!='done'" if task else ""
     return await fetch_one(
         conn,
-        f"""SELECT e.id AS event_id,{source}.title,e.starts,{source}.deadline,
+        f"""SELECT e.id AS event_id,{source}.title,e.starts,{source}.deadline,{source}.role_ids,
             (SELECT group_concat(user_id) FROM {kind}_assignees
              WHERE {kind}_id={source}.id) AS assignees
             FROM events e {join} WHERE {source}.id=? AND e.archived=0
@@ -59,7 +59,7 @@ def recipients(guild, rule, item):
         if not role or rid == guild.id:
             raise UserError("Выбери существующую роль, кроме @everyone.")
         return sorted({m.id for m in role.members if not m.bot})
-    return assignee_ids(item)
+    return audience_ids(guild, item)
 
 
 def validate_channel(bot, guild, actor, rule):
@@ -179,6 +179,10 @@ async def route_event(db, guild, row, kind, minutes):
             "SELECT * FROM adm_notices WHERE kind='event' AND subject_id=?",
             (row["event_id"],),
         )
+        from .meetings import route_reminder
+
+        if kind == "internal" and await route_reminder(conn, guild, row["event_id"], minutes):
+            return True
         if not rule:
             return False
         key = f"auto-adm:{kind}:{row['event_id']}:{row['due']}:{minutes}"
@@ -206,7 +210,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
         if member:
             if rule["role_id"] and not any(r.id == rule["role_id"] for r in member.roles):
                 return None
-            if not rule["role_id"] and member.id not in assignee_ids(item):
+            if not rule["role_id"] and not assigned_member(item, member):
                 return None
             if not task and await fetch_one(
                 conn,
@@ -238,7 +242,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
     if channel:
         users = []
         if not role:
-            for uid in assignee_ids(item):
+            for uid in audience_ids(guild, item):
                 person = guild.get_member(uid)
                 if person and not person.bot and channel.permissions_for(person).view_channel:
                     users.append(person)
@@ -252,7 +256,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
         from .community_ui import entry_view
 
         opts["view"] = entry_view(subject, ("mute_reminders", "Отключить напоминания"))
-    elif is_staff or member.id in assignee_ids(item):
+    elif is_staff or assigned_member(item, member):
         from .task_dm import task_link
 
         opts["view"] = await task_link(bot, subject, member.id)

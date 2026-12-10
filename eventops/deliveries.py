@@ -12,7 +12,7 @@ from discord import app_commands
 
 from .access import organizer, require_home, staff, staff_channel, verified_member
 from .bot_feedback import dm_text, interaction_text
-from .domain import UserError, assignee_ids, group_key, record_change
+from .domain import UserError, assigned_member, audience_ids, group_key, record_change
 from .notifications import destination
 from .ui import SafeView, error_reply, escaped, matching_events, require_organizer, selected_channel
 
@@ -98,6 +98,10 @@ async def delivery_body(bot, guild, row):
     source = data["source"]
     view = None
     summary = None
+    if source == "meeting":
+        from .meetings import delivery
+
+        return await delivery(bot, guild, data, member, channel)
     if source == "adm_notice":
         from .adm_notices import delivery
 
@@ -106,7 +110,7 @@ async def delivery_body(bot, guild, row):
         body = data["text"]
     elif source == "task":
         task = await bot.planner.task(data["id"])
-        if not task or (member and member.id not in assignee_ids(task)):
+        if not task or (member and not assigned_member(task, member)):
             return None
         if (
             channel
@@ -159,7 +163,11 @@ async def delivery_body(bot, guild, row):
         user_id = data["id"]
         if not is_staff and row["target"] != user_id:
             return None
-        rows = await bot.planner.assigned_tasks(user_id, limit=251)
+        from .domain import member_roles
+
+        rows = await bot.planner.assigned_tasks(
+            user_id, roles=await member_roles(bot, user_id), limit=251
+        )
         if not rows:
             return None
         body = "Назначенные задачи\n" + "\n".join(
@@ -314,7 +322,7 @@ class TaskNotice(discord.ui.Modal, title="Уведомить о задаче"):
         task = await card.load_task()
         data = {"source": "task", "id": task["id"]}
         users = sorted({user.id for user in self.recipients.values})
-        if set(users) - set(assignee_ids(task)):
+        if set(users) - set(audience_ids(interaction.guild, task)):
             raise UserError("ЛС можно отправить только текущим ответственным.")
         targets = [("dm", user, data) for user in users]
         chan = selected_channel(self.channel)
@@ -368,7 +376,7 @@ class TaskNoticeDM(discord.ui.Modal, title="Уведомить о задаче")
         ):
             raise UserError("Укажи действительные ID и не больше 25 участников.")
         ids = sorted(set(map(int, users)))
-        if not set(ids) <= set(assignee_ids(task)):
+        if not set(ids) <= set(audience_ids(card.bot.get_guild(card.guild_id), task)):
             raise UserError("ЛС можно отправить только текущим ответственным.")
         data = {"source": "task", "id": task["id"]}
         targets = [("dm", uid, data) for uid in ids]
