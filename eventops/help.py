@@ -1,9 +1,11 @@
 import discord
 
 from .access import can_setup, require_setup
+from .domain import UserError
 from .navigation import NavigationSearch, matches_intent
+from .select_search import SearchableSelect
 from .timezones import EXAMPLES
-from .ui import SafeView, organizer
+from .ui import SafeView, error_reply, organizer
 
 FACTION_COMMANDS = (
     ("фракция мои", "Открыть фракции, создать новую или ответить на приглашение."),
@@ -60,7 +62,7 @@ HELP_SECTIONS = (
             (
                 "с группа показать",
                 "Выбери группу, открой событие, мит или проект, затем "
-                "задачу. Кнопка **Раскрыть подзадачи** открывает следующий уровень.",
+                "задачу. Кнопка **Раскрыть** открывает подзадачи.",
             ),
             (
                 "с группа добавить",
@@ -124,7 +126,7 @@ HELP_SECTIONS = (
         "Каналы анонсов и отзывов собраны в /с джул → Каналы. "
         "Для напоминаний конкретной группы открой /с джул → Напоминания. "
         "В ADM настрой период через «Роль и повторы» в мите "
-        "или «Периодические напоминания» в задаче.",
+        "или «Периодические напоминания» в задаче и в действиях проекта.",
         (
             (
                 "с пост",
@@ -140,6 +142,7 @@ HELP_SECTIONS = (
                 "Задаёт общие правила сервера. Для отдельной группы используй /с джул.",
             ),
             ("с напоминания показать", "Показывает общие правила сервера."),
+            ("с очередь", "Очередь отправки. Фильтры доставленных и проблемных сообщений."),
             (
                 "с напоминания отключить",
                 "Отключает выбранный тип внутренних напоминаний или сроки.",
@@ -207,7 +210,7 @@ HELP_SECTIONS = (
         "Доступ, журнал и восстановление",
         "Изменения событий и задач остаются в журнале. Доступный откат подтверждает владелец.",
         (
-            ("с греп", "Поиск по журналу. Владелец может восстановить доступные действия."),
+            ("с сервис греп", "Поиск по журналу. Владелец может восстановить доступные действия."),
             (
                 "с сервис журнал",
                 "История события, мита или проекта по номеру, включая архив. Добавь "
@@ -367,7 +370,7 @@ class MemberHelpView(SafeView):
             )
 
         add_help_search(self, 0, reveal)
-        menu = discord.ui.Select(
+        menu = SearchableSelect(
             placeholder="Что хочешь сделать?",
             row=1,
             options=[
@@ -404,6 +407,12 @@ class HelpView(SafeView):
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id, private=False)
 
+    async def interaction_check(self, interaction):
+        if not organizer(self.bot, interaction):
+            await error_reply(interaction, UserError("Нужна роль организатора."))
+            return False
+        return await super().interaction_check(interaction)
+
     def render(self, interaction, page=0, *, query=None):
         self.clear_items()
         if not organizer(self.bot, interaction):
@@ -429,7 +438,7 @@ class HelpView(SafeView):
             await self.show(i, page, query=terms)
 
         add_help_search(self, 1, reveal)
-        select = discord.ui.Select(
+        select = SearchableSelect(
             placeholder="Что хочешь сделать?",
             row=0,
             options=[

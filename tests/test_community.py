@@ -261,10 +261,13 @@ async def test_feedback_uses_five_controls_and_buttons_survive_restarts(communit
     form = FeedbackForm(
         bot, eid, 43, criteria=["Общая", "Техника", "Сюжет", "Маппинг", "Организация"]
     )
+    from eventops.select_search import SEARCH
+
     fields = form.to_dict()["components"]
     assert len(fields) == 5
     assert all(
-        [o["value"] for o in field["component"]["options"]] == list("12345") for field in fields
+        [o["value"] for o in field["component"]["options"]] == [*list("12345"), SEARCH]
+        for field in fields
     )
     entry = entry_view(eid, ("feedback", "Отзыв"))
     custom_id = entry.to_components()[0]["components"][0]["custom_id"]

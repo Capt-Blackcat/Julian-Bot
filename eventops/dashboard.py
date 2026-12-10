@@ -11,6 +11,7 @@ from .feedback_setup import FeedbackTemplate
 from .manage import GrepView
 from .profile_layout import SECTIONS, select_fields
 from .profiles import checked_emoji
+from .select_search import SearchableSelect
 from .settings import format_settings, load_settings
 from .ui import (
     EventsView,
@@ -155,17 +156,19 @@ class OrganizerCatalog(ResultsView):
         self.page = min(self.page, total - 1)
         shown = rows[self.page * 8 : self.page * 8 + 8]
         if shown:
-            picker = discord.ui.Select(
+            options = [
+                discord.SelectOption(
+                    label=f"#{r['id']} {r['name']}"[:100],
+                    value=str(r["id"]),
+                    default=r["id"] == self.selected,
+                )
+                for r in rows
+            ]
+            picker = SearchableSelect(
                 placeholder=placeholder,
                 row=0,
-                options=[
-                    discord.SelectOption(
-                        label=f"#{r['id']} {r['name']}"[:100],
-                        value=str(r["id"]),
-                        default=r["id"] == self.selected,
-                    )
-                    for r in shown
-                ],
+                options=options[self.page * 8 : (self.page + 1) * 8],
+                search_options=options,
             )
 
             async def select(interaction):
@@ -522,7 +525,7 @@ class PublishProfile(CommunityView):
         embed = profile_embed(snapshot)
         embed.title = "📣 Предпросмотр публикации"
         embed.set_footer(text="Выбери разделы и подтверди отправку в этот канал")
-        picker = discord.ui.Select(
+        picker = SearchableSelect(
             placeholder="Разделы профиля",
             min_values=1,
             max_values=len(SECTIONS),

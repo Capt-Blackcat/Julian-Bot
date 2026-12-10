@@ -103,8 +103,22 @@ async def click_button(view, interaction, label):
     await choice.callback(interaction)
 
 
+async def set_task_stage(view, interaction, state):
+    await view.render()
+    menu = next(
+        item
+        for item in view.children
+        if (getattr(item, "placeholder", None) or "").startswith("Статус задачи")
+    )
+    menu._handle_submit(interaction, {"values": [state]}, {})
+    await menu.callback(interaction)
+
+
 async def open_form(view, interaction, button):
-    await click_button(view, interaction, button)
+    if button == "Проблема":
+        await set_task_stage(view, interaction, "blocked")
+    else:
+        await click_button(view, interaction, button)
     return interaction.response.send_modal.await_args.args[0]
 
 
@@ -150,7 +164,7 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
     view, interaction, assignee, channel = task_ui
     for index in range(6):
         await planner.add_task(eid, f"Existing {index}", 42, None, None, 42)
-    form = await open_form(view, interaction, "Добавить задачу")
+    form = await open_form(view, interaction, "Задача")
     fields = form.to_dict()["components"]
     assert [field["component"]["type"] for field in fields] == [
         4,
@@ -219,7 +233,7 @@ async def test_assignment_shows_each_organizer_in_task_and_assignee_list(task_ui
 async def test_new_subtask_defaults_to_author_without_ping(task_ui, planner, eid):
     view, interaction, _, channel = task_ui
     parent = await planner.add_task(eid, "Готовим сервер", 42, None, None, 42)
-    form = await open_form(view, interaction, "Добавить подзадачу")
+    form = await open_form(view, interaction, "Подзадача")
     await submit(form, interaction)
     task = (await planner.tasks(eid))[-1]
     assert task["parent_id"] == parent
@@ -233,7 +247,7 @@ async def test_ping_failure_leaves_task_saved(task_ui, planner, eid):
     channel.send.side_effect = discord.Forbidden(
         SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
     )
-    form = await open_form(view, interaction, "Добавить задачу")
+    form = await open_form(view, interaction, "Задача")
     await submit(form, interaction, owners=[assignee], channel=channel)
 
     tasks = await planner.tasks(eid)
@@ -245,7 +259,7 @@ async def test_ping_failure_leaves_task_saved(task_ui, planner, eid):
 @pytest.mark.parametrize("problem", ["deadline", "role"])
 async def test_invalid_submission_does_not_save_or_ping(task_ui, planner, eid, problem):
     view, interaction, assignee, channel = task_ui
-    form = await open_form(view, interaction, "Добавить задачу")
+    form = await open_form(view, interaction, "Задача")
     if problem == "role":
         interaction.user.roles = []
     deadline = "20.4 25:00" if problem == "deadline" else ""
@@ -289,10 +303,7 @@ async def test_entry_is_saved_and_sent_only_with_selected_mentions(
     if kind == "task.block":
         assert (await planner.task(task_id))["problem"]
         assert f"Задача #{task_id}" in kwargs["embed"].description
-        return_button = next(
-            item for item in view.children if getattr(item, "label", None) == "Вернуть в очередь"
-        )
-        await return_button.callback(interaction)
+        await set_task_stage(view, interaction, "todo")
         task = await planner.task(task_id)
         assert task["state"] == "todo" and not task["problem"]
 
@@ -360,7 +371,7 @@ async def test_edit_task_from_event_in_prefilled_form(task_ui, planner, eid):
         description="Черновик",
         deadline=int(datetime(year, 1, 15, 8, tzinfo=ZoneInfo("UTC")).timestamp()),
     )
-    await click_button(view, interaction, "Открыть задачу")
+    await click_button(view, interaction, "Открыть")
     settings = interaction.edit_original_response.await_args.kwargs["view"]
     assert isinstance(settings, TaskSettings)
     assert settings.task_id == task_id
@@ -448,7 +459,7 @@ async def test_task_card_keeps_its_own_notes_and_blocker_history(task_ui, planne
     assert "Наша проблема" in (await settings.render()).fields[-1].value
     active_problem_form = await open_form(settings, interaction, "Проблема")
     assert active_problem_form.text.default == "Наша проблема"
-    await click_button(settings, interaction, "Вернуть в очередь")
+    await set_task_stage(settings, interaction, "todo")
     assert (await planner.task(task_id))["problem"] == ""
     for label, entry in (("Проблемы · 1", "Наша проблема"),):
         await click_button(settings, interaction, label)
@@ -739,27 +750,27 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     card = interaction.edit_original_response.await_args.kwargs["view"]
     assert card.return_to is group_events
     assert [r.name.split(" · ")[-1] for r in (await card.render()).fields] == ["Основная задача"]
-    await click_button(card, interaction, "Раскрыть подзадачи")
+    await click_button(card, interaction, "Раскрыть")
     assert "Первая подзадача" in str(
         interaction.edit_original_response.await_args.kwargs["embed"].to_dict()
     )
     assert "Следующий уровень" not in str((await card.render()).to_dict())
     await choose_values(card, interaction, child)
-    await click_button(card, interaction, "Раскрыть подзадачи")
+    await click_button(card, interaction, "Раскрыть")
     await choose_values(card, interaction, grandchild)
-    await click_button(card, interaction, "Завершить")
+    await set_task_stage(card, interaction, "completed")
     refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert any(
         "Следующий уровень" in field.name and "Завершено" in field.value
         for field in refreshed.fields
     )
     assert (await planner.task(grandchild))["state"] == "done"
-    await click_button(card, interaction, "Открыть задачу")
+    await click_button(card, interaction, "Открыть")
     task_view = interaction.edit_original_response.await_args.kwargs["view"]
     await click_button(task_view, interaction, "К событию")
     assert interaction.edit_original_response.await_args.kwargs["view"] is card
     await choose_values(card, interaction, child)
-    await click_button(card, interaction, "Свернуть подзадачи")
+    await click_button(card, interaction, "Свернуть")
     assert "Следующий уровень" not in str((await card.render()).to_dict())
     await click_button(card, interaction, "К группе")
     assert interaction.edit_original_response.await_args.kwargs["view"] is group_events
@@ -891,7 +902,7 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     change = await db.one(
         "SELECT id FROM changes WHERE operation='event.archive' AND object_id=?", (event_id,)
     )
-    grep = bot.tree.get_command("с").get_command("греп")
+    grep = bot.tree.get_command("с").get_command("сервис").get_command("греп")
     arguments = dict(восстановить=change["id"], причина="Вернуть событие")
     with pytest.raises(UserError, match="владельцу"):
         await grep.callback(interaction, **arguments)
@@ -982,7 +993,7 @@ async def test_card_completes_internal_work_and_member_attendance(task_ui, plann
     with pytest.raises(UserError):
         await form.on_submit(i)
     await planner.change_task(tid, 42, state="todo")
-    await click_button(project, i, "Завершить")
+    await set_task_stage(project, i, "completed")
     await transition(admin, "done")
     form = i.response.send_modal.await_args.args[0]
     form.summary._value = "Определили следующие шаги"

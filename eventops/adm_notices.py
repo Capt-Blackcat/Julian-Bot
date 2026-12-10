@@ -11,6 +11,7 @@ from .bot_feedback import dm_text
 from .deliveries import store_delivery
 from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, audit, fetch_one
 from .notifications import destination, event_notice, mention_content
+from .select_search import SearchableModal, SearchableSelect
 from .ui import SafeView, error_reply, escaped, require_organizer
 
 DAY = 86400
@@ -40,16 +41,33 @@ async def subject_row(conn, kind, subject):
     task = kind == "task"
     source = "t" if task else "e"
     join = "JOIN tasks t ON t.event_id=e.id" if task else ""
-    extra = "AND t.archived=0 AND t.state!='done'" if task else "AND e.project=0"
-    return await fetch_one(
+    extra = "AND t.archived=0 AND t.state!='done'" if task else ""
+    item = await fetch_one(
         conn,
         f"""SELECT e.id AS event_id,{source}.title,e.starts,{source}.deadline,{source}.role_ids,
+            {int(not task)} AND e.project AS project,
             (SELECT group_concat(user_id) FROM {kind}_assignees
              WHERE {kind}_id={source}.id) AS assignees
             FROM events e {join} WHERE {source}.id=? AND e.archived=0
             AND e.state NOT IN ('done','canceled') AND {EVENT_SIDE}='ADM' {extra}""",
         (subject,),
     )
+    if item and item["project"]:
+        # For a project, default delivery follows the owners of its open tasks.
+        audience = await fetch_one(
+            conn,
+            """WITH open_tasks AS (
+                SELECT id,role_ids FROM tasks WHERE event_id=? AND archived=0 AND state!='done'
+            )
+            SELECT (SELECT count(*) FROM open_tasks) AS task_count,
+                (SELECT group_concat(DISTINCT user_id) FROM task_assignees
+                 WHERE task_id IN (SELECT id FROM open_tasks)) AS assignees,
+                (SELECT json_group_array(DISTINCT value)
+                 FROM open_tasks, json_each(open_tasks.role_ids)) AS role_ids""",
+            (subject,),
+        )
+        item.update(audience)
+    return item
 
 
 def recipients(guild, rule, item):
@@ -62,14 +80,18 @@ def recipients(guild, rule, item):
     return audience_ids(guild, item)
 
 
-def validate_channel(bot, guild, actor, rule):
+def validate_channel(bot, guild, actor, rule, item):
     channel, role = destination(guild, rule["channel_id"], rule["role_id"], actor=actor)
-    if rule["kind"] == "task" and not staff_channel(guild, channel, bot.config.organizer_role_id):
-        raise UserError("Для задачи ADM выбери канал, закрытый для @everyone.")
+    if (rule["kind"] == "task" or item["project"]) and not staff_channel(
+        guild, channel, bot.config.organizer_role_id
+    ):
+        raise UserError("Для задачи или проекта ADM выбери канал, закрытый для @everyone.")
     return channel, role
 
 
 async def queue(conn, guild, rule, item, operation, *, timing=None, scheduled=True):
+    if item["project"] and not item["task_count"]:
+        return
     ids = recipients(guild, rule, item)
     data = {
         "source": "adm_notice",
@@ -98,14 +120,16 @@ async def save(bot, guild, actor, rule, expected, mode, *, now=None):
         or not staff(guild, actor, bot.config.organizer_role_id)
     ):
         raise UserError("Открой свои настройки на сервере Julian.")
-    if mode != "off":
-        validate_channel(bot, guild, actor, rule)
-        if mode == "later" and not rule["days"] and kind == "task":
-            raise UserError("Укажи период повторов задачи.")
     async with bot.db.transaction() as conn:
         item = await subject_row(conn, kind, subject)
         if not item:
-            raise UserError("Нужна открытая задача или событие ADM.")
+            raise UserError("Нужна открытая карточка ADM.")
+        if mode != "off":
+            validate_channel(bot, guild, actor, rule, item)
+            if mode == "later" and not rule["days"] and (kind == "task" or item["project"]):
+                raise UserError("Укажи период повторов.")
+            if mode == "now" and item["project"] and not item["task_count"]:
+                raise UserError("В проекте нет открытых задач для отправки.")
         previous = await fetch_one(
             conn, "SELECT revision FROM adm_notices WHERE kind=? AND subject_id=?", (kind, subject)
         )
@@ -189,7 +213,7 @@ async def route_event(db, guild, row, kind, minutes):
         if await fetch_one(conn, "SELECT 1 FROM deliveries WHERE operation=? LIMIT 1", (key,)):
             return True
         item = await subject_row(conn, "event", row["event_id"])
-        if item:
+        if item and not item["project"]:
             await queue(conn, guild, rule, item, key, timing=[kind, row["due"], minutes])
         return True
 
@@ -223,8 +247,33 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
     private = (
         not is_staff if member else not staff_channel(guild, channel, bot.config.organizer_role_id)
     )
-    if task and channel and private:
+    if (task or item["project"]) and channel and private:
         return None
+    if item["project"]:
+        from .deliveries import open_project_tasks, project_report
+
+        project = await bot.planner.event(subject)
+        if not project or project["state"] in ("done", "canceled"):
+            return None
+        tasks = await open_project_tasks(bot, subject)
+        if not tasks or (
+            member
+            and not rule["role_id"]
+            and not any(assigned_member(task, member) for task in tasks)
+        ):
+            return None
+        if channel:
+            tags, allowed = mention_content(role, channel_mentions(guild, channel, item, role))
+            body, options = project_report(bot, project, tasks, dm=False, prefix=tags)
+            return channel, body, options | {"allowed_mentions": allowed}
+        from .community_ui import entry_view
+
+        body, options = project_report(bot, project, tasks, dm=True)
+        return (
+            member,
+            body,
+            options | {"view": entry_view(subject, ("mute_reminders", "Отключить напоминания"))},
+        )
     from .notice_cards import meeting_notice, task_notice
 
     details = {}
@@ -254,13 +303,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
         if item["deadline"]:
             body += f"\nСрок · <t:{item['deadline']}:F>"
     if channel:
-        users = []
-        if not role:
-            for uid in audience_ids(guild, item):
-                person = guild.get_member(uid)
-                if person and not person.bot and channel.permissions_for(person).view_channel:
-                    users.append(person)
-        tags, allowed = mention_content(role, users)
+        tags, allowed = mention_content(role, channel_mentions(guild, channel, item, role))
         return (
             channel,
             (f"{tags}\n{body}" if tags else body),
@@ -281,8 +324,23 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
     return member, dm_text(body), opts
 
 
-def audience_label(rule):
-    return f"<@&{rule['role_id']}>" if rule["role_id"] else "Ответственные"
+def channel_mentions(guild, channel, item, role):
+    if role:
+        return []
+    people = []
+    for uid in audience_ids(guild, item):
+        person = guild.get_member(uid)
+        if person and not person.bot and channel.permissions_for(person).view_channel:
+            people.append(person)
+            if item["project"] and len(people) == 50:
+                break
+    return people
+
+
+def audience_label(rule, *, project=False):
+    if rule["role_id"]:
+        return f"<@&{rule['role_id']}>"
+    return "Ответственные за открытые задачи" if project else "Ответственные"
 
 
 def cadence(days):
@@ -295,17 +353,17 @@ def cadence(days):
     return f"раз в {days} дн."
 
 
-async def add_controls(card, embed, kind, subject, row):
+async def add_controls(card, embed, kind, subject, row, *, project=False):
     saved = await settings(card.bot.db, kind, subject)
     if saved:
         next_time = f" · следующий повтор <t:{saved['next_at']}:R>" if saved["next_at"] else ""
         embed.add_field(
             name="📣 Канал и ЛС",
-            value=f"<#{saved['channel_id']}> · {audience_label(saved)} · "
+            value=f"<#{saved['channel_id']}> · {audience_label(saved, project=project)} · "
             f"{cadence(saved['days'])}{next_time}",
             inline=False,
         )
-    label = "Периодические напоминания" if kind == "task" else "Роль и повторы"
+    label = "Периодические напоминания" if kind == "task" or project else "Роль и повторы"
     button = discord.ui.Button(label=label, emoji="📣", row=row)
 
     async def open_form(interaction):
@@ -315,15 +373,19 @@ async def add_controls(card, embed, kind, subject, row):
             defaults["role_id"] = None
         if defaults.get("channel_id") and not interaction.guild.get_channel(defaults["channel_id"]):
             defaults["channel_id"] = None
-        await interaction.response.send_modal(NoticeForm(card, kind, subject, defaults))
+        await interaction.response.send_modal(
+            NoticeForm(card, kind, subject, defaults, project=project)
+        )
 
     button.callback = open_form
     card.add_item(button)
 
 
-class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные сообщения"):
-    def __init__(self, card, kind, subject, saved):
+class NoticeForm(SearchableModal, title="ADM · Канал и личные сообщения"):
+    def __init__(self, card, kind, subject, saved, *, project=False):
         super().__init__(timeout=600)
+        if project:
+            self.title = "Периодические напоминания проекта"
         from .setup_wizard import channel_select, role_select
 
         self.card, self.kind, self.subject, self.expected = (
@@ -332,7 +394,7 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
             subject,
             saved.get("revision"),
         )
-        self.mode = discord.ui.Select(
+        self.mode = SearchableSelect(
             options=[
                 discord.SelectOption(
                     label="Сохранить без отправки сейчас", value="later", default=bool(saved)
@@ -358,14 +420,18 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
             discord.ui.Label(
                 text="Канал для упоминания",
                 component=self.channel,
-                description="Обязателен при сохранении. Для задачи нужен закрытый канал.",
+                description="Для задач и проектов ADM выбери закрытый канал.",
             )
         )
         self.add_item(
             discord.ui.Label(
                 text="Кого упоминать и уведомлять в ЛС",
                 component=self.role,
-                description="Пусто — ответственные. Роль заменяет их только в уведомлениях.",
+                description=(
+                    "Пусто — ответственные за открытые задачи."
+                    if project
+                    else "Пусто — ответственные. Роль заменяет их только в уведомлениях."
+                ),
             )
         )
         self.add_item(
@@ -378,6 +444,9 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
 
     async def on_error(self, interaction, error):
         await error_reply(interaction, error)
+
+    async def search_access(self, interaction):
+        require_organizer(self.card.bot, interaction, user_id=self.card.user_id)
 
     async def on_submit(self, interaction):
         card = self.card
@@ -395,7 +464,7 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
         async with card.bot.db.transaction() as conn:
             item = await subject_row(conn, self.kind, self.subject)
         if not item:
-            raise UserError("Нужна открытая задача или событие ADM.")
+            raise UserError("Нужна открытая карточка ADM.")
         embed = discord.Embed(title="📣 " + escaped(item["title"])[:220], color=0xA878FF)
         if mode == "off":
             embed.description = (
@@ -404,7 +473,9 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
         else:
             if not rule["channel_id"]:
                 raise UserError("Выбери канал для уведомлений.")
-            channel, _ = validate_channel(card.bot, interaction.guild, interaction.user, rule)
+            channel, _ = validate_channel(card.bot, interaction.guild, interaction.user, rule, item)
+            if mode == "now" and item["project"] and not item["task_count"]:
+                raise UserError("В проекте нет открытых задач для отправки.")
             count = len(recipients(interaction.guild, rule, item))
             if mode == "now" and count > 49:
                 raise UserError(
@@ -412,10 +483,11 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
                 )
             if count >= 1000:
                 raise UserError("Слишком большая роль. Для одного правила доступно до 999 ЛС.")
-            if mode == "later" and self.kind == "task" and not rule["days"]:
+            if mode == "later" and (self.kind == "task" or item["project"]) and not rule["days"]:
                 raise UserError("Укажи период повторов или выбери отправку сейчас.")
             embed.description = (
-                f"Канал · <#{channel.id}>\nУпоминание и ЛС · {audience_label(rule)} "
+                f"Канал · <#{channel.id}>\n"
+                f"Упоминание и ЛС · {audience_label(rule, project=bool(item['project']))} "
                 f"({count} чел. до проверки подписок)\nПовторы · {cadence(rule['days'])}\n"
                 + (
                     "Первое сообщение уйдёт сразу."
@@ -423,7 +495,9 @@ class NoticeForm(discord.ui.Modal, title="ADM · Канал и личные со
                     else "Сейчас сообщений не будет."
                 )
             )
-            if self.kind == "event":
+            if item["project"]:
+                embed.description += f"\nОткрытых задач сейчас · {item['task_count']}."
+            elif self.kind == "event":
                 if (
                     mode == "later"
                     and not rule["days"]

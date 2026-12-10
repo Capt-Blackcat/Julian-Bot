@@ -505,3 +505,61 @@ async def test_adm_card_preview_and_revoke(adm_env, db, planner, eid):
     assert "следующий повтор" in str((await card.render()).to_dict())
     with pytest.raises(UserError):
         await confirm.confirm.callback(i)
+
+
+async def test_project_repeat_sends_open_tasks_to_channel_and_current_owners(adm_env, db, planner):
+    from zoneinfo import ZoneInfo
+
+    from eventops.adm_notices import DAY, run_due, save, settings
+    from eventops.deliveries import process_delivery
+    from eventops.ui import EventActions, TaskView
+
+    notifier, guild, channels, actor, first, second, rule = adm_env
+    bot = notifier.bot
+    bot.config.timezone = ZoneInfo("UTC")
+    project = await planner.create_event(
+        "Проект",
+        None,
+        None,
+        "Команда",
+        actor.id,
+        actor.id,
+        description="Общая цель",
+        project=True,
+    )
+    task = await planner.add_task(project, "Открытая задача", first.id, None, None, actor.id)
+    closed = await planner.add_task(project, "Архивная строка", first.id, None, None, actor.id)
+    await planner.change_task(closed, actor.id, state="completed")
+    view = EventActions(TaskView(bot, actor.id, project))
+    await view.render()
+    control = next(
+        button
+        for button in view.children
+        if getattr(button, "label", "") == "Периодические напоминания"
+    )
+    click = SimpleNamespace(guild=guild, guild_id=guild.id, user=actor, response=AsyncMock())
+    await control.callback(click)
+    assert click.response.send_modal.await_args.args[0].title == "Периодические напоминания проекта"
+
+    rule.update(subject_id=project, role_id=None)
+    with pytest.raises(UserError, match="закрытый"):
+        await save(bot, guild, actor, rule | {"channel_id": 12}, None, "later", now=NOW)
+    await save(bot, guild, actor, rule, None, "later", now=NOW)
+    await planner.change_task(task, actor.id, owner=second.id)
+    await run_due(db, guild, NOW + 2 * DAY - 1)
+    assert not await db.rows("SELECT id FROM deliveries")
+    await asyncio.gather(run_due(db, guild, NOW + 2 * DAY), run_due(db, guild, NOW + 2 * DAY))
+    await process_delivery(bot)
+    channels[11].send.assert_awaited_once()
+    first.send.assert_not_awaited()
+    actor.send.assert_not_awaited()
+    second.send.assert_awaited_once()
+    assert "Открытая задача" in second.send.await_args.args[0]
+    assert "Архивная строка" not in second.send.await_args.args[0]
+    assert "<@44>" in channels[11].send.await_args.args[0]
+    await run_due(db, guild, NOW + 4 * DAY)
+    await planner.edit_event(project, actor.id, state="canceled")
+    await process_delivery(bot)
+    assert not await settings(db, "event", project)
+    second.send.assert_awaited_once()
+    channels[11].send.assert_awaited_once()

@@ -7,6 +7,7 @@ from .access import require_home
 from .community_ui import CommunityView, Form
 from .domain import UserError
 from .factions import RIGHTS, change, create, save_template
+from .select_search import SearchableSelect
 from .ui import add_back_button, escaped
 
 
@@ -36,7 +37,7 @@ class TemplateForm(Form, title="Шаблон полномочий"):
         self.name_field = discord.ui.TextInput(
             max_length=40, default=(template or {}).get("name"), placeholder="Например, координатор"
         )
-        self.permissions = discord.ui.Select(
+        self.permissions = SearchableSelect(
             max_values=len(RIGHTS),
             options=[
                 discord.SelectOption(
@@ -51,6 +52,11 @@ class TemplateForm(Form, title="Шаблон полномочий"):
         self.add_item(
             discord.ui.Label(text="Что может участник с этим шаблоном?", component=self.permissions)
         )
+
+    async def search_access(self, interaction):
+        require_home(self.bot, interaction)
+        if self.actor != interaction.user.id:
+            raise UserError("Откройте собственную форму.")
 
     async def on_submit(self, interaction):
         require_home(self.bot, interaction)
@@ -113,7 +119,7 @@ class FactionsPanel(CommunityView):
                 ("Принять приглашение", "accept"),
                 ("Отклонить приглашение", "decline"),
             ):
-                menu = discord.ui.Select(
+                menu = SearchableSelect(
                     placeholder=label,
                     options=[
                         discord.SelectOption(label=r["name"], value=str(r["id"])) for r in invites
