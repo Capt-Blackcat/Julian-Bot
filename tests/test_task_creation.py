@@ -1148,14 +1148,21 @@ async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner
         description="Цель проекта",
         project=True,
     )
-    parent = await planner.add_task(project, "Открытая", None, None, None, 42)
+    full_title = "Открытая " + "А" * 151
+    parent = await planner.add_task(project, full_title, None, None, None, 42)
     child = await planner.add_task(
         project, "Подзадача", None, parent, None, 42, description="Подготовить черновик"
     )
     for title, status in (("Закрытая", "completed"), ("Снятая", "canceled")):
         task = await planner.add_task(project, title, None, None, None, 42)
         await planner.change_task(task, 42, state=status)
-    await click_button(TaskView(root.bot, 42, project), i, "Отправить проект")
+    card = TaskView(root.bot, 42, project)
+    card.expanded.add(parent)
+    fields = (await card.render()).fields
+    names = {field.name.split()[-1]: field.value.splitlines()[0].strip() for field in fields}
+    assert names[f"ADM-{group['id']}РАЗ-{parent}"] == full_title
+    assert names[f"ADM-{group['id']}РАЗ-{child}"] == "Подзадача"
+    await click_button(card, i, "Отправить проект")
     form = i.response.send_modal.await_args.args[0]
     for values, expected in (([], 42), ([member], 43), ([role], 43)):
         form.recipient._values = values

@@ -753,6 +753,7 @@ class TaskView(SafeView):
             stage = task_stage(row)
             status = TASK_STATE_LABELS[stage]
             indent = " " * depth
+            project_title = f"{indent}{escaped(row['title'])}\n" if event["project"] else ""
             embed.add_field(
                 name=(
                     f"{indent}{branch}{TASK_STATES[stage]} {task_code(row)}"
@@ -760,7 +761,7 @@ class TaskView(SafeView):
                     else f"{indent}{branch}{TASK_STATES[stage]} #{row['id']} · {row['title']}"
                 ),
                 value=(
-                    f"{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
+                    f"{project_title}{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
                     f"{assignment_line(row)}{problem}"
                 )[:680],
                 inline=False,
