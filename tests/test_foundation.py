@@ -141,13 +141,23 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         await form.on_submit(interaction)
         group = await bot.db.one("SELECT name,side FROM groups WHERE id=?", (wizard.group_id,))
         assert group == {"name": "Календарь команды", "side": "ADM"}
+        search = next(
+            button for button in wizard.children if getattr(button, "label", "") == "Поиск"
+        )
+        await search.callback(interaction)
+        form = interaction.response.send_modal.await_args.args[0]
+        form.query._value = "где форум"
+        await form.on_submit(interaction)
+        assert wizard.step == 2
+        controls = {getattr(button, "label", "") for button in wizard.children}
+        assert {"Анонсы", "Шаблон отзывов", "Отзывы о Julian", "Каналы напоминаний"} <= controls
         for step, label in enumerate(
             (
                 "Выбрать роли",
                 "Голосовой",
                 "Изменить пояс",
                 "Начало события только в календаре Julian",
-                "Шаблон отзывов",
+                "Пункты для оценки",
             ),
             start=1,
         ):

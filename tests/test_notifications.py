@@ -58,7 +58,9 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
     event = await planner.create_event(
         "Внутреннее событие", due, None, "Ивент", 43, 42, deadline=due, description="Описание"
     )
-    task_id = await planner.add_task(event, "Задача @everyone", 43, None, None, 42, deadline=due)
+    task_id = await planner.add_task(
+        event, "Задача @everyone", 43, None, None, 42, deadline=NOW + 2880 * 60
+    )
     off = await planner.add_task(event, "Без пинга", 43, None, None, 42, deadline=due)
     await planner.set_task_reminders(off, 42, False)
     native = await planner.sync_native(
@@ -77,7 +79,7 @@ async def test_reminders_use_separate_schedules_recipients_and_respect_task_togg
         42,
         "custom",
         task_id=task_id,
-        config={"offsets": [1440, 15], "channel_id": 14, "role_id": None, "user_id": None},
+        config={"offsets": [2880, 15], "channel_id": 14, "role_id": None, "user_id": None},
     )
 
     await notifier.process(now=NOW, native_ready=False)
