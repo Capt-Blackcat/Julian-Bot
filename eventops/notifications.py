@@ -10,7 +10,7 @@ import discord
 from .access import staff, staff_channel, verified_member
 from .bot_feedback import dm_text
 from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, fetch_one, record_change
-from .reminder_intervals import normalize_offsets, parse_offsets
+from .reminder_intervals import MAX_OFFSET, normalize_offsets, parse_offsets
 
 
 def event_offsets(text, unit="мин"):
@@ -496,7 +496,7 @@ class Notifier:
                 event_max["minutes"] if kind in ("discord", "internal") else 0,
             )
             if kind == "task_deadline":
-                horizon = max(REMINDER_OFFSETS)
+                horizon = MAX_OFFSET
             start_rule = kind in ("discord", "internal")
             if not horizon and not start_rule:
                 continue
@@ -506,8 +506,15 @@ class Notifier:
             if has_groups:
                 query = GROUP_REMINDERS.format(upcoming=query)
                 params = (kind, *params)
+            due_filter = ""
+            if kind == "task_deadline":
+                due_filter = (
+                    " AND EXISTS (SELECT 1 FROM json_each(json_extract(config,'$.offsets')) "
+                    "WHERE due-60*value<=?)"
+                )
+                params = (*params, now)
             rows = await self.db.rows(
-                f"SELECT * FROM ({query}) WHERE (due,subject_id)>(?,?) "
+                f"SELECT * FROM ({query}) WHERE (due,subject_id)>(?,?){due_filter} "
                 "ORDER BY due,subject_id LIMIT 250",
                 params,
             )

@@ -170,6 +170,10 @@ async def test_command_tree_constructs_and_serializes():
         documented.extend(field.name.removeprefix("/") for field in embed.fields)
         assert len(embed.fields) == len(entries)
     assert set(documented) == registered and len(documented) == len(registered)
+    found = view.render(interaction, query="форум")
+    assert any(field.name == "/с отзывы" for field in found.fields)
+    interaction.user = member([])
+    assert not view.render(interaction, query="форум").fields
     assert bot.tree.get_command("помощь").callback is bot.tree.get_command("help").callback
     await bot.close()
 

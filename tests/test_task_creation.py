@@ -935,14 +935,19 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
         interaction,
         [
             {"values": ["custom"]},
-            {"value": ""},
-            {"values": ["1440", "15"]},
+            {"values": []},
+            {"value": "2 дня, 30 мин"},
             {"values": ["123"]},
             {"values": []},
         ],
         channel=channel,
     )
-    assert (await planner.task(task_id))["reminder_mode"] == "custom"
+    task = await planner.task(task_id)
+    assert task["reminder_mode"] == "custom"
+    assert json.loads(task["reminder_config"])["offsets"] == [30, 2880]
+    reopened = await open_form(task_view, interaction, "Напоминания")
+    assert str(reopened.intervals) == "30 мин, 2880 мин"
+    assert reopened.channel.default_values[0].id == 123
     await client.close()
 
 

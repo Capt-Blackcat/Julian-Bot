@@ -1,6 +1,7 @@
 import discord
 
 from .access import can_setup, require_setup
+from .navigation import NavigationSearch, matches_intent
 from .timezones import EXAMPLES
 from .ui import SafeView, organizer
 
@@ -27,15 +28,15 @@ HELP_SECTIONS = (
             ("с панель", "Сводка и быстрые переходы к разделам."),
             (
                 "с джул",
-                "Куратор бота запускает мастер. Основное → Роли → Каналы → Часовой пояс → "
-                "Уведомления → Завершение.",
+                "Открывает настройки куратора. Каналы анонсов и отзывов собраны в разделе "
+                "«Каналы». Воспользуйся поиском по словам «роль», «форум» или «дедлайн».",
             ),
             ("с группы", "Открывает группы и их события."),
             ("с я", "Мои задачи и события организатора."),
         ),
     ),
     (
-        "Группы, миты и события",
+        "Планирование событий и митов",
         "В группе MEM создавай события, в ADM — миты и проекты. У карточки "
         "может быть несколько групп одного пространства. В составе мита выбери "
         "людей и роли, затем нажми «Пригласить». Перенос утверждает организатор мита. "
@@ -74,7 +75,7 @@ HELP_SECTIONS = (
         ),
     ),
     (
-        "Календарь и анонсы",
+        "Публикация в Discord",
         "Голосовой канал и параметры анонса по умолчанию задаются в /с джул. При "
         f"публикации участники увидят событие в Discord. Примеры поясов: {EXAMPLES}.",
         (
@@ -95,13 +96,9 @@ HELP_SECTIONS = (
         ),
     ),
     (
-        "Задачи и напоминания",
-        "В группе ADM можно создать отдельный проект задач. В мите кнопка «Задачи» открывает "
-        "его дерево. В мастере можно настроить "
-        "напоминания о событиях группы и дедлайнах её задач. "
-        "В карточке события укажи интервалы, например 20 мин, 2 дня. 0 — в момент начала. "
-        "В ADM нажми «Роль и повторы» в мите или карточке задачи. "
-        "Выбери канал, роль вместо ответственных и период, например 2 дня или 1 неделя.",
+        "Проекты, задачи и дедлайны",
+        "В мите кнопка «Задачи» открывает его дерево. В карточке задачи можно "
+        "назначить ответственных, связать задачи и настроить напоминание о сроке.",
         (
             ("с задачи", "Все задачи. Фильтры по человеку или роли, группе и статусу."),
             (
@@ -116,6 +113,23 @@ HELP_SECTIONS = (
             ),
             ("с задача список", "Открывает все задачи. Можно сразу выбрать ответственного."),
             ("с задача удалить", "Архивирует задачу вместе с подзадачами."),
+        ),
+    ),
+    (
+        "Сообщения и напоминания",
+        "Каналы анонсов и отзывов собраны в /с джул → Каналы. "
+        "Для напоминаний конкретной группы открой /с джул → Напоминания. "
+        "В ADM «Роль и повторы» задаёт получателей и период, например 2 дня.",
+        (
+            (
+                "с пост",
+                "Публикует пост после предпросмотра. В меню сообщения Julian выбери "
+                "«Приложения → Редактировать пост», введи текст и проверь предпросмотр.",
+            ),
+            (
+                "с рассылка",
+                "Отправляет свой текст или выбранную сводку участнику или роли.",
+            ),
             (
                 "с напоминания настроить",
                 "Задаёт общие правила сервера. Для отдельной группы используй /с джул.",
@@ -128,22 +142,7 @@ HELP_SECTIONS = (
         ),
     ),
     (
-        "Посты и рассылки",
-        "Проверь получателей в предпросмотре перед отправкой.",
-        (
-            (
-                "с пост",
-                "Публикует пост после предпросмотра. В меню сообщения Julian выбери "
-                "«Приложения → Редактировать пост», введи текст и проверь предпросмотр.",
-            ),
-            (
-                "с рассылка",
-                "Отправляет свой текст или выбранную сводку участнику или роли.",
-            ),
-        ),
-    ),
-    (
-        "Явка, репутация и отзывы",
+        "Явка и обратная связь",
         "При завершении события запиши явку. Формы отзывов получают участники с "
         "подтверждённой явкой.",
         (
@@ -163,7 +162,7 @@ HELP_SECTIONS = (
         ),
     ),
     (
-        "Участники и роли",
+        "Роли, вклад и награды",
         "Здесь собраны инструменты организатора для работы с участниками.",
         (
             ("с игрок", "Панель участника с профилем, репутацией и ролями."),
@@ -200,7 +199,7 @@ HELP_SECTIONS = (
         ),
     ),
     (
-        "Обслуживание и история",
+        "Доступ, журнал и восстановление",
         "Изменения событий и задач остаются в журнале. Доступный откат подтверждает владелец.",
         (
             ("с греп", "Поиск по журналу. Владелец может восстановить доступные действия."),
@@ -239,7 +238,7 @@ MEMBER_FOLDERS = (
     (
         "Профиль",
         (
-            ("профиль показать", "Открывает пустую карточку или репутацию выбранного участника."),
+            ("профиль показать", "Открывает свой профиль или репутацию выбранного участника."),
             ("профиль конструктор", "Выбор разделов и элементов, предпросмотр и до 10 пресетов."),
             (
                 "профиль поделиться",
@@ -261,7 +260,7 @@ MEMBER_FOLDERS = (
         ),
     ),
     (
-        "Моя работа и участие",
+        "Задачи, события и запись",
         (
             ("я", "Мои задачи, события и дедлайны. Карточка задачи также доступна по кнопке в ЛС."),
             (
@@ -275,14 +274,70 @@ MEMBER_FOLDERS = (
 )
 
 
+SECTION_KEYWORDS = {
+    "С чего начать": "настройка мастер бот куратор запуск начать",
+    "Планирование событий и митов": "встречи ивенты предпросмотр импорт группы расписание",
+    "Публикация в Discord": "анонс пост канал голосовой войс календарь запланированные события",
+    "Проекты, задачи и дедлайны": "подзадачи работа назначение дедлайн сроки проблемы",
+    "Сообщения и напоминания": "каналы отправить личка лс дм dm доставка повторы пинг упоминание",
+    "Явка и обратная связь": "отзывы фидбек форум опрос посещение неявка санкции",
+    "Роли, вклад и награды": "права ачивки достижения выдача роли вклад",
+    "Профиль и персонажи": "анкета публикация пресет тотем био биография",
+    "Доступ, журнал и восстановление": "аудит лог история удалить командор статус ошибки",
+    "Профиль": "анкета публикация пресет",
+    "Персонажи и ачивки": "звезды достижения награды роли тотем био биография",
+    "Задачи, события и запись": "дедлайны ивенты записаться интересует интересно посещение",
+    "Фракции": "кланы гильдии состав шаблоны права приглашение",
+}
+
+
+def fill_help(embed, catalog, query, entries):
+    if query is not None:
+        direct, related = [], []
+        for title, commands in catalog:
+            keywords = SECTION_KEYWORDS.get(title, "")
+            found_topic = matches_intent(query, title, keywords)
+            for name, description in commands:
+                if matches_intent(query, name, description):
+                    direct.append((name, description))
+                elif found_topic or matches_intent(query, title, keywords, name, description):
+                    related.append((name, description))
+        entries = direct + related
+        if not entries:
+            embed.description = "Совпадений нет. Попробуй другое слово или выбери действие в меню."
+        elif len(entries) > 16:
+            embed.description = "Первые 16 совпадений. Уточни запрос, чтобы сузить список."
+    for name, description in entries[:16]:
+        embed.add_field(name=f"/{name}", value=description, inline=False)
+
+
+def add_help_search(view, row, reveal):
+    async def find(interaction, query):
+        if await view.interaction_check(interaction):
+            await reveal(interaction, query)
+
+    async def open_search(interaction):
+        if await view.interaction_check(interaction):
+            await interaction.response.send_modal(
+                NavigationSearch("Поиск по справке", "Например, явка, анонс, персонаж", find)
+            )
+
+    button = discord.ui.Button(label="Поиск", emoji="🔎", row=row)
+    button.callback = open_search
+    view.add_item(button)
+
+
 class MemberHelpView(SafeView):
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id, private=False)
 
-    async def render(self, page=0, *, member=None):
+    async def render(self, page=0, *, member=None, query=None):
         self.clear_items()
         label, entries = MEMBER_FOLDERS[page]
-        embed = discord.Embed(title=f"Julian · {label}", color=0xA878FF)
+        embed = discord.Embed(
+            title=f"Julian · {label}" if query is None else "Julian · Поиск по справке",
+            color=0xA878FF,
+        )
         embed.description = (
             "🧭 **/гайд** · Профиль, персонажи, задачи, события и фракции в один клик."
         )
@@ -299,13 +354,21 @@ class MemberHelpView(SafeView):
 
         guide.callback = navigate
         self.add_item(guide)
-        for command, description in entries:
-            embed.add_field(name=f"/{command}", value=description, inline=False)
+        fill_help(embed, MEMBER_FOLDERS, query, entries)
+
+        async def reveal(i, terms):
+            await i.response.edit_message(
+                embed=await self.render(page, member=i.user, query=terms), view=self
+            )
+
+        add_help_search(self, 0, reveal)
         menu = discord.ui.Select(
-            placeholder="Раздел справки",
+            placeholder="Что хочешь сделать?",
             row=1,
             options=[
-                discord.SelectOption(label=folder[0], value=str(i), default=i == page)
+                discord.SelectOption(
+                    label=folder[0], value=str(i), default=query is None and i == page
+                )
                 for i, folder in enumerate(MEMBER_FOLDERS)
             ],
         )
@@ -336,7 +399,7 @@ class HelpView(SafeView):
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id, private=False)
 
-    def render(self, interaction, page=0):
+    def render(self, interaction, page=0, *, query=None):
         self.clear_items()
         if not organizer(self.bot, interaction):
             return discord.Embed(
@@ -350,15 +413,24 @@ class HelpView(SafeView):
                 color=0xA878FF,
             )
         title, intro, entries = HELP_SECTIONS[page]
-        embed = discord.Embed(title=f"Julian · {title}", description=intro, color=0xA878FF)
-        for command, description in entries:
-            embed.add_field(name=f"/{command}", value=description, inline=False)
-        embed.set_footer(text=f"{page + 1}/{len(HELP_SECTIONS)}")
+        embed = discord.Embed(
+            title=f"Julian · {title}" if query is None else "Julian · Поиск по справке",
+            description=intro if query is None else None,
+            color=0xA878FF,
+        )
+        fill_help(embed, [(name, rows) for name, _, rows in HELP_SECTIONS], query, entries)
+
+        async def reveal(i, terms):
+            await self.show(i, page, query=terms)
+
+        add_help_search(self, 1, reveal)
         select = discord.ui.Select(
-            placeholder="Раздел справки",
+            placeholder="Что хочешь сделать?",
             row=0,
             options=[
-                discord.SelectOption(label=section[0], value=str(i), default=i == page)
+                discord.SelectOption(
+                    label=section[0], value=str(i), default=query is None and i == page
+                )
                 for i, section in enumerate(HELP_SECTIONS)
             ],
         )
@@ -380,6 +452,6 @@ class HelpView(SafeView):
             self.add_item(button)
         return embed
 
-    async def show(self, interaction, page):
-        embed = self.render(interaction, page)
+    async def show(self, interaction, page, *, query=None):
+        embed = self.render(interaction, page, query=query)
         await interaction.response.edit_message(embed=embed, view=self if self.children else None)

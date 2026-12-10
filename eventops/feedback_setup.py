@@ -214,6 +214,11 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
     @classmethod
     async def build(cls, wizard):
         saved = await wizard.bot.db.one("SELECT * FROM feedback_template WHERE id=1")
+        if saved is None:
+            saved = await wizard.bot.db.one(
+                "SELECT feedback_channel AS channel,feedback_log AS history,forum_tag AS tag "
+                "FROM settings WHERE id=1"
+            )
         return cls(wizard.bot, wizard.user_id, saved or {})
 
     def check(self, interaction):

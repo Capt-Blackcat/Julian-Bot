@@ -2159,7 +2159,7 @@ class TaskSettings(SafeView):
 
         require_organizer(self.bot, interaction, user_id=self.user_id)
         await interaction.response.send_modal(
-            ReminderForm(self.bot, self.user_id, task_id=self.task_id)
+            await ReminderForm.for_task(self, await self.load_task())
         )
 
     @discord.ui.button(label="Проблема", emoji="⚠️", row=2, style=discord.ButtonStyle.danger)
@@ -2389,9 +2389,7 @@ class EventsView(ResultsView):
                 from .task_reminders import ReminderForm
 
                 require_organizer(self.bot, i, user_id=self.user_id)
-                await i.response.send_modal(
-                    ReminderForm(self.bot, self.user_id, group_id=self.group["id"])
-                )
+                await i.response.send_modal(await ReminderForm.for_group(self, self.group["id"]))
 
             reminders.callback = set_reminders
             self.add_item(reminders)

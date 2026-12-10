@@ -7,9 +7,9 @@ import discord
 from .access import can_setup, require_setup
 from .domain import UserError, fetch_one, record_change
 from .feedback_setup import CriteriaForm, FeedbackTemplate
+from .navigation import NavigationSearch, matches_intent
 from .notifications import (
     EVENT_REMINDERS,
-    REMINDER_OFFSETS,
     REMINDER_TYPES,
     delivery_select,
     destination,
@@ -17,13 +17,51 @@ from .notifications import (
     save_group_reminder,
 )
 from .reminder_intervals import EXAMPLE, format_offsets
-from .settings import format_settings, save_settings
+from .settings import save_settings
 from .task_reminders import ReminderForm
 from .timezones import EXAMPLES
 from .ui import SafeView, error_reply, escaped, selected_channel
 
-STEPS = ("Основное", "Роли", "Каналы", "Часовой пояс", "Уведомления", "Завершение")
-ICONS = ("🧭", "🔑", "📣", "🌍", "🔔", "✅")
+SECTIONS = (
+    (
+        "Календарь и группы",
+        "🧭",
+        "Пространства ADM и MEM, импорт из Discord, виды вклада",
+        "ивенты события категории проекты миты импорт вклад",
+    ),
+    (
+        "Роли и доступ",
+        "🔑",
+        "Куратор, организаторы, роль участия и ограничения",
+        "права безопасность кто может админ администратор участник санкции бан неявки",
+    ),
+    (
+        "Каналы",
+        "📣",
+        "Анонсы, голосовой канал, отзывы и журнал",
+        "куда отправлять писать публиковать анонс пост войс голосовой форум лог фидбек канал "
+        "каналы обсуждения отзывы журнал юлиан джулиан бот",
+    ),
+    (
+        "Даты и часовой пояс",
+        "🌍",
+        "Часовой пояс Julian для дат и расписания",
+        "время таймзона timezone msk мск москва смещение часы",
+    ),
+    (
+        "Напоминания",
+        "🔔",
+        "Каналы и интервалы для событий и сроков задач",
+        "уведомления напомнить дедлайны сроки интервал личка лс сообщения рассылка",
+    ),
+    (
+        "Форма отзыва",
+        "💬",
+        "Критерии оценки, комментарии и анонимность",
+        "отзывы о событии фидбек оценки вопросы анонимно анонимность форма критерии",
+    ),
+)
+GROUPS, ROLES, CHANNELS, TIMEZONE, REMINDERS, REVIEWS = range(len(SECTIONS))
 PAGE_SIZE = 25
 
 
@@ -58,16 +96,22 @@ def format_task_schedule(config):
     if not config:
         return "Выключены"
     settings = json.loads(config)
-    intervals = ", ".join(REMINDER_OFFSETS[k] for k in settings["offsets"])
+    intervals = "за " + format_offsets(settings["offsets"])
     channel = settings["channel_id"]
-    where = f"<#{channel}>" if channel else "ЛС назначенным"
+    delivery = []
+    if channel:
+        delivery.append(f"<#{channel}>")
+    if settings.get("users") or settings.get("user_id"):
+        delivery.append("ЛС")
+    where = " и ".join(delivery)
     return f"{where} · {intervals}"
 
 
 class SetupWizard(SafeView):
     def __init__(self, bot, owner):
         super().__init__(bot, owner)
-        self.step = 0
+        self.step = GROUPS
+        self.search_query = None
         self.group_id = None
         self.page = 0
         self.values = {}
@@ -108,34 +152,31 @@ class SetupWizard(SafeView):
             event_role_id=self.bot.config.event_role_id,
             timezone=str(self.bot.config.timezone),
         )
-        embed = discord.Embed(
-            title=f"{ICONS[self.step]} Настройка · {STEPS[self.step]}", color=0xA878FF
-        )
-        embed.set_footer(
-            text=f"Шаг {self.step + 1} из {len(STEPS)} · шаги можно пропускать и открывать снова"
-        )
-        menu = discord.ui.Select(
-            placeholder="Перейти к шагу",
-            row=0,
-            options=[
-                discord.SelectOption(
-                    label=label, emoji=ICONS[i], value=str(i), default=i == self.step
-                )
-                for i, label in enumerate(STEPS)
-            ],
-        )
-
-        async def change(interaction):
-            self.check(interaction)
-            await interaction.response.defer()
-            self.step = int(menu.values[0])
-            await self.redraw(interaction)
-
-        menu.callback = change
-        self.add_item(menu)
-        if self.step in (0, 4):
+        indices = list(range(len(SECTIONS)))
+        if self.search_query is not None:
+            indices = self.find_sections(self.search_query)
+            embed = discord.Embed(
+                title="🔎 Настройки · поиск",
+                description=(
+                    "\n".join(
+                        f"{SECTIONS[i][1]} **{SECTIONS[i][0]}** · {SECTIONS[i][2]}" for i in indices
+                    )
+                    if indices
+                    else "Разделы не найдены. Попробуй «канал», «роли» или «дедлайн»."
+                ),
+                color=0xA878FF,
+            )
+            if indices:
+                self.section_menu(indices)
+            self.action("Все разделы", self.open_section(self.step), row=4)
+            self.action("Поиск", self.open_search, row=4, emoji="🔎")
+            return embed
+        title, icon, _, _ = SECTIONS[self.step]
+        embed = discord.Embed(title=f"{icon} Настройка · {title}", color=0xA878FF)
+        self.section_menu(indices)
+        if self.step in (GROUPS, REMINDERS):
             await self.groups(embed)
-        elif self.step == 1:
+        elif self.step == ROLES:
             embed.description = (
                 "**Куратор бота** открывает мастер. Без выбранной роли мастер доступен всем.\n"
                 "**Администратор сервера (ADM)** открывает все рабочие команды Julian. "
@@ -158,50 +199,112 @@ class SetupWizard(SafeView):
             ]
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
-        elif self.step == 2:
+        elif self.step == CHANNELS:
+            await self.channels(embed)
+        elif self.step == TIMEZONE:
             embed.description = (
-                "Julian подставляет этот голосовой канал при анонсе события MEM. "
-                "Для конкретного анонса можно выбрать другой."
-            )
-            voice = self.values["voice_channel_id"]
-            embed.add_field(name="Голосовой канал", value=f"<#{voice}>" if voice else "Не выбран")
-            post = await self.bot.db.one(
-                "SELECT channel_id,role_id FROM announcement_defaults WHERE id=1"
-            )
-            if post:
-                mention = f"<@&{post['role_id']}>" if post["role_id"] else "без упоминания"
-                embed.add_field(
-                    name="Пост по умолчанию",
-                    value=f"<#{post['channel_id']}> · {mention}",
-                    inline=False,
-                )
-            inbox = self.values["bot_feedback_channel"]
-            embed.add_field(
-                name="Отзывы о Julian", value=f"<#{inbox}>" if inbox else "Канал не выбран"
-            )
-            self.modal("Отзывы о Julian", BotFeedbackChannel, emoji="✉️")
-            self.modal("Голосовой", VoiceForm, emoji="🔊")
-            self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
-        elif self.step == 3:
-            embed.description = (
-                f"**Сейчас:** {self.values['timezone']}\n"
-                f"Здесь Julian читает даты и время. Примеры: {EXAMPLES}."
+                f"**Сейчас** · {self.values['timezone']}\n"
+                f"Так Julian читает даты и время. Примеры: {EXAMPLES}."
             )
             self.modal("Изменить пояс", TimezoneForm, emoji="🌍")
         else:
-            embed.description = "Настройки сохраняются при отправке каждой формы."
-            embed.add_field(name="Сохранено", value=format_settings(self.values), inline=False)
-            if self.values["restriction"]:
-                embed.add_field(name="Роль ограничения", value=f"<@&{self.values['restriction']}>")
-            template = await self.bot.db.one(
-                "SELECT channel,history FROM feedback_template WHERE id=1"
+            embed.description = (
+                "После сверки явки Julian предложит участникам эту форму. "
+                "Здесь можно изменить критерии оценки. Анонимность, обязательность комментария "
+                "и место обсуждения задаются в шаблоне отзывов."
             )
-            if template:
-                embed.add_field(name="Обсуждения отзывов", value=f"<#{template['channel']}>")
-            self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
             self.modal("Пункты для оценки", CriteriaForm.build, emoji="⭐")
+            self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
+            self.action("Каналы отзывов", self.open_section(CHANNELS), row=3)
         self.navigation()
         return embed
+
+    @staticmethod
+    def find_sections(query):
+        return [
+            i
+            for i, (name, _, description, keywords) in enumerate(SECTIONS)
+            if matches_intent(query, name, description, keywords)
+        ]
+
+    def section_menu(self, indices):
+        menu = discord.ui.Select(
+            placeholder="Что настроить?",
+            row=0,
+            options=[
+                discord.SelectOption(
+                    label=SECTIONS[i][0],
+                    emoji=SECTIONS[i][1],
+                    value=str(i),
+                    description=SECTIONS[i][2],
+                    default=self.search_query is None and i == self.step,
+                )
+                for i in indices
+            ],
+        )
+
+        async def change(interaction):
+            await self.open_section(int(menu.values[0]))(interaction)
+
+        menu.callback = change
+        self.add_item(menu)
+
+    def open_section(self, section):
+        async def go(interaction):
+            self.check(interaction)
+            await interaction.response.defer()
+            self.step, self.search_query = section, None
+            await self.redraw(interaction)
+
+        return go
+
+    async def open_search(self, interaction):
+        async def find(submit, query):
+            self.check(submit)
+            await submit.response.defer()
+            indices = self.find_sections(query)
+            if len(indices) == 1:
+                self.step, self.search_query = indices[0], None
+            else:
+                self.search_query = query
+            await self.redraw(submit)
+
+        await interaction.response.send_modal(
+            NavigationSearch("Поиск настроек", "Например, форум, анонс, дедлайн", find)
+        )
+
+    async def channels(self, embed):
+        def channel(cid, empty="Не выбран"):
+            return f"<#{cid}>" if cid else empty
+
+        post = await self.bot.db.one(
+            "SELECT channel_id,role_id FROM announcement_defaults WHERE id=1"
+        )
+        template = await self.bot.db.one("SELECT channel,history FROM feedback_template WHERE id=1")
+        if template is None:
+            template = await self.bot.db.one(
+                "SELECT feedback_channel AS channel,feedback_log AS history "
+                "FROM settings WHERE id=1"
+            )
+        post, template = post or {}, template or {}
+        embed.add_field(
+            name="📣 События",
+            value=f"Пост анонса · {channel(post.get('channel_id'))}\n"
+            f"Голосовой канал · {channel(self.values['voice_channel_id'])}",
+            inline=False,
+        )
+        embed.add_field(
+            name="💬 Отзывы",
+            value=f"Обсуждения событий · {channel(template.get('channel'))}\n"
+            f"Журнал отзывов · {channel(template.get('history'), 'ЛС организатору')}\n"
+            f"Отзывы о Julian · {channel(self.values['bot_feedback_channel'])}",
+            inline=False,
+        )
+        self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
+        self.modal("Голосовой", VoiceForm, emoji="🔊")
+        self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
+        self.modal("Отзывы о Julian", BotFeedbackChannel, emoji="✉️")
+        self.action("Каналы напоминаний", self.open_section(REMINDERS), row=3, emoji="🔔")
 
     async def groups(self, embed):
         rows = await self.bot.db.rows(
@@ -237,7 +340,7 @@ class SetupWizard(SafeView):
 
             pick.callback = select
             self.add_item(pick)
-        if self.step == 0:
+        if self.step == GROUPS:
             embed.description = (
                 "**ADM** — внутренние планы и задачи команды.\n"
                 "**MEM** — события для участников, которые можно анонсировать в Discord.\n"
@@ -311,7 +414,9 @@ class SetupWizard(SafeView):
                     ),
                 )
             else:
-                embed.add_field(name="Групп пока нет", value="Создай первую на шаге «Основное».")
+                embed.add_field(
+                    name="Групп пока нет", value="Создай первую в разделе «Календарь и группы»."
+                )
         if pages > 1:
             for label, delta in (("‹ Группы", -1), ("Группы ›", 1)):
 
@@ -373,19 +478,19 @@ class SetupWizard(SafeView):
 
     def navigation(self):
         for label, delta in (("Назад", -1), ("Далее", 1)):
-
-            async def go(interaction, delta=delta):
-                await interaction.response.defer()
-                self.step += delta
-                await self.redraw(interaction)
-
-            self.action(label, go, row=4, disabled=not 0 <= self.step + delta < len(STEPS))
+            target = self.step + delta
+            self.action(
+                label, self.open_section(target), row=4, disabled=not 0 <= target < len(SECTIONS)
+            )
+        self.action("Поиск", self.open_search, row=4, emoji="🔎")
 
         async def close(interaction):
             self.stop()
-            await interaction.response.edit_message(content="Мастер закрыт.", embed=None, view=None)
+            await interaction.response.edit_message(
+                content="Настройки закрыты.", embed=None, view=None
+            )
 
-        self.action("Завершить" if self.step == len(STEPS) - 1 else "Закрыть", close, row=4)
+        self.action("Закрыть", close, row=4)
 
 
 class WizardForm(discord.ui.Modal):
