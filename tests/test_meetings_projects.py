@@ -149,7 +149,7 @@ async def test_project_links_and_role_only_access(db, planner, eid):
         await view.current_access()
     card = TaskSettings(bot, 42, child)
     embed = await card.render()
-    assert embed.title == f"ADM-{group['id']}-{child} · Экран"
+    assert embed.title == f"ADM-{group['id']}РАЗ-{child} · Экран"
     assert {r["id"] for r in await planner.task_neighbors(task)} == {parent, other}
     assert any("Связанные задачи" in (getattr(b, "label", None) or "") for b in card.children)
 
@@ -161,6 +161,7 @@ async def test_upgrade_preserves_adm_meeting_tasks(tmp_path, monkeypatch):
 
     db = Database(tmp_path / "upgrade.db")
     with monkeypatch.context() as patch:
+        patch.delitem(MIGRATIONS, 40206)
         patch.delitem(MIGRATIONS, 40205)
         await db.open()
         planner = Planner(db)
@@ -173,7 +174,7 @@ async def test_upgrade_preserves_adm_meeting_tasks(tmp_path, monkeypatch):
     await db.open()
     try:
         event = await planner.event(meeting)
-        assert not event["project"] and event["creator_id"] == 42
+        assert event["project"] and event["creator_id"] == 42
         assert [r["title"] for r in await planner.tasks(meeting)] == ["Итоги"]
         assert not await db.rows("SELECT * FROM deliveries")
         assert not await db.rows("PRAGMA foreign_key_check")

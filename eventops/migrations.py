@@ -373,6 +373,20 @@ MIGRATIONS = {
             PRIMARY KEY(first_id,second_id), CHECK(first_id<second_id))""",
         "CREATE INDEX related_reverse ON related_tasks(second_id)",
     ),
+    # Existing ADM meetings become projects once, when this database crosses 4.2.6.
+    40206: (
+        """UPDATE events SET project=1 WHERE project=0 AND EXISTS (
+            SELECT 1 FROM event_groups eg JOIN groups g ON g.id=eg.group_id
+            WHERE eg.event_id=events.id AND g.side='ADM')""",
+        """UPDATE deliveries SET status='skipped' WHERE status='queued'
+            AND (json_extract(data,'$.source')='meeting' OR
+                (json_extract(data,'$.source')='adm_notice'
+                 AND json_extract(data,'$.kind')='event'))
+            AND json_extract(data,'$.id') IN (SELECT id FROM events WHERE project=1)""",
+        "DELETE FROM meeting_sessions WHERE event_id IN (SELECT id FROM events WHERE project=1)",
+        "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
+        "(SELECT id FROM events WHERE project=1)",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

@@ -1,0 +1,129 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+from eventops.commands import AssignedView
+from eventops.db import Database
+from eventops.domain import Planner, task_code
+from eventops.migrations import MIGRATIONS
+from eventops.ui import EventsView, matching_events
+from eventops.workspace import ListFilter
+
+
+async def choices(view):
+    await view.render()
+    return {
+        int(option.value) for child in view.children for option in getattr(child, "options", ())
+    }
+
+
+async def test_catalog_filters_and_task_codes(db, planner, eid):
+    group = await planner.add_group("Разработка", "ADM", actor=42)
+    config = SimpleNamespace(timezone=ZoneInfo("UTC"), guild_id=1)
+    member = SimpleNamespace(id=44, roles=[SimpleNamespace(id=51)], bot=False)
+    guild = SimpleNamespace(fetch_member=AsyncMock(return_value=member))
+    bot = SimpleNamespace(db=db, planner=planner, config=config, get_guild=lambda _: guild)
+    ids = {}
+    for kind in ("мит", "проект", "завершённый мит", "завершённое событие"):
+        group_name = "Ивент" if kind.endswith("событие") else group["name"]
+        ids[kind] = await planner.create_event(
+            kind, 100, 200, group_name, 42, 42, description=kind, project=kind == "проект"
+        )
+        if kind.startswith("заверш"):
+            await db.write("UPDATE events SET state='done' WHERE id=?", (ids[kind],))
+
+    direct = await planner.add_task(ids["мит"], "Протокол", 43, None, None, 42)
+    role = await planner.add_task(ids["проект"], "Программа", None, None, None, 42, roles=[51])
+    free = await planner.add_task(eid, "Итоги", None, None, None, 42)
+    await planner.change_task(free, 42, state="completed")
+    view = AssignedView(bot, 42)
+    assert await choices(view) == {direct, role, free}
+    assert task_code(await planner.task(role)) == f"ADM-{group['id']}РАЗ-{role}"
+    form = ListFilter(view, groups=await planner.groups())
+    assert f"#{group['id']} · Разработка" in {opt.label for opt in form.group.options}
+    view.group_filter = group["id"]
+    assert await choices(view) == {direct, role}
+    view.assignee_filter, view.assignee_role = 51, True
+    assert await choices(view) == {role}
+    view.assignee_filter, view.assignee_role = 44, False
+    assert await choices(view) == {role}
+    member.roles.clear()
+    assert await choices(view) == set()
+    view.assignee_filter = view.group_filter = None
+    view.state_filter = "done"
+    assert await choices(view) == {free}
+
+    for kind, active, finished in (
+        ("meet", ids["мит"], ids["завершённый мит"]),
+        ("event", eid, ids["завершённое событие"]),
+    ):
+        view = EventsView(bot, 42, "", kind=kind)
+        assert await choices(view) == {active}
+        assert {r["id"] for r in await matching_events(bot, "", kind=kind)} == {active}
+        view.state_filter = "done"
+        assert await choices(view) == {finished}
+    assert await choices(EventsView(bot, 42, "", kind="project")) == {ids["проект"]}
+    assert {r["id"] for r in await planner.list_events(0, 300, private=True, completed=True)} == {
+        ids["завершённый мит"],
+        ids["завершённое событие"],
+    }
+
+
+async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch):
+    db = Database(tmp_path / "existing.sqlite3")
+    planner = Planner(db)
+    with monkeypatch.context() as patch:
+        patch.delitem(MIGRATIONS, 40206)
+        await db.open()
+        try:
+            for name, side in (("Штаб", "ADM"), ("Общие", "MEM")):
+                await planner.add_group(name, side, actor=42)
+            old, project, public = [
+                await planner.create_event(
+                    name, None, None, group, 42, 42, description=name, project=is_project
+                )
+                for name, group, is_project in (
+                    ("Сбор", "Штаб", False),
+                    ("План", "Штаб", True),
+                    ("Игра", "Общие", False),
+                )
+            ]
+            task = await planner.add_task(old, "Список", 43, None, None, 42)
+            await db.write("INSERT INTO meeting_sessions VALUES(?,?,?,?)", (old, 42, 110, 1))
+            for source, kind, key in (
+                ("meeting", "invite", old),
+                ("adm_notice", "event", old),
+                ("adm_notice", "task", task),
+            ):
+                payload = json.dumps(dict(source=source, kind=kind, id=key))
+                await db.write(
+                    "INSERT INTO deliveries(operation,actor_id,kind,target,data) "
+                    "VALUES(?,42,'dm',43,?)",
+                    (kind, payload),
+                )
+        finally:
+            await db.close()
+    await db.open()
+    try:
+        assert (await db.one("PRAGMA user_version"))["user_version"] == 40206
+        assert (
+            (await planner.event(old))["project"] == (await planner.event(project))["project"] == 1
+        )
+        assert not (await planner.event(public))["project"]
+        assert [r["id"] for r in await planner.assigned_tasks(43)] == [task]
+        assert not await db.rows("SELECT * FROM meeting_sessions")
+        assert {r["operation"]: r["status"] for r in await db.rows("SELECT * FROM deliveries")} == {
+            "invite": "skipped",
+            "event": "skipped",
+            "task": "queued",
+        }
+        new = await planner.create_event("Пятница", None, None, "Штаб", 42, 42, description="Сбор")
+    finally:
+        await db.close()
+    await db.open()
+    try:
+        assert not (await planner.event(new))["project"]
+        assert not await db.rows("PRAGMA foreign_key_check")
+    finally:
+        await db.close()

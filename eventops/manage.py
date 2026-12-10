@@ -140,7 +140,7 @@ def install_management(bot, org):
         view = GrepView(bot, interaction.user.id, filters)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-    @org.command(name="диагностика", description="Сверка, очередь и хранение")
+    @org.get_command("сервис").command(name="диагностика", description="Сверка, очередь и хранение")
     async def diagnostics(
         interaction: discord.Interaction,
         восстановление: app_commands.Range[int, 1, 90] | None = None,
