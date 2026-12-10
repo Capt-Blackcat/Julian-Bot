@@ -477,12 +477,13 @@ async def test_adm_card_preview_and_revoke(adm_env, db, planner, eid):
     await public.render()
     assert not any(getattr(c, "label", "") == "Роль и повторы" for c in public.children)
     task = await planner.add_task(event, "Задача", 43, None, None, 42)
-    for card in [TaskSettings(bot, actor.id, task), EventActions(TaskView(bot, actor.id, event))]:
+    for card, label in [
+        (TaskSettings(bot, actor.id, task), "Периодические напоминания"),
+        (EventActions(TaskView(bot, actor.id, event)), "Роль и повторы"),
+    ]:
         await card.render()
         assert len(card.to_components()) <= 5
-        await next(
-            c for c in card.children if getattr(c, "label", "") == "Роль и повторы"
-        ).callback(i)
+        await next(c for c in card.children if getattr(c, "label", "") == label).callback(i)
         form = i.response.send_modal.await_args.args[0]
         assert len(form.to_dict()["components"]) == 4
     form.mode._values = ["now"]

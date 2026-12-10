@@ -753,6 +753,7 @@ class TaskView(SafeView):
             stage = task_stage(row)
             status = TASK_STATE_LABELS[stage]
             indent = " " * depth
+            project_title = f"{indent}{escaped(row['title'])}\n" if event["project"] else ""
             embed.add_field(
                 name=(
                     f"{indent}{branch}{TASK_STATES[stage]} {task_code(row)}"
@@ -760,7 +761,7 @@ class TaskView(SafeView):
                     else f"{indent}{branch}{TASK_STATES[stage]} #{row['id']} · {row['title']}"
                 ),
                 value=(
-                    f"{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
+                    f"{project_title}{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
                     f"{assignment_line(row)}{problem}"
                 )[:680],
                 inline=False,
@@ -921,6 +922,21 @@ class TaskView(SafeView):
 
         if event["side"] == "ADM":
             if event["project"]:
+                send = discord.ui.Button(
+                    label="Отправить проект",
+                    emoji="📨",
+                    row=2,
+                    disabled=not any(task["state"] != "done" for task in self.rows),
+                )
+
+                async def send_project(interaction):
+                    from .deliveries import ProjectNotice
+
+                    require_organizer(self.bot, interaction, user_id=self.user_id)
+                    await interaction.response.send_modal(ProjectNotice(self))
+
+                send.callback = send_project
+                self.add_item(send)
                 await add_event_stage(self, event, row=4)
                 actions = discord.ui.Button(label="Действия проекта", row=3)
 

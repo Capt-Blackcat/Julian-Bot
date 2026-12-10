@@ -305,7 +305,8 @@ async def add_controls(card, embed, kind, subject, row):
             f"{cadence(saved['days'])}{next_time}",
             inline=False,
         )
-    button = discord.ui.Button(label="Роль и повторы", emoji="📣", row=row)
+    label = "Периодические напоминания" if kind == "task" else "Роль и повторы"
+    button = discord.ui.Button(label=label, emoji="📣", row=row)
 
     async def open_form(interaction):
         require_organizer(card.bot, interaction, user_id=card.user_id)

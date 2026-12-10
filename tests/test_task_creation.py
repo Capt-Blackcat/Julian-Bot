@@ -1126,3 +1126,66 @@ async def test_post_edit_claims_before_discord_write(task_ui):
     assert post.edit.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     assert "attachments" not in post.edit.await_args.kwargs
     assert await card.bot.db.one("SELECT 1 FROM changes WHERE operation='post.edit'")
+
+
+async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner):
+    from eventops.deliveries import delivery_body
+
+    root, i, member, _ = task_ui
+    role = Mock(spec=discord.Role, id=8, guild=i.guild, members=[member])
+    member.roles = [role]
+    i.guild.get_role = {8: role}.get
+    i.guild.fetch_member = AsyncMock(side_effect=i.guild.get_member)
+    group = await planner.add_group("Разработка", "ADM", actor=42)
+    project = await planner.create_event(
+        "Проект для рассылки",
+        None,
+        None,
+        None,
+        42,
+        42,
+        group_id=group["id"],
+        description="Цель проекта",
+        project=True,
+    )
+    full_title = "Открытая " + "А" * 151
+    parent = await planner.add_task(project, full_title, None, None, None, 42)
+    child = await planner.add_task(
+        project, "Подзадача", None, parent, None, 42, description="Подготовить черновик"
+    )
+    for title, status in (("Закрытая", "completed"), ("Снятая", "canceled")):
+        task = await planner.add_task(project, title, None, None, None, 42)
+        await planner.change_task(task, 42, state=status)
+    card = TaskView(root.bot, 42, project)
+    card.expanded.add(parent)
+    fields = (await card.render()).fields
+    names = {field.name.split()[-1]: field.value.splitlines()[0].strip() for field in fields}
+    assert names[f"ADM-{group['id']}РАЗ-{parent}"] == full_title
+    assert names[f"ADM-{group['id']}РАЗ-{child}"] == "Подзадача"
+    await click_button(card, i, "Отправить проект")
+    form = i.response.send_modal.await_args.args[0]
+    for values, expected in (([], 42), ([member], 43), ([role], 43)):
+        form.recipient._values = values
+        await form.on_submit(i)
+        preview = i.followup.send.await_args.kwargs
+        assert "Открытых задач · 2" in preview["content"]
+        assert [uid for _, uid, _ in preview["view"].targets] == [expected]
+    assert not await db.rows("SELECT * FROM deliveries")
+    confirmation = preview["view"]
+    await confirmation.confirm.callback(i)
+    with pytest.raises(UserError, match="закрыто"):
+        await confirmation.confirm.callback(i)
+    (row,) = await db.rows("SELECT * FROM deliveries")
+    recipient, body, options = await delivery_body(root.bot, i.guild, row)
+    assert recipient is member
+    assert "Открытая" in body and "Подготовить черновик" in body
+    assert "Закрытая" not in body and "Снятая" not in body
+    assert options["allowed_mentions"].to_dict() == {"parse": []}
+    await planner.change_task(parent, 42, description="А" * 1400)
+    await planner.change_task(child, 42, description="Б" * 1400)
+    _, body, options = await delivery_body(root.bot, i.guild, row)
+    assert len(body) < 2000
+    report = options["file"].fp.read().decode("utf-8-sig")
+    assert "А" * 1400 in report and "Б" * 1400 in report
+    member.roles.clear()
+    assert await delivery_body(root.bot, i.guild, row) is None

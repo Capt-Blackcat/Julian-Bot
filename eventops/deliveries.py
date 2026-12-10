@@ -15,12 +15,15 @@ from .access import organizer, require_home, staff, staff_channel, verified_memb
 from .bot_feedback import dm_text, interaction_text
 from .domain import (
     ENTRY_NAMES,
+    TASK_STATE_LABELS,
     UserError,
     assigned_member,
     audience_ids,
     entry_kind,
     group_key,
     record_change,
+    task_code,
+    task_stage,
 )
 from .notice_cards import task_notice
 from .notifications import destination
@@ -33,6 +36,8 @@ from .ui import (
     matching_events,
     require_organizer,
     selected_channel,
+    selection,
+    stamp,
 )
 
 log = logging.getLogger(__name__)
@@ -118,6 +123,8 @@ async def delivery_body(bot, guild, row):
     view = None
     summary = None
     details = None
+    if source == "project":
+        return await project_delivery(bot, data, member)
     if source == "meeting":
         from .meetings import delivery
 
@@ -417,6 +424,103 @@ async def preview(interaction, bot, targets, body, *, task_card=None):
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+
+async def open_project_tasks(bot, project_id):
+    return [task for task in await bot.planner.tasks(project_id) if task["state"] != "done"]
+
+
+async def project_delivery(bot, data, member):
+    project = await bot.planner.event(data["id"])
+    if (
+        not member
+        or not project
+        or entry_kind(project) != "project"
+        or (data["assignees_only"] and not assigned_member(project, member))
+    ):
+        return None
+    tasks = await open_project_tasks(bot, project["id"])
+    if not tasks:
+        return None
+    title = f"Проект #{project['id']} · {project['title']}"
+    header = f"{title}\nОткрытых задач · {len(tasks)}"
+    lines = [header]
+    if project["description"]:
+        lines.append(project["description"])
+    tz = bot.config.timezone
+    for task in tasks:
+        stage = TASK_STATE_LABELS[task_stage(task)]
+        deadline = stamp(task["deadline"], tz) if task["deadline"] is not None else "не задан"
+        line = f"{task_code(task)} · {task['title']}\n{stage} · Срок: {deadline}"
+        if task["description"]:
+            line += "\n" + task["description"]
+        lines.append(line)
+    report = "\n\n".join(lines)
+    options = {"allowed_mentions": discord.AllowedMentions.none()}
+    body = dm_text(escaped(report))
+    # Count UTF-16 code units to leave room for astral emoji in Discord.
+    if len(body.encode("utf-16-le")) > 2 * 2000:
+        body = dm_text(f"{escaped(header)}\nВсе открытые задачи в приложенном файле.")
+        options["file"] = discord.File(
+            io.BytesIO(report.encode("utf-8-sig")), filename=f"julian-project-{project['id']}.txt"
+        )
+    return member, body, options
+
+
+class ProjectNotice(discord.ui.Modal, title="Отправить открытые задачи проекта"):
+    def __init__(self, card):
+        super().__init__(timeout=600)
+        self.card = card
+        self.recipient = discord.ui.MentionableSelect(
+            placeholder="Найди роль или участника", min_values=0, required=False
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="Кому отправить в ЛС",
+                description="Оставь пустым для всех ответственных проекта.",
+                component=self.recipient,
+            )
+        )
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        project = await card.bot.planner.event(card.event_id)
+        if not project or entry_kind(project) != "project":
+            raise UserError("Проект недоступен.")
+        tasks = await open_project_tasks(card.bot, card.event_id)
+        if not tasks:
+            raise UserError("В проекте нет открытых задач.")
+        users, roles = selection(interaction, self.recipient.values)
+        role_id = next(iter(roles), None)
+        assignees_only = not (users or roles)
+        if role_id:
+            role = interaction.guild.get_role(role_id)
+            if role is None:
+                raise UserError("Роль больше недоступна.")
+            users = sorted({member.id for member in role.members if not member.bot})
+        elif assignees_only:
+            users = audience_ids(interaction.guild, project)
+        data = {
+            "source": "project",
+            "id": card.event_id,
+            "audience_role": role_id,
+            "assignees_only": assignees_only,
+        }
+        audience = " ".join(f"<@{uid}>" for uid in users[:50])
+        await preview(
+            interaction,
+            card.bot,
+            [("dm", uid, data) for uid in users],
+            f"Проект #{card.event_id} · **{escaped(project['title'])}**\n"
+            f"Открытых задач · {len(tasks)}\n"
+            f"Каждый получит все задачи, открытые на момент отправки. ЛС · {len(users)}\n"
+            f"{audience}",
+        )
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class TaskNotice(discord.ui.Modal, title="Уведомить о задаче"):
