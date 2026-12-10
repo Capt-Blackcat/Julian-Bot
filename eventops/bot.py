@@ -65,7 +65,9 @@ class EventBot(discord.Client):
 
         await refresh_protection(self)
         self.add_view(PublicPanel(self))
-        self.add_dynamic_items(CommunityButton, OpenTask)
+        from .meetings import MeetingButton
+
+        self.add_dynamic_items(CommunityButton, OpenTask, MeetingButton)
         await self.sync_commands()
         self.worker.start()
         self.notification_worker.start()

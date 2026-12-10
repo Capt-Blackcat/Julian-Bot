@@ -7,7 +7,7 @@ import discord
 
 from .access import staff
 from .bot_feedback import interaction_text
-from .domain import TASK_STATE_LABELS, UserError, assignee_ids, task_stage
+from .domain import TASK_STATE_LABELS, UserError, assigned_member, assignee_ids, task_stage
 from .ui import error_reply, escaped, parse_deadline
 
 
@@ -21,8 +21,9 @@ async def task_access(bot, task_id, user_id, guild_id, *, member_only=False):
         raise UserError("Задача недоступна.") from exc
     task = await bot.planner.task(task_id)
     admin = not (member_only or member.bot) and staff(guild, member, bot.config.organizer_role_id)
-    if not task or member.bot or not (admin or user_id in assignee_ids(task)):
+    if not task or member.bot or not (admin or assigned_member(task, member)):
         raise UserError("Задача недоступна.")
+    task["viewer_roles"] = [r.id for r in member.roles]
     return task, admin
 
 
@@ -141,7 +142,7 @@ class MemberTask(discord.ui.View):
 
     async def mutate(self, interaction, state, problem=None):
         revision = self.revision
-        _, admin = await self.check(interaction)
+        task, admin = await self.check(interaction)
         await interaction.response.defer()
         await self.bot.planner.change_task(
             self.task_id,
@@ -149,6 +150,7 @@ class MemberTask(discord.ui.View):
             state=state,
             problem=problem,
             assigned_only=not admin,
+            actor_roles=task["viewer_roles"],
             expected=revision,
         )
         await interaction.edit_original_response(embed=await self.render(), view=self)

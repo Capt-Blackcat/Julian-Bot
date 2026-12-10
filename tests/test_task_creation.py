@@ -152,7 +152,13 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
         await planner.add_task(eid, f"Existing {index}", 42, None, None, 42)
     form = await open_form(view, interaction, "Добавить задачу")
     fields = form.to_dict()["components"]
-    assert [field["component"]["type"] for field in fields] == [4, 4, 5, 4, 8]
+    assert [field["component"]["type"] for field in fields] == [
+        4,
+        4,
+        discord.ComponentType.mentionable_select.value,
+        4,
+        8,
+    ]
     assert [field["component"].get("required", True) for field in fields] == [
         True,
         False,
@@ -861,7 +867,13 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     await actions.render()
     assert not any(getattr(component, "label", "") == "В архив" for component in actions.children)
     stage = actions.children[0]
-    assert {option.value for option in stage.options} == {"draft", "planning", "done", "canceled"}
+    assert {option.value for option in stage.options} == {
+        "draft",
+        "planning",
+        "done",
+        "canceled",
+        "announce",
+    }
     stage._values = ["canceled"]
     await stage.callback(interaction)
     prompt = interaction.response.edit_message.await_args.kwargs["view"]
@@ -949,13 +961,15 @@ async def test_card_completes_internal_work_and_member_attendance(task_ui, plann
     admin = TaskView(card.bot, 42, internal)
     assert "ADM" in (await admin.render()).description
     tid = await planner.add_task(internal, "Тест", None, None, None, 42)
-    assert "В очереди" in (await admin.render()).fields[0].value
+    await click_button(admin, i, "Задачи")
+    project = i.edit_original_response.await_args.kwargs["view"]
+    assert "В очереди" in (await project.render()).fields[0].value
     await planner.change_task(tid, 42, state="blocked", problem="Проверка")
-    assert "Проблема" in (await admin.render()).fields[0].value
+    assert "Проблема" in (await project.render()).fields[0].value
     with pytest.raises(UserError):
         await transition(admin, "done")
     await planner.change_task(tid, 42, state="todo")
-    await click_button(admin, i, "Завершить")
+    await click_button(project, i, "Завершить")
     await transition(admin, "done")
     assert (await planner.event(internal))["state"] == "done"
     assert not await card.bot.db.one("SELECT 1 FROM event_closures")
@@ -968,3 +982,36 @@ async def test_card_completes_internal_work_and_member_attendance(task_ui, plann
     assert (await planner.event(eid))["state"] == "done"
     assert await card.bot.db.one("SELECT 1 FROM attendance WHERE user_id=43 AND status='present'")
     assert await card.bot.db.one("SELECT 1 FROM jobs WHERE kind='review_setup'")
+
+
+async def test_card_announcement_requires_two_confirmations(task_ui):
+    from eventops.ui import CardAnnouncement, PublishConfirmation
+
+    card, i, _, channel = task_ui
+    voice = Mock(spec=discord.VoiceChannel, id=77)
+    i.guild.get_channel = {77: voice, 123: channel}.get
+    card.bot.roles.announce = AsyncMock(return_value=987)
+    card.bot.notifier.post_announcement = AsyncMock(return_value="sent")
+    await card.bot.planner.edit_event(
+        card.event_id, 42, starts=int(time.time()) + 3600, ends=int(time.time()) + 7200
+    )
+    await card.render()
+    menu = next(c for c in card.children if getattr(c, "placeholder", None) == "Статус события")
+    menu._values = ["announce"]
+    await menu.callback(i)
+    form = i.response.send_modal.await_args.args[0]
+    assert isinstance(form, CardAnnouncement)
+    form.voice._values = [voice]
+    form.post._values = [channel]
+    await form.on_submit(i)
+    card.bot.roles.announce.assert_not_awaited()
+    final = i.edit_original_response.await_args.kwargs["view"]
+    assert isinstance(final, PublishConfirmation) and final.post == (123, None)
+    i.user.roles = []
+    with pytest.raises(UserError):
+        await final.confirm.callback(i)
+    card.bot.roles.announce.assert_not_awaited()
+    i.user.roles = [SimpleNamespace(id=3)]
+    await final.confirm.callback(i)
+    await final.confirm.callback(i)
+    card.bot.roles.announce.assert_awaited_once()

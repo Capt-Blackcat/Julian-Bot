@@ -358,9 +358,11 @@ class Community:
             status = "skipped"
             try:
                 task = await self.bot.planner.task(job["task_id"])
-                if task and str(job["user_id"]) in json.loads(task["assignments"]):
+                from .domain import assigned_member
+
+                if task:
                     member = await verified_member(guild, job["user_id"])
-                    if member:
+                    if member and assigned_member(task, member):
                         actor = job["actor_id"]
                         due = (
                             stamp(task["deadline"], self.bot.config.timezone)
@@ -710,12 +712,12 @@ class Community:
         info = await self.review_info(event_id)
         if not info or info["recorded_at"] is not None:
             return "skipped"
-        leads = await self.db.rows(
-            "SELECT user_id FROM event_assignees WHERE event_id=?", (event_id,)
-        )
+        from .domain import audience_ids
+
+        event = await self.bot.planner.event(event_id)
         recipients = set()
-        for lead in leads:
-            member = await self.member(guild, lead["user_id"])
+        for uid in audience_ids(guild, event) if event else ():
+            member = await self.member(guild, uid)
             if member and staff(guild, member, self.bot.config.organizer_role_id):
                 recipients.add(member.id)
         if not recipients:

@@ -87,7 +87,19 @@ async def inspect_plan(conn, plan):
     people = await read_assignees(conn, "event", event["id"]) if plan.people and not root else []
     for task in tasks:
         task["people"] = await read_assignees(conn, "task", task["id"]) if plan.people else []
+    relations = []
+    if plan.dependencies and selected:
+        for row in await conn.execute_fetchall(
+            "SELECT first_id,second_id FROM related_tasks WHERE first_id IN "
+            "(SELECT value FROM json_each(?)) OR second_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(selected)),) * 2,
+        ):
+            if set(row) <= selected:
+                relations.append(tuple(row))
+            else:
+                skipped += 1
     state = {
+        "relations": relations,
         "plan": asdict(plan),
         "title": title,
         "event": event,
@@ -158,6 +170,17 @@ async def apply_clone(db, plan, actor, token, expected):
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
                 [(target, group["id"]) for group in state["groups"]],
             )
+            await conn.execute(
+                "UPDATE events SET project=?,role_ids=?,lead_id=? WHERE id=?",
+                (
+                    event["project"],
+                    event["role_ids"] if plan.people else "[]",
+                    (event["lead_id"] or event["creator_id"])
+                    if plan.people and event["side"] == "ADM" and not event["project"]
+                    else None,
+                    target,
+                ),
+            )
             await write_assignees(conn, "event", target, state["people"])
         else:
             target = state["dest"]
@@ -194,6 +217,10 @@ async def apply_clone(db, plan, actor, token, expected):
                 ),
             )
             mapping[task["id"]] = cursor.lastrowid
+            if plan.people:
+                await conn.execute(
+                    "UPDATE tasks SET role_ids=? WHERE id=?", (task["role_ids"], cursor.lastrowid)
+                )
             await update_task_assignees(conn, cursor.lastrowid, [], task["people"], actor)
         for task in state["tasks"]:
             old_id = task["id"]
@@ -207,6 +234,10 @@ async def apply_clone(db, plan, actor, token, expected):
                 "UPDATE tasks SET parent_id=?,depends_on=? WHERE id=?",
                 (parent, depends, mapping[old_id]),
             )
+        await conn.executemany(
+            "INSERT INTO related_tasks VALUES(?,?)",
+            [sorted((mapping[a], mapping[b])) for a, b in state["relations"]],
+        )
         await validate_dependencies(conn, target)
         result = target if plan.kind == "event" else mapping[plan.source]
         if plan.kind == "task":

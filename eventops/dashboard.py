@@ -91,6 +91,12 @@ class OrganizerDashboard(SafeView):
         self.clear_items()
         for label, emoji, row, factory in (
             ("События", "🗓", 0, lambda: EventsView(bot, uid, "", return_to=self)),
+            (
+                "Проекты задач",
+                "🗂",
+                0,
+                lambda: EventsView(bot, uid, "", return_to=self, projects=True),
+            ),
             ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, uid, return_to=self)),
             ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
             ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),

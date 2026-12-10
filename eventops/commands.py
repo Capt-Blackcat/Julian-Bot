@@ -353,20 +353,25 @@ def install_commands(bot):
         interaction: discord.Interaction,
         событие: int,
         название: str,
-        ответственный: discord.Member | None = None,
+        ответственный: discord.Member | discord.Role | None = None,
         родитель: int | None = None,
         зависит_от: int | None = None,
         описание: str | None = None,
         дедлайн: str | None = None,
     ):
         await privileged(bot, interaction)
+        from .ui import selection
+
+        people, roles = selection(interaction, [ответственный or interaction.user])
         tid = await bot.planner.add_task(
             событие,
             название,
-            ответственный.id if ответственный else interaction.user.id,
+            people,
             родитель,
             зависит_от,
             interaction.user.id,
+            roles=roles,
+            notified_roles=[m.id for m in ответственный.members if not m.bot] if roles else (),
             description=описание or "",
             deadline=parse_deadline(дедлайн or "", bot.config.timezone),
         )
@@ -619,7 +624,11 @@ class AssignedView(ResultsView):
         self.return_to = return_to
 
     async def render(self):
-        rows = await self.bot.planner.assigned_tasks(self.owner_id)
+        from .domain import member_roles
+
+        rows = await self.bot.planner.assigned_tasks(
+            self.owner_id, roles=await member_roles(self.bot, self.owner_id)
+        )
         total = max(1, (len(rows) + 7) // 8)
         self.page = max(0, min(self.page, total - 1))
         shown = rows[self.page * 8 : (self.page + 1) * 8]
@@ -633,7 +642,11 @@ class AssignedView(ResultsView):
                 f"<@{task['assigned_by']}>" if task["assigned_by"] is not None else "Нет записи"
             )
             embed.add_field(
-                name=f"{TASK_STATES[task_stage(task)]} {task['title']}",
+                name=(
+                    f"ADM-{task['group_no']}-{task['id']}"
+                    if task["side"] == "ADM"
+                    else f"{TASK_STATES[task_stage(task)]} {task['title']}"
+                ),
                 value=(
                     f"{TASK_STATE_LABELS[task_stage(task)]} · "
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"
@@ -651,7 +664,11 @@ class AssignedView(ResultsView):
                 row=0,
                 options=[
                     discord.SelectOption(
-                        label=t["title"][:100],
+                        label=(
+                            f"ADM-{t['group_no']}-{t['id']}"
+                            if t["side"] == "ADM"
+                            else t["title"][:100]
+                        ),
                         value=str(t["id"]),
                         description=t["event_title"][:100],
                     )

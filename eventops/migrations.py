@@ -339,6 +339,40 @@ MIGRATIONS = {
             DELETE FROM adm_notices WHERE kind='task' AND subject_id=NEW.id;
             END""",
     ),
+    40205: (
+        "ALTER TABLE events ADD COLUMN project INTEGER NOT NULL DEFAULT 0 CHECK(project IN (0,1))",
+        "ALTER TABLE events ADD COLUMN lead_id INTEGER",
+        "ALTER TABLE events ADD COLUMN role_ids TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE tasks ADD COLUMN role_ids TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE events ADD COLUMN meeting_revision INTEGER NOT NULL DEFAULT 1",
+        """CREATE TABLE meeting_sessions (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id), actor_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            sent_revision INTEGER NOT NULL DEFAULT 0)""",
+        """CREATE TABLE meeting_invitees (
+            event_id INTEGER NOT NULL REFERENCES events(id), revision INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, PRIMARY KEY(event_id,revision,user_id))""",
+        """CREATE TRIGGER close_meeting AFTER UPDATE OF state,archived ON events
+            WHEN NEW.archived OR NEW.state IN ('done','canceled')
+            BEGIN DELETE FROM meeting_sessions WHERE event_id=NEW.id; END""",
+        """CREATE TABLE meeting_answers (
+            event_id INTEGER NOT NULL REFERENCES events(id), user_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL, PRIMARY KEY(event_id,user_id))""",
+        """CREATE TABLE meeting_proposals (
+            id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id),
+            revision INTEGER NOT NULL, user_id INTEGER NOT NULL, starts INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', UNIQUE(event_id,revision,user_id,starts))""",
+        """CREATE TRIGGER invalidate_meeting AFTER UPDATE OF
+            starts,lead_id,role_ids,state,archived ON events
+            WHEN OLD.starts IS NOT NEW.starts OR OLD.lead_id IS NOT NEW.lead_id
+            OR OLD.role_ids != NEW.role_ids OR (OLD.archived AND NOT NEW.archived)
+            OR (OLD.state IN ('done','canceled') AND NEW.state NOT IN ('done','canceled'))
+            BEGIN UPDATE events SET meeting_revision=meeting_revision+1 WHERE id=NEW.id; END""",
+        """CREATE TABLE related_tasks (
+            first_id INTEGER REFERENCES tasks(id), second_id INTEGER REFERENCES tasks(id),
+            PRIMARY KEY(first_id,second_id), CHECK(first_id<second_id))""",
+        "CREATE INDEX related_reverse ON related_tasks(second_id)",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

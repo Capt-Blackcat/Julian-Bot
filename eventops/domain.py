@@ -66,7 +66,8 @@ EVENT_ORDER = (
     "starts IS NOT NULL, starts IS NULL AND deadline IS NULL, COALESCE(starts,deadline),id"
 )
 TASK_FIELDS = """
-t.*, (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
+t.*, (SELECT min(group_id) FROM event_groups WHERE event_id=t.event_id) AS group_no,
+(SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
 (SELECT json_group_object(user_id,assigned_by) FROM task_assignees WHERE task_id=t.id)
  AS assignments
 """
@@ -260,6 +261,40 @@ def assignee_ids(row):
     return sorted(map(int, row["assignees"].split(","))) if row["assignees"] else []
 
 
+def role_ids(row):
+    return json.loads(row.get("role_ids", "[]"))
+
+
+async def member_roles(bot, uid):
+    """Use current Discord membership before showing role-assigned work."""
+    assigned = await bot.db.one(
+        "SELECT 1 FROM tasks WHERE role_ids!='[]' AND archived=0 UNION ALL "
+        "SELECT 1 FROM events WHERE role_ids!='[]' AND archived=0 LIMIT 1"
+    )
+    if not assigned:
+        return []
+    from .access import verified_member
+
+    guild = bot.get_guild(bot.config.guild_id)
+    member = await verified_member(guild, uid) if guild else None
+    return [r.id for r in member.roles] if member else []
+
+
+def assigned_member(row, member):
+    return member.id in assignee_ids(row) or bool(
+        set(role_ids(row)).intersection(role.id for role in getattr(member, "roles", ()))
+    )
+
+
+def audience_ids(guild, row):
+    ids = set(assignee_ids(row))
+    for role_id in role_ids(row):
+        role = guild.get_role(role_id)
+        if role and role_id != guild.id:
+            ids.update(m.id for m in role.members if not m.bot)
+    return sorted(ids)
+
+
 def normalize_people(value):
     if isinstance(value, int):
         value = [value]
@@ -296,9 +331,16 @@ async def update_task_assignees(conn, task_id, previous, people, actor):
             [(task_id, user_id, actor) for user_id in added],
         )
         await conn.executemany(
-            "INSERT INTO task_assignment_dm(task_id,user_id,actor_id) VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO task_assignment_dm(task_id,user_id,actor_id) VALUES(?,?,?)",
             [(task_id, user_id, actor) for user_id in added],
         )
+
+
+async def queue_role_assignments(conn, task_id, actor, members):
+    await conn.executemany(
+        "INSERT OR IGNORE INTO task_assignment_dm(task_id,user_id,actor_id) VALUES(?,?,?)",
+        [(task_id, uid, actor) for uid in members],
+    )
 
 
 async def read_assignees(conn, kind, item_id):
@@ -309,10 +351,17 @@ async def read_assignees(conn, kind, item_id):
     return [row["user_id"] for row in rows]
 
 
+async def require_dependency(conn, event_id, task_id):
+    task = await require_task(conn, task_id)
+    if task["event_id"] != event_id:
+        for eid in (event_id, task["event_id"]):
+            if (await require_event(conn, eid))["side"] != "ADM":
+                raise UserError("Между проектами можно связывать только задачи ADM.")
+    return task
+
+
 async def validate_dependencies(conn, event_id):
-    rows = await conn.execute_fetchall(
-        "SELECT id,parent_id,depends_on FROM tasks WHERE event_id=? AND archived=0", (event_id,)
-    )
+    rows = await conn.execute_fetchall("SELECT id,parent_id,depends_on FROM tasks WHERE archived=0")
     graph = {row["id"]: [] for row in rows}
     for row in rows:
         if row["parent_id"]:
@@ -382,6 +431,7 @@ class Planner:
         deadline=None,
         group_id=None,
         reminder_offsets=None,
+        project=False,
     ):
         reminder_offsets = encode_event_offsets(reminder_offsets)
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
@@ -415,7 +465,7 @@ class Planner:
             await write_assignees(conn, "event", cur.lastrowid, people)
             if group_id is not None:
                 entry = await fetch_one(
-                    conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+                    conn, "SELECT id,name,side FROM groups WHERE id=? AND archived=0", (group_id,)
                 )
             elif group:
                 entry = await fetch_one(
@@ -431,6 +481,10 @@ class Planner:
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
                 (cur.lastrowid, entry["id"]),
             )
+            if project:
+                if (await require_event(conn, cur.lastrowid))["side"] != "ADM":
+                    raise UserError("Для проекта задач нужна группа ADM.")
+                await conn.execute("UPDATE events SET project=1 WHERE id=?", (cur.lastrowid,))
             groups = [entry["name"]]
             await audit(
                 conn,
@@ -444,20 +498,34 @@ class Planner:
                     "ends": ends,
                     "deadline": deadline,
                     "groups": groups,
+                    "project": project,
                     "assignees": people,
                     "reminder_offsets": json.loads(reminder_offsets) if reminder_offsets else None,
                 },
             )
             return cur.lastrowid
 
-    async def edit_event(self, event_id, actor, *, assignees=..., **changes):
+    async def edit_event(
+        self, event_id, actor, *, assignees=..., roles=..., lead=..., expected_team=None, **changes
+    ):
         if assignees is not ...:
             changes["owner_id"] = assignees
         allowed = {*NATIVE_EVENT_FIELDS, "owner_id", "state", "deadline"}
-        if not changes or set(changes) - allowed:
+        if (not changes and roles is ... and lead is ...) or set(changes) - allowed:
             raise UserError("Не указаны допустимые изменения.")
         async with self.db.transaction() as conn:
             old = await require_event(conn, event_id)
+            if expected_team is not None and old["meeting_revision"] != expected_team:
+                raise UserError("Состав или время изменились. Открой карточку заново.")
+            if (
+                "starts" in changes
+                and changes["starts"] != old["starts"]
+                and actor != (old["lead_id"] or old["creator_id"] or old["owner_id"])
+                and await fetch_one(
+                    conn, "SELECT 1 FROM meeting_sessions WHERE event_id=?", (event_id,)
+                )
+            ):
+                raise UserError("Время разосланного мита меняет его организатор.")
             state = changes.get("state", old["state"])
             if state not in EVENT_STATES:
                 raise UserError("Неизвестный статус события.")
@@ -506,11 +574,28 @@ class Planner:
                 for k in fields
                 if k != "owner_id" and old[k] != new[k]
             }
+            if roles is not ... and role_ids(old) != normalize_people(roles):
+                await conn.execute(
+                    "UPDATE events SET role_ids=? WHERE id=?",
+                    (json.dumps(normalize_people(roles)), event_id),
+                )
+                detail["roles"] = {"was": role_ids(old), "now": normalize_people(roles)}
+            if lead is not ... and lead != old["lead_id"]:
+                if not lead or old["side"] != "ADM" or old["project"]:
+                    raise UserError("Организатор нужен для мита ADM.")
+                await conn.execute("UPDATE events SET lead_id=? WHERE id=?", (lead, event_id))
+                detail["lead"] = {"was": old["lead_id"], "now": lead}
             if people is not None:
                 previous = await read_assignees(conn, "event", event_id)
                 if previous != people:
                     await write_assignees(conn, "event", event_id, people)
+                    await conn.execute(
+                        "UPDATE events SET meeting_revision=meeting_revision+1 WHERE id=?",
+                        (event_id,),
+                    )
                     detail["assignees"] = {"was": previous, "now": people}
+            if detail.keys() & {"roles", "lead", "assignees"}:
+                await conn.execute("DELETE FROM meeting_sessions WHERE event_id=?", (event_id,))
             if detail:
                 await conn.execute(
                     "UPDATE events SET title=?,description=?,starts=?,ends=?,"
@@ -565,7 +650,7 @@ class Planner:
 
     async def group_by_id(self, group_id):
         return await self.db.one(
-            "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+            "SELECT id,name,side FROM groups WHERE id=? AND archived=0", (group_id,)
         )
 
     async def rename_group(self, group_id, name, *, actor):
@@ -573,7 +658,7 @@ class Planner:
         key = group_key(name)
         async with self.db.transaction() as conn:
             current = await fetch_one(
-                conn, "SELECT id,name FROM groups WHERE id=? AND archived=0", (group_id,)
+                conn, "SELECT id,name,side FROM groups WHERE id=? AND archived=0", (group_id,)
             )
             if not current:
                 raise UserError("Группа удалена.")
@@ -694,6 +779,17 @@ class Planner:
             old = await require_event(conn, event_id)
             if unpublished_only and old["discord_id"]:
                 raise UserError("Для публикации в Discord используй /с событие отменить.")
+            if await fetch_one(
+                conn,
+                "SELECT 1 FROM tasks src JOIN tasks dst ON src.depends_on=dst.id "
+                "JOIN events e ON e.id=src.event_id WHERE dst.event_id=? AND src.event_id!=? "
+                "AND e.archived=0 AND src.archived=0 AND src.state!='done' "
+                "LIMIT 1",
+                (event_id, event_id),
+            ):
+                raise UserError(
+                    "Задача другого проекта ждёт выполнения зависимости. Сначала сними связь."
+                )
             await conn.execute("UPDATE events SET archived=1 WHERE id=?", (event_id,))
             await audit(conn, event_id, actor, "event.archive", {"title": old["title"]})
 
@@ -781,11 +877,24 @@ class Planner:
         )
 
     async def add_task(
-        self, event_id, title, owner, parent, dependency, actor, *, deadline=None, description=""
+        self,
+        event_id,
+        title,
+        owner,
+        parent,
+        dependency,
+        actor,
+        *,
+        deadline=None,
+        description="",
+        roles=(),
+        notified_roles=(),
     ):
         title = clean(title, 160, "Задача")
         description = clean_entry(description, TASK_DESCRIPTION_LIMIT, "Описание", optional=True)
         people = normalize_people(owner)
+        if len(people) + len(normalize_people(roles)) > MAX_SELECTED_MEMBERS:
+            raise UserError("Выбери суммарно до 25 людей и ролей.")
         async with self.db.transaction() as conn:
             event = await require_event(conn, event_id)
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
@@ -795,7 +904,7 @@ class Planner:
                 if task["state"] == "done":
                     raise UserError("Сначала открой завершённую родительскую задачу.")
             if dependency is not None:
-                await require_related_task(conn, event_id, dependency, "Зависимость")
+                await require_dependency(conn, event_id, dependency)
             cur = await conn.execute(
                 "INSERT INTO tasks("
                 "event_id,parent_id,title,owner_id,depends_on,deadline,description,creator_id) "
@@ -824,7 +933,12 @@ class Planner:
                     "reminders_enabled=1 WHERE id=?",
                     (group["id"], cur.lastrowid),
                 )
+            await conn.execute(
+                "UPDATE tasks SET role_ids=? WHERE id=?",
+                (json.dumps(normalize_people(roles)), cur.lastrowid),
+            )
             await update_task_assignees(conn, cur.lastrowid, (), people, actor)
+            await queue_role_assignments(conn, cur.lastrowid, actor, notified_roles)
             await validate_dependencies(conn, event_id)
             await audit(
                 conn,
@@ -835,6 +949,7 @@ class Planner:
                     "task": cur.lastrowid,
                     "title": title,
                     "assignees": people,
+                    "roles": normalize_people(roles),
                     "parent": parent,
                     "depends_on": dependency,
                     "deadline": deadline,
@@ -863,6 +978,10 @@ class Planner:
         dependency=...,
         tags=(),
         assigned_only=False,
+        actor_roles=(),
+        notified_roles=(),
+        roles=...,
+        related=...,
         expected=None,
     ):
         async with self.db.transaction() as conn:
@@ -883,13 +1002,16 @@ class Planner:
                     (task_id, actor),
                 )
                 if (
-                    not assigned
+                    (not assigned and not set(actor_roles).intersection(role_ids(old)))
                     or state not in ("todo", "doing", "done", "completed", "blocked")
                     or (
                         title is not None
                         or description is not None
                         or tags
-                        or any(v is not ... for v in (owner, deadline, parent, dependency))
+                        or any(
+                            v is not ...
+                            for v in (owner, roles, related, deadline, parent, dependency)
+                        )
                     )
                 ):
                     raise UserError("Действие недоступно.")
@@ -917,6 +1039,15 @@ class Planner:
                 )
             if deadline is not ...:
                 new["deadline"] = deadline
+            if roles is not ... or owner is not ...:
+                direct = (
+                    normalize_people(owner)
+                    if owner is not ...
+                    else await read_assignees(conn, "task", task_id)
+                )
+                groups = normalize_people(roles) if roles is not ... else role_ids(old)
+                if len(direct) + len(groups) > MAX_SELECTED_MEMBERS:
+                    raise UserError("Выбери суммарно до 25 людей и ролей.")
             if owner is not ...:
                 people = normalize_people(owner)
                 new["owner_id"] = next(iter(people), None)
@@ -930,7 +1061,7 @@ class Planner:
                 new["parent_id"] = parent
             if dependency is not ...:
                 if dependency is not None:
-                    await require_related_task(conn, event["id"], dependency, "Зависимость")
+                    await require_dependency(conn, event["id"], dependency)
                 new["depends_on"] = dependency
             if (
                 new["state"] in ("doing", "done")
@@ -1003,6 +1134,50 @@ class Planner:
                 if previous != people:
                     await update_task_assignees(conn, task_id, previous, people, actor)
                     detail["assignees"] = {"was": previous, "now": people}
+            if roles is not ... and normalize_people(roles) != role_ids(old):
+                await conn.execute(
+                    "UPDATE tasks SET role_ids=? WHERE id=?",
+                    (json.dumps(normalize_people(roles)), task_id),
+                )
+                detail["roles"] = {"was": role_ids(old), "now": normalize_people(roles)}
+                await queue_role_assignments(conn, task_id, actor, notified_roles)
+            if related is not ...:
+                previous = sorted(
+                    r[0]
+                    for r in await conn.execute_fetchall(
+                        "SELECT CASE WHEN first_id=? THEN second_id ELSE first_id END FROM "
+                        "related_tasks "
+                        "WHERE first_id=? OR second_id=?",
+                        (task_id, task_id, task_id),
+                    )
+                )
+                others = normalize_people(related)
+                if old["id"] in others:
+                    raise UserError("Нельзя связать задачу с собой.")
+                if others != previous:
+                    for tid in others:
+                        await require_dependency(conn, event["id"], tid)
+                    await conn.execute(
+                        "DELETE FROM related_tasks WHERE first_id=? OR second_id=?",
+                        (task_id, task_id),
+                    )
+                    await conn.executemany(
+                        "INSERT INTO related_tasks VALUES(?,?)",
+                        [sorted((task_id, tid)) for tid in others],
+                    )
+                    for tid in set(others) ^ set(previous):
+                        target = await fetch_one(
+                            conn, "SELECT event_id FROM tasks WHERE id=?", (tid,)
+                        )
+                        await audit(
+                            conn,
+                            target["event_id"],
+                            actor,
+                            "task.link",
+                            {"related_task": task_id, "linked": tid in others},
+                            task_id=tid,
+                        )
+                    detail["related"] = {"was": previous, "now": others}
             action = "task.edit"
             if state == "blocked":
                 action = "task.block"
@@ -1118,7 +1293,7 @@ class Planner:
 
     async def task(self, task_id):
         return await self.db.one(
-            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.title AS event_title,"
+            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.project,e.title AS event_title,"
             "(SELECT coalesce(max(revision),0) FROM changes WHERE object_type='task' "
             "AND object_id=t.id) AS revision,"
             "p.title AS parent_title,"
@@ -1129,13 +1304,30 @@ class Planner:
             (task_id,),
         )
 
-    async def assigned_tasks(self, user_id, *, limit=-1):
+    async def task_neighbors(self, task):
         return await self.db.rows(
-            "SELECT t.*,e.title AS event_title,a.assigned_by FROM task_assignees AS a "
-            "JOIN tasks AS t ON t.id=a.task_id JOIN events AS e ON e.id=t.event_id "
-            "WHERE a.user_id=? AND t.archived=0 AND e.archived=0 "
-            "ORDER BY t.state='done', t.deadline IS NULL, t.deadline, t.id LIMIT ?",
-            (user_id, limit),
+            """SELECT t.id,(SELECT min(group_id) FROM event_groups
+                WHERE event_id=t.event_id) AS group_no,
+            CASE WHEN t.id=:parent THEN 'Родительская' WHEN t.parent_id=:id THEN 'Подзадача'
+            WHEN t.id=:dep THEN 'Блокирует эту' WHEN t.depends_on=:id THEN 'Зависит от этой'
+            ELSE 'Относится к' END AS relation FROM tasks t JOIN events e ON e.id=t.event_id
+            WHERE t.archived=0 AND e.archived=0 AND (t.id IN (:parent,:dep) OR t.parent_id=:id
+            OR t.depends_on=:id OR EXISTS (SELECT 1 FROM related_tasks r WHERE
+            (r.first_id=:id AND r.second_id=t.id) OR (r.second_id=:id AND r.first_id=t.id)))
+            ORDER BY t.id""",
+            {"id": task["id"], "dep": task["depends_on"], "parent": task["parent_id"]},
+        )
+
+    async def assigned_tasks(self, user_id, *, roles=(), limit=-1):
+        return await self.db.rows(
+            f"""SELECT t.*,e.title AS event_title,a.assigned_by,{EVENT_SIDE} AS side,
+                (SELECT min(group_id) FROM event_groups WHERE event_id=t.event_id) AS group_no
+                FROM tasks t JOIN events e ON e.id=t.event_id LEFT JOIN task_assignees a
+                ON a.task_id=t.id AND a.user_id=? WHERE t.archived=0 AND e.archived=0 AND
+                (a.user_id IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(t.role_ids)
+                WHERE value IN (SELECT value FROM json_each(?))))
+                ORDER BY t.state='done',t.deadline IS NULL,t.deadline,t.id LIMIT ?""",
+            (user_id, json.dumps(list(roles)), limit),
         )
 
     async def sync_native(self, native, *, actor=None, notify=True):
