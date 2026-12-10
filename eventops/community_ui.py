@@ -18,7 +18,14 @@ from .community import (
 )
 from .domain import UserError
 from .profiles import CHARACTER_STATUSES, CONTRIBUTIONS, DEAD_WARNING
-from .ui import add_back_button, error_reply, escaped, selected_people
+from .ui import (
+    add_back_button,
+    clear_dm_actions,
+    consume_confirmation,
+    error_reply,
+    escaped,
+    selected_people,
+)
 
 PAGE = 25
 COLOR = 0xA878FF
@@ -220,8 +227,9 @@ class AttendanceView(CommunityView):
             control = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=2)
 
             async def confirm(interaction, everyone=all_present):
-                await interaction.response.defer()
                 await self.check(interaction)
+                if not await consume_confirmation(self, interaction):
+                    return
                 present, absent = await self.bot.roles.complete_with_attendance(
                     self.event["id"],
                     self.user_id,
@@ -237,7 +245,6 @@ class AttendanceView(CommunityView):
                     await interaction.followup.send(
                         f"Явка записана. Пришли {present}, не пришли {absent}.", ephemeral=True
                     )
-                    self.stop()
                     return
                 await interaction.edit_original_response(
                     content=interaction_text(
@@ -246,7 +253,6 @@ class AttendanceView(CommunityView):
                     embed=None,
                     view=None,
                 )
-                self.stop()
 
             control.callback = confirm
             self.add_item(control)
@@ -294,7 +300,8 @@ class DebugAttendance(AttendanceView):
 
         async def confirm(interaction):
             await self.check(interaction)
-            await interaction.response.defer()
+            if not await consume_confirmation(self, interaction):
+                return
             count = await self.bot.roles.attendance.debug_roll_call(
                 self.request_id, self.user_id, self.candidates, self.absent, self.excused
             )
@@ -303,7 +310,6 @@ class DebugAttendance(AttendanceView):
                 embed=None,
                 view=None,
             )
-            self.stop()
 
         send.callback = confirm
         self.add_item(send)
@@ -1212,11 +1218,11 @@ class CommunityButton(
             await ProfileView(bot, member.id, snapshot, allow_dm=True).open(interaction)
             return
         consent = self.action == "profile_yes"
-        card = None
-        if consent:
-            snapshot = await bot.community.profiles.snapshot(member.id)
-            card = await bot.community.profiles.make_public_card(snapshot)
-        await bot.community.profiles.answer(self.subject, member.id, consent=consent, card=card)
+        snapshot = await bot.community.profiles.snapshot(member.id) if consent else None
+        await bot.community.profiles.answer(
+            self.subject, member.id, consent=consent, snapshot=snapshot
+        )
+        await clear_dm_actions(interaction)
         text = "Профиль отправится в канал запроса." if consent else "Запрос отклонён."
         await interaction.followup.send(dm_text(text), ephemeral=True)
 

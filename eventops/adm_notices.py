@@ -40,7 +40,7 @@ async def subject_row(conn, kind, subject):
     task = kind == "task"
     source = "t" if task else "e"
     join = "JOIN tasks t ON t.event_id=e.id" if task else ""
-    extra = "AND t.archived=0 AND t.state!='done'" if task else ""
+    extra = "AND t.archived=0 AND t.state!='done'" if task else "AND e.project=0"
     return await fetch_one(
         conn,
         f"""SELECT e.id AS event_id,{source}.title,e.starts,{source}.deadline,{source}.role_ids,
@@ -225,6 +225,20 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
     )
     if task and channel and private:
         return None
+    from .notice_cards import meeting_notice, task_notice
+
+    details = {}
+    assigned = member and assigned_member(item, member)
+    if task and (channel or is_staff or assigned):
+        current = await bot.planner.task(subject)
+        if not current:
+            return None
+        details["embed"] = task_notice(current, show_context=bool(channel or is_staff))
+    if not task and (not private or assigned):
+        current = await bot.planner.event(subject)
+        if not current or current["project"] or current["state"] in ("done", "canceled"):
+            return None
+        details["embed"] = meeting_notice(current)
     if data["timing"]:
         reminder, due, minutes = data["timing"]
         if item["deadline" if reminder == "event_deadline" else "starts"] != due:
@@ -247,11 +261,15 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
                 if person and not person.bot and channel.permissions_for(person).view_channel:
                     users.append(person)
         tags, allowed = mention_content(role, users)
-        return channel, (f"{tags}\n{body}" if tags else body), {"allowed_mentions": allowed}
+        return (
+            channel,
+            (f"{tags}\n{body}" if tags else body),
+            {"allowed_mentions": allowed, **details},
+        )
     target = guild.get_channel(rule["channel_id"])
     if target and target.permissions_for(member).view_channel:
         body += f"\nКанал · <#{target.id}>"
-    opts = {"allowed_mentions": discord.AllowedMentions.none()}
+    opts = {"allowed_mentions": discord.AllowedMentions.none(), **details}
     if not task:
         from .community_ui import entry_view
 
@@ -431,18 +449,18 @@ class ConfirmNotice(SafeView):
         from .ui import add_back_button
 
         self.card, self.rule, self.expected, self.mode = card, rule, expected, mode
-        add_back_button(self, card, label="Назад", row=0)
+        add_back_button(self, card, label="Назад", row=0, close=True)
 
     @discord.ui.button(label="Подтвердить", style=discord.ButtonStyle.primary, row=0)
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        if self.is_finished():
-            raise UserError("Это подтверждение уже закрыто.")
-        await interaction.response.defer()
+        from .ui import consume_confirmation
+
+        if not await consume_confirmation(self, interaction):
+            return
         await save(
             self.bot, interaction.guild, interaction.user, self.rule, self.expected, self.mode
         )
-        self.stop()
         await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
         if self.mode == "now":
             await interaction.followup.send("Отправка поставлена в очередь.", ephemeral=True)

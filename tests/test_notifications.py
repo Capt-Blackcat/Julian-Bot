@@ -14,7 +14,7 @@ NOW = 2_000_000_000
 
 
 @pytest.fixture
-def notifications(db):
+def notifications(db, planner):
     def channel(channel_id):
         return Mock(
             spec=discord.TextChannel,
@@ -43,7 +43,9 @@ def notifications(db):
         get_role=roles.get,
         get_member=people.get,
     )
-    bot = SimpleNamespace(db=db, config=SimpleNamespace(guild_id=1, event_role_id=6))
+    bot = SimpleNamespace(
+        db=db, planner=planner, config=SimpleNamespace(guild_id=1, event_role_id=6)
+    )
     bot.get_guild = lambda _: guild
     return Notifier(bot), channels
 

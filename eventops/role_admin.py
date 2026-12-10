@@ -6,7 +6,7 @@ import discord
 
 from .access import require_owner, staff, unsafe_permissions
 from .domain import UserError, record_change
-from .ui import SafeView, require_organizer
+from .ui import SafeView, consume_confirmation, require_organizer
 
 
 def safe_role(bot, guild, role_id):
@@ -39,7 +39,8 @@ class ConfirmRole(SafeView):
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
         guild = interaction.guild
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         async with self.bot.roles.lock:
             if self.action in ("разрешить", "запретить"):
                 require_owner(self.bot, interaction)
@@ -98,7 +99,6 @@ class ConfirmRole(SafeView):
                             {"role": role.id, "present": grant},
                         )
         await interaction.edit_original_response(content="Состояние роли обновлено.", view=None)
-        self.stop()
 
 
 def install_roles(bot, org):

@@ -198,7 +198,10 @@ class EventBot(discord.Client):
     @tasks.loop(seconds=30)
     async def worker(self):
         try:
+            from .purge import process_native_purges
+
             now = time.monotonic()
+            await process_native_purges(self)
             await self.roles.start_due()
             if self.roles.requested or now - self.last_reconcile >= self.config.reconcile_seconds:
                 await self.roles.reconcile()

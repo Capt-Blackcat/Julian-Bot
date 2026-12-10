@@ -1,5 +1,6 @@
 """Подтверждённая доставка постов, рассылок и уведомлений задач."""
 
+import asyncio
 import csv
 import io
 import json
@@ -21,9 +22,11 @@ from .domain import (
     group_key,
     record_change,
 )
+from .notice_cards import task_notice
 from .notifications import destination
 from .ui import (
     SafeView,
+    consume_confirmation,
     error_reply,
     escaped,
     event_number,
@@ -114,6 +117,7 @@ async def delivery_body(bot, guild, row):
     source = data["source"]
     view = None
     summary = None
+    details = None
     if source == "meeting":
         from .meetings import delivery
 
@@ -138,8 +142,8 @@ async def delivery_body(bot, guild, row):
             from .task_dm import task_link
 
             view = await task_link(bot, task["id"], member.id)
-        due = f"<t:{task['deadline']}:f>" if task["deadline"] else "без срока"
-        body = f"Задача #{task['id']} · **{escaped(task['title'])}** · {due}"
+        details = task_notice(task, show_context=bool(channel or is_staff or task["side"] == "MEM"))
+        body = "🔔 Уведомление о задаче"
     elif source in ("group", "event"):
         if source == "event":
             event = await bot.planner.event(data["id"])
@@ -197,6 +201,8 @@ async def delivery_body(bot, guild, row):
         )
         body = f"{role.mention}\n{body}"
     opts = {"allowed_mentions": allowed}
+    if details:
+        opts["embed"] = details
     if view:
         opts["view"] = view
     if summary and len(summary) > 8:
@@ -292,7 +298,8 @@ class DeliveryConfirmation(SafeView):
             await self.task_card.admin_check(interaction)
         else:
             require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         await enqueue_delivery(self.bot.db, self.operation, self.user_id, self.targets)
         await interaction.edit_original_response(
             content=interaction_text(
@@ -302,7 +309,103 @@ class DeliveryConfirmation(SafeView):
             view=None,
             embed=None,
         )
-        self.stop()
+
+
+async def editable_post(bot, channel, message_id):
+    try:
+        message = await channel.fetch_message(message_id)
+    except (discord.NotFound, discord.Forbidden) as exc:
+        raise UserError("Пост недоступен. Проверь канал и ID сообщения.") from exc
+    validate_post(bot, message)
+    return message
+
+
+def validate_post(bot, message):
+    if (
+        message.author.id != bot.user.id
+        or message.webhook_id
+        or message.components
+        or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+    ):
+        raise UserError("Можно править текстовые посты Julian без интерактивных кнопок.")
+
+
+async def preview_post_edit(bot, interaction, lock, message, text, *, formatted=False):
+    formatted = formatted or any(embed.type == "rich" for embed in message.embeds)
+    await interaction.followup.send(
+        f"Сохранить новый текст для этого поста? {message.jump_url}",
+        embed=discord.Embed(description=text),
+        view=PostEditConfirmation(bot, interaction.user.id, lock, message, text, formatted),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+class PostEditForm(discord.ui.Modal, title="Редактировать пост"):
+    def __init__(self, bot, actor, lock, message):
+        super().__init__(timeout=600)
+        self.bot, self.actor, self.lock, self.message = bot, actor, lock, message
+        formatted = next((e.description for e in message.embeds if e.type == "rich"), None)
+        self.text = discord.ui.TextInput(
+            label="Текст поста",
+            default=(formatted or message.content)[:1800],
+            max_length=1800,
+            style=discord.TextStyle.paragraph,
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.actor)
+        if not str(self.text).strip():
+            raise UserError("Введи текст поста.")
+        destination(interaction.guild, self.message.channel.id, actor=interaction.user)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await preview_post_edit(self.bot, interaction, self.lock, self.message, str(self.text))
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+class PostEditConfirmation(SafeView):
+    def __init__(self, bot, actor, lock, message, text, formatted):
+        super().__init__(bot, actor)
+        self.lock, self.message = lock, message
+        self.text, self.formatted = text, formatted
+
+    @discord.ui.button(label="Сохранить правки", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction, button):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if not await consume_confirmation(self, interaction):
+            return
+        async with self.lock:
+            require_organizer(self.bot, interaction, user_id=self.user_id)
+            channel, _ = destination(
+                interaction.guild, self.message.channel.id, actor=interaction.user
+            )
+            message = await editable_post(self.bot, channel, self.message.id)
+            if (message.edited_at, message.content) != (
+                self.message.edited_at,
+                self.message.content,
+            ):
+                raise UserError("Пост уже изменился. Открой предпросмотр заново.")
+            await message.edit(
+                content=None if self.formatted else self.text,
+                embed=discord.Embed(description=self.text) if self.formatted else None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            async with self.bot.db.transaction() as conn:
+                await record_change(
+                    conn,
+                    self.user_id,
+                    "edit",
+                    "post.edit",
+                    "post",
+                    message.id,
+                    {"channel": channel.id},
+                )
+        await interaction.edit_original_response(
+            content=f"Пост обновлён. {message.jump_url}", embed=None, view=None
+        )
 
 
 async def preview(interaction, bot, targets, body, *, task_card=None):
@@ -420,7 +523,27 @@ class TaskNoticeDM(discord.ui.Modal, title="Уведомить о задаче")
 
 
 def install_delivery(bot, org):
-    @org.command(name="пост", description="Пост с предпросмотром")
+    post_edit_lock = asyncio.Lock()
+
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    async def edit_from_message(interaction: discord.Interaction, message: discord.Message):
+        require_organizer(bot, interaction)
+        channel, _ = destination(interaction.guild, message.channel.id, actor=interaction.user)
+        if channel.id != interaction.channel_id:
+            raise UserError("Открой меню у сообщения в исходном канале.")
+        validate_post(bot, message)
+        await interaction.response.send_modal(
+            PostEditForm(bot, interaction.user.id, post_edit_lock, message)
+        )
+
+    if hasattr(bot, "tree"):
+        bot.tree.add_command(
+            app_commands.ContextMenu(name="Редактировать пост", callback=edit_from_message)
+        )
+
+    @org.command(name="пост", description="Опубликовать или править")
+    @app_commands.describe(править="ID поста")
     async def post(
         interaction: discord.Interaction,
         канал: discord.TextChannel,
@@ -428,11 +551,27 @@ def install_delivery(bot, org):
         роль: discord.Role | None = None,
         оформить: bool = False,
         вложение: discord.Attachment | None = None,
+        править: str | None = None,
     ):
         require_organizer(bot, interaction)
         if not 1 <= len(текст.strip()) <= 1800:
             raise UserError("Введи от 1 до 1800 символов.")
         await interaction.response.defer(ephemeral=True)
+        if править is not None:
+            raw_id = править.strip()
+            if not (raw_id.isascii() and raw_id.isdecimal() and 1 <= len(raw_id) <= 20):
+                raise UserError("Скопируй ID сообщения в Discord и вставь его в поле «править».")
+            message_id = int(raw_id)
+            if not 0 < message_id < 2**64:
+                raise UserError("Укажи корректный ID сообщения.")
+            if роль or вложение:
+                raise UserError("Для правки укажи канал, ID сообщения и новый текст.")
+            channel, _ = destination(interaction.guild, канал.id, actor=interaction.user)
+            message = await editable_post(bot, channel, message_id)
+            await preview_post_edit(
+                bot, interaction, post_edit_lock, message, текст, formatted=оформить
+            )
+            return
         destination(interaction.guild, канал.id, роль.id if роль else None, actor=interaction.user)
         data = {
             "source": "post",

@@ -122,6 +122,8 @@ class RoleSync:
             if not self.initialized:
                 self.requested = True
                 return
+            if await self.db.one("SELECT 1 FROM superseded_events WHERE discord_id=?", (event.id,)):
+                return
             guild = self.bot.get_guild(self.bot.config.guild_id)
             if not guild:
                 return
@@ -166,6 +168,8 @@ class RoleSync:
             await self.store_event_change(event, deleted=deleted)
 
     async def store_event_change(self, event, *, deleted=False, candidates=None, ask=True):
+        if await self.db.one("SELECT 1 FROM superseded_events WHERE discord_id=?", (event.id,)):
+            return
         data = native_data(event)
         if deleted and data["status"] != "completed":
             data["status"] = "canceled"
@@ -292,7 +296,11 @@ class RoleSync:
             try:
                 role = self.role(guild) if self.bot.config.event_role_id else None
                 revision = self.revision
-                events = await guild.fetch_scheduled_events()
+                ignored = {
+                    row["discord_id"]
+                    for row in await self.db.rows("SELECT * FROM superseded_events")
+                }
+                events = [e for e in await guild.fetch_scheduled_events() if e.id not in ignored]
                 snapshots = []
                 interests = []
                 now = int(time.time())
@@ -607,7 +615,7 @@ class RoleSync:
                     "UPDATE publication_requests SET uncertain=1 WHERE token=?", (token,)
                 )
                 raise UserError(
-                    "Ответ Discord потерян. Повторите подтверждение для сверки публикации."
+                    "Ответ Discord потерян. Откройте предпросмотр заново для сверки публикации."
                 ) from exc
             await self.db.write(
                 "UPDATE publication_requests SET native_id=? WHERE token=?", (native.id, token)

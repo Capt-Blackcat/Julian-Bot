@@ -60,6 +60,7 @@ async def test_meeting_invitations_proposals_and_reminders(db, planner):
     target, body, options = await delivery_body(bot, guild, queued[0])
     assert target is direct and len(options["view"].children) == 2
     assert "Планирование" in body
+    assert options["embed"].description == "Обсудить сроки"
     late = SimpleNamespace(id=45, roles=[team], bot=False)
     team.members.append(late)
     people[45] = late
@@ -161,14 +162,16 @@ async def test_upgrade_preserves_adm_meeting_tasks(tmp_path, monkeypatch):
 
     db = Database(tmp_path / "upgrade.db")
     with monkeypatch.context() as patch:
+        patch.delitem(MIGRATIONS, 40208)
         patch.delitem(MIGRATIONS, 40206)
         patch.delitem(MIGRATIONS, 40205)
         await db.open()
         planner = Planner(db)
         await planner.add_group("Команда", "ADM", actor=42)
-        meeting = await planner.create_event(
-            "Ретро", None, None, "Команда", 42, 42, description="Итоги"
+        meeting = await db.write(
+            "INSERT INTO events(title,description,open_end,creator_id) VALUES('Ретро','Итоги',1,42)"
         )
+        await db.write("INSERT INTO event_groups SELECT ?,id FROM groups", (meeting,))
         await db.write("INSERT INTO tasks(event_id,title) VALUES(?,?)", (meeting, "Итоги"))
         await db.close()
     await db.open()

@@ -12,7 +12,7 @@ from .community_ui import CommunityView, ProfileView, ReputationView, profile_em
 from .domain import UserError
 from .profile_layout import load_layout, parse_layout, queue_share, save_preset, select_fields
 from .profiles import checked_emoji
-from .ui import escaped
+from .ui import consume_confirmation, escaped
 
 
 class ConfirmProfile(CommunityView):
@@ -24,12 +24,12 @@ class ConfirmProfile(CommunityView):
     @discord.ui.button(label="Поделиться профилем", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
         await self.check(interaction)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         await queue_share(self.bot.community, self.token, self.snapshot, self.kind, self.target)
         await interaction.edit_original_response(
             content="Профиль в очереди.", embed=None, view=None
         )
-        self.stop()
 
 
 class PlayerView(CommunityView):

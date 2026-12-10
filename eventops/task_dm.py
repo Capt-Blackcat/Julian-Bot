@@ -8,7 +8,7 @@ import discord
 from .access import staff
 from .bot_feedback import interaction_text
 from .domain import TASK_STATE_LABELS, UserError, assigned_member, assignee_ids, task_stage
-from .ui import error_reply, escaped, parse_deadline
+from .ui import consume_confirmation, error_reply, escaped, parse_deadline
 
 
 async def task_access(bot, task_id, user_id, guild_id, *, member_only=False):
@@ -390,7 +390,8 @@ class ConfirmTaskAction(discord.ui.View):
     async def confirm(self, interaction, button):
         card = self.card
         await card.admin_check(interaction)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         if self.action == "archive":
             await card.bot.planner.remove_task(card.task_id, card.user_id, expected=self.revision)
         else:
@@ -400,7 +401,6 @@ class ConfirmTaskAction(discord.ui.View):
         await interaction.edit_original_response(
             content=interaction_text(interaction, "Действие выполнено."), view=None
         )
-        self.stop()
 
     async def on_error(self, interaction, error, item):
         await error_reply(interaction, error)

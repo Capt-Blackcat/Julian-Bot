@@ -5,7 +5,15 @@ import discord
 from .bot_feedback import interaction_text
 from .cloning import ClonePlan, apply_clone, preview_clone
 from .domain import UserError
-from .ui import SafeView, TaskSettings, TaskView, error_reply, escaped, require_organizer
+from .ui import (
+    SafeView,
+    TaskSettings,
+    TaskView,
+    consume_confirmation,
+    error_reply,
+    escaped,
+    require_organizer,
+)
 
 OPTIONS = {
     "children": "Задачи и подзадачи",
@@ -150,7 +158,8 @@ class ConfirmClone(SafeView):
     @discord.ui.button(label="Создать копию", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
         await authorize(self.card, interaction)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         result = await apply_clone(self.bot.db, self.plan, self.user_id, self.token, self.signature)
         view = (
             TaskView(self.bot, self.user_id, result)
@@ -164,4 +173,3 @@ class ConfirmClone(SafeView):
         await interaction.edit_original_response(
             content=interaction_text(interaction), embed=await view.render(), view=view
         )
-        self.stop()

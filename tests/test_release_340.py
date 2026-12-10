@@ -92,6 +92,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
                     "с сервис командор",
                     "с сервис заблокировать",
                     "с сервис восстановить",
+                    "с сервис стереть",
                 }:
                     assert await command._check_can_run(interaction)
                 else:

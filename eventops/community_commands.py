@@ -25,6 +25,7 @@ from .profiles import (
     STORY_LIMIT,
     checked_emoji,
 )
+from .ui import consume_confirmation
 
 
 def require_human(member):
@@ -80,19 +81,16 @@ class StarConfirmation(CommunityView):
         super().__init__(bot, actor)
         self.recipient = recipient
         self.message = message
-        self.used = False
 
     async def claim(self, interaction):
         await self.check(interaction)
         require_home(self.bot, interaction)
-        if self.used:
-            raise UserError("Это подтверждение уже закрыто.")
-        self.used = True
+        return await consume_confirmation(self, interaction)
 
     @discord.ui.button(label="Подарить звезду", emoji="⭐", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
-        await self.claim(interaction)
-        await interaction.response.defer()
+        if not await self.claim(interaction):
+            return
         from .access import verified_member
 
         if not await verified_member(interaction.guild, self.recipient):
@@ -103,9 +101,8 @@ class StarConfirmation(CommunityView):
 
     @discord.ui.button(label="Отмена")
     async def cancel(self, interaction, button):
-        await self.claim(interaction)
-        self.stop()
-        await interaction.response.edit_message(content="Отправка отменена.", view=None)
+        if await self.claim(interaction):
+            await interaction.edit_original_response(content="Отправка отменена.", view=None)
 
 
 def install_community_commands(bot, org, event, service):

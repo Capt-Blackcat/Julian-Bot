@@ -8,7 +8,7 @@ from .access import require_setup
 from .community import forum_tag, private_log
 from .community_db import enqueue
 from .domain import UserError, fetch_one, record_change, require_event
-from .ui import SafeView, escaped, require_organizer
+from .ui import SafeView, consume_confirmation, escaped, require_organizer
 
 
 def validate_channels(guild, bot, channel, history, tag):
@@ -41,7 +41,8 @@ class FeedbackSetupConfirm(SafeView):
         require_organizer(self.bot, interaction, user_id=self.user_id)
         channel, history, tag, anonymous, comment, topic = self.values
         validate_channels(interaction.guild, self.bot, channel, history, tag)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         async with self.bot.db.transaction() as conn:
             event = await require_event(conn, self.event_id)
             roll = await fetch_one(
@@ -91,7 +92,6 @@ class FeedbackSetupConfirm(SafeView):
         await interaction.edit_original_response(
             content="Обсуждение и приглашения в очереди.", view=None
         )
-        self.stop()
 
 
 class CriteriaForm(discord.ui.Modal, title="Пункты для оценки"):

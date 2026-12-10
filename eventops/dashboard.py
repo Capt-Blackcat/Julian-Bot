@@ -18,6 +18,7 @@ from .ui import (
     ResultsView,
     SafeView,
     add_back_button,
+    consume_confirmation,
     error_reply,
     escaped,
     replace_view,
@@ -371,7 +372,8 @@ class ContributionArchive(SafeView):
 
         async def confirm(interaction):
             require_organizer(self.bot, interaction, user_id=self.user_id)
-            await interaction.response.defer()
+            if not await consume_confirmation(self, interaction):
+                return
             await self.bot.community.profiles.set_contribution_type(
                 self.chosen["name"],
                 self.chosen["emoji"],
@@ -384,11 +386,10 @@ class ContributionArchive(SafeView):
             await interaction.edit_original_response(
                 embed=await self.parent.render(), view=self.parent
             )
-            self.stop()
 
         button = action(self, "Подтвердить удаление", "🗑️", 0, confirm)
         button.style = discord.ButtonStyle.danger
-        add_back_button(self, self.parent, label="Отмена", row=0)
+        add_back_button(self, self.parent, label="Отмена", row=0, close=True)
         return embed
 
 

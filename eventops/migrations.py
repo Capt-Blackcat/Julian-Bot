@@ -387,6 +387,15 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40208: (
+        "INSERT INTO entity_sequences SELECT 'event',coalesce(max(id),0) FROM events",
+        "INSERT INTO entity_sequences SELECT 'task',coalesce(max(id),0) FROM tasks",
+        """CREATE TABLE meeting_minutes (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL, summary TEXT NOT NULL)""",
+        """CREATE TABLE native_purges (
+            native_id INTEGER PRIMARY KEY, retry_at INTEGER NOT NULL DEFAULT 0)""",
+    ),
 }
 
 SCHEMA_VERSION = max(MIGRATIONS)

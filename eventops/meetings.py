@@ -14,13 +14,18 @@ from .domain import (
     assigned_member,
     audience_ids,
     audit,
+    clean_entry,
     fetch_one,
+    require_tasks_complete,
 )
+from .notice_cards import meeting_notice
 from .notifications import destination
 from .ui import (
     SafeView,
     add_back_button,
     add_event_stage,
+    clear_dm_actions,
+    consume_confirmation,
     display_groups,
     display_people,
     error_reply,
@@ -331,6 +336,7 @@ class MeetingButton(
         reply = await respond(
             bot.db, guild, self.eid, self.rev, member, self.action, self.pid, starts
         )
+        await clear_dm_actions(interaction)
         await interaction.followup.send(dm_text(reply), ephemeral=True)
 
 
@@ -352,7 +358,113 @@ class NewTime(discord.ui.Modal, title="Другое время мита"):
         await error_reply(interaction, error)
 
 
+async def complete_meeting(bot, guild, eid, actor, revision, summary):
+    summary = clean_entry(summary, 1800, "Итоги мита")
+    async with bot.db.transaction() as conn:
+        event = await fetch_one(conn, f"SELECT {EVENT_FIELDS} FROM events e WHERE id=?", (eid,))
+        if (
+            not event
+            or event["archived"]
+            or event["side"] != "ADM"
+            or event["project"]
+            or event["state"] in ("done", "canceled")
+            or event["meeting_revision"] != revision
+        ):
+            raise UserError("Мит закрыт или изменился. Открой карточку заново.")
+        await require_tasks_complete(conn, eid)
+        participants = set(audience_ids(guild, event))
+        if leader(event):
+            participants.add(leader(event))
+        await conn.execute(
+            "INSERT INTO meeting_minutes VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE "
+            "SET revision=excluded.revision,summary=excluded.summary",
+            (eid, revision, summary),
+        )
+        if participants:
+            data = {"source": "meeting", "id": eid, "kind": "minutes", "revision": revision}
+            await store_delivery(
+                conn,
+                f"auto-adm:meet:{eid}:{revision}:minutes",
+                actor,
+                [("dm", uid, data) for uid in sorted(participants)],
+                scheduled=True,
+            )
+        await conn.execute("UPDATE events SET state='done' WHERE id=?", (eid,))
+        await audit(
+            conn,
+            eid,
+            actor,
+            "meet.complete",
+            {"state": {"was": event["state"], "now": "done"}, "recipients": len(participants)},
+        )
+        return len(participants)
+
+
+class MeetingMinutesForm(discord.ui.Modal, title="Завершить мит"):
+    summary = discord.ui.TextInput(
+        label="Итоги мита",
+        style=discord.TextStyle.paragraph,
+        max_length=1800,
+        placeholder="Решения и следующие шаги. Итоги получат участники мита в ЛС.",
+    )
+
+    def __init__(self, card, event):
+        super().__init__(timeout=600)
+        self.card, self.revision = card, event["meeting_revision"]
+
+    async def on_submit(self, interaction):
+        card = self.card
+        require_organizer(card.bot, interaction, user_id=card.user_id)
+        await interaction.response.defer()
+        count = await complete_meeting(
+            card.bot,
+            interaction.guild,
+            card.event_id,
+            card.user_id,
+            self.revision,
+            str(self.summary),
+        )
+        await interaction.edit_original_response(embed=await card.render(), view=card)
+        await interaction.followup.send(
+            f"Мит завершён. Итоги в очереди · {count} ЛС.", ephemeral=True
+        )
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
+
+
+async def minutes_delivery(bot, data, member):
+    if not member:
+        return None
+    event = await bot.planner.event(data["id"])
+    if (
+        not event
+        or event["side"] != "ADM"
+        or event["project"]
+        or event["state"] != "done"
+        or event["meeting_revision"] != data["revision"]
+        or not (member.id == leader(event) or assigned_member(event, member))
+    ):
+        return None
+    row = await bot.db.one(
+        "SELECT summary FROM meeting_minutes WHERE event_id=? AND revision=?",
+        (event["id"], data["revision"]),
+    )
+    if not row:
+        return None
+    return (
+        member,
+        dm_text("📋 Итоги мита"),
+        {
+            "embed": discord.Embed(title=f"Итоги · {event['title']}", description=row["summary"]),
+            "allowed_mentions": discord.AllowedMentions.none(),
+        },
+    )
+
+
 async def delivery(bot, guild, data, member, channel):
+    if data["kind"] == "minutes":
+        return await minutes_delivery(bot, data, member)
     eid, rev, pid, kind = data["id"], data["revision"], data["proposal"], data["kind"]
     async with bot.db.transaction() as conn:
         event = await current(conn, eid, rev)
@@ -368,7 +480,14 @@ async def delivery(bot, guild, data, member, channel):
         if channel:
             if channel.id != session["channel_id"] or not staff_channel(guild, channel):
                 return None
-            return channel, body, {"allowed_mentions": discord.AllowedMentions.none()}
+            return (
+                channel,
+                body,
+                {
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                    "embed": meeting_notice(event),
+                },
+            )
         if not member:
             return None
         if kind == "kept":
@@ -406,7 +525,15 @@ async def delivery(bot, guild, data, member, channel):
         view = discord.ui.View(timeout=None)
         for action in ("accept", "keep", "suggest") if pid else ("yes", "suggest"):
             view.add_item(MeetingButton(eid, rev, pid, member.id, action))
-    return member, dm_text(body), {"allowed_mentions": discord.AllowedMentions.none(), "view": view}
+    return (
+        member,
+        dm_text(body),
+        {
+            "allowed_mentions": discord.AllowedMentions.none(),
+            "view": view,
+            "embed": meeting_notice(event),
+        },
+    )
 
 
 class InvitationPreview(SafeView):
@@ -423,10 +550,12 @@ class InvitationPreview(SafeView):
         self.channel.callback = self.choose
         self.channel_id = None
         self.add_item(self.channel)
-        add_back_button(self, card, label="Назад", row=1)
+        add_back_button(self, card, label="Назад", row=1, close=True)
         self.send.disabled = True
 
     async def choose(self, interaction):
+        if getattr(self, "_confirmation_id", None) is not None:
+            raise UserError("Это подтверждение уже закрыто.")
         self.channel_id = selected_channel(self.channel)
         self.send.disabled = False
         await interaction.response.edit_message(view=self)
@@ -434,14 +563,18 @@ class InvitationPreview(SafeView):
     @discord.ui.button(label="Отправить приглашения", row=1, style=discord.ButtonStyle.primary)
     async def send(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.defer()
+        channel_id = self.channel_id
+        if not channel_id:
+            raise UserError("Сначала выбери канал мита.")
+        if not await consume_confirmation(self, interaction):
+            return
         await invite(
             self.bot,
             interaction.guild,
             interaction.user,
             self.event["id"],
             self.event["meeting_revision"],
-            self.channel_id,
+            channel_id,
             self.ids,
         )
         await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
@@ -482,6 +615,13 @@ async def meeting_card(card, event):
     if event["description"]:
         embed.description += "\n" + escaped(event["description"])[:900]
 
+    if event["state"] == "done":
+        minutes = await card.bot.db.one(
+            "SELECT summary FROM meeting_minutes WHERE event_id=? AND revision=?",
+            (eid, rev),
+        )
+        if minutes:
+            embed.add_field(name="Итоги", value=escaped(minutes["summary"])[:1024], inline=False)
     pending = ids - confirmed - {p["user_id"] for p in proposed}
     pages = max(1, (max(len(confirmed), len(pending), len(proposed)) + 14) // 15)
     page = min(getattr(card, "roster_page", 0), pages - 1)

@@ -148,6 +148,36 @@ def acknowledgement_lost(error):
     )
 
 
+async def consume_confirmation(view, interaction, *, replay_ok=False):
+    """Claim the entire preview before acknowledging a click or making changes."""
+    if view.is_finished() or getattr(view, "_confirmation_id", None) is not None:
+        if replay_ok and getattr(view, "_confirmation_id", None) == interaction.id:
+            return False
+        raise UserError("Это подтверждение уже закрыто.")
+    view._confirmation_id = interaction.id if replay_ok else True
+    try:
+        await interaction.response.defer()
+        await interaction.edit_original_response(view=None)
+    except (discord.HTTPException, discord.InteractionResponded) as exc:
+        # No mutation has run. A new click may try again while the preview is visible.
+        view._confirmation_id = None
+        if acknowledgement_lost(exc):
+            return False
+        raise
+    view.stop()
+    return True
+
+
+async def clear_dm_actions(interaction):
+    if interaction.message is not None:
+        try:
+            await interaction.message.edit(view=None)
+        except (discord.NotFound, discord.Forbidden):
+            pass
+        except discord.HTTPException:
+            log.warning("Could not clear closed DM actions", exc_info=True)
+
+
 async def error_reply(interaction, error):
     if acknowledgement_lost(error):
         return
@@ -372,13 +402,17 @@ async def replace_view(interaction, view):
     await interaction.edit_original_response(embed=await view.render(), view=view)
 
 
-def add_back_button(view, target, *, label, row):
+def add_back_button(view, target, *, label, row, close=False):
     button = discord.ui.Button(label=label, row=row)
 
     async def go_back(interaction):
         if isinstance(target, SafeView) and target.private:
             require_organizer(target.bot, interaction, user_id=target.user_id)
-        await replace_view(interaction, target)
+        if close:
+            if await consume_confirmation(view, interaction):
+                await interaction.edit_original_response(embed=await target.render(), view=target)
+        else:
+            await replace_view(interaction, target)
 
     button.callback = go_back
     view.add_item(button)
@@ -922,16 +956,17 @@ async def send_tasks(bot, interaction, event_id):
 
 
 class CancelEventPrompt(SafeView):
-    def __init__(self, card, *, archive=False):
-        self.archive = archive
+    def __init__(self, card, *, archive=False, restore=False):
+        self.archive, self.restore = archive, restore
         super().__init__(card.bot, card.user_id)
         self.card = card
-        add_back_button(self, card, label="Назад", row=0)
+        add_back_button(self, card, label="Назад", row=0, close=True)
 
     @discord.ui.button(label="Отменить событие", style=discord.ButtonStyle.danger, row=0)
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         if self.archive:
             await self.bot.planner.archive_event(
                 self.card.event_id, self.user_id, unpublished_only=True
@@ -939,11 +974,13 @@ class CancelEventPrompt(SafeView):
             await interaction.edit_original_response(
                 content="Карточка в архиве.", embed=None, view=None
             )
-            self.stop()
             return
-        await self.bot.roles.cancel_event(self.card.event_id, self.user_id)
+        if self.restore:
+            async with self.bot.roles.lock:
+                await self.bot.planner.restore_canceled_event(self.card.event_id, self.user_id)
+        else:
+            await self.bot.roles.cancel_event(self.card.event_id, self.user_id)
         await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
-        self.stop()
 
 
 async def add_event_stage(view, event, *, row):
@@ -960,7 +997,9 @@ async def add_event_stage(view, event, *, row):
         )
     ):
         return
-    if not native or state in ("draft", "planning", "ready"):
+    if state == "canceled":
+        stages.append(("restore", "Восстановить"))
+    elif not native or state in ("draft", "planning", "ready"):
         stages.extend([("draft", "В планах"), ("planning", "В работе")])
     if state not in ("canceled", "done"):
         if event["side"] == "MEM" and not native and state in ("draft", "planning", "ready"):
@@ -987,6 +1026,7 @@ async def add_event_stage(view, event, *, row):
                     "done": "✅",
                     "canceled": "❌",
                     "announce": "📣",
+                    "restore": "↩️",
                 }[key],
                 default=key in ("draft", "planning") and event_stage(state) == key,
             )
@@ -1007,17 +1047,31 @@ async def add_event_stage(view, event, *, row):
                 CardAnnouncement(view, current, await post_preferences(view.bot.db))
             )
             return
-        if target == "canceled":
-            prompt = CancelEventPrompt(view)
-            prompt.confirm.label = f"Отменить {ENTRY_NAMES[entry_kind(current)]}"
+        if target in ("canceled", "restore"):
+            restore = target == "restore"
+            prompt = CancelEventPrompt(view, restore=restore)
+            verb = "Восстановить" if restore else "Отменить"
+            prompt.confirm.label = f"{verb} {ENTRY_NAMES[entry_kind(current)]}"
             await interaction.response.edit_message(
                 embed=discord.Embed(
                     title=f"{prompt.confirm.label} #{view.event_id}?",
-                    description=escaped(current["title"]),
+                    description=escaped(current["title"])
+                    + (
+                        "\nКарточка вернётся в планы. Событие можно анонсировать заново."
+                        if restore and native
+                        else "\nКарточка вернётся в планы."
+                        if restore
+                        else ""
+                    ),
                     color=0xD95757,
                 ),
                 view=prompt,
             )
+            return
+        if target == "done" and entry_kind(current) == "meet":
+            from .meetings import MeetingMinutesForm
+
+            await interaction.response.send_modal(MeetingMinutesForm(view, current))
             return
         if target == "done" and current["side"] == "MEM":
             from .community_ui import AttendanceView
@@ -1346,8 +1400,6 @@ class PublishConfirmation(SafeView):
         self.location = location
         self.cover = cover
         self.post = post
-        self.confirming_interaction = None
-        self.used = False
 
     def render(self):
         channel_id, role_id = self.post
@@ -1369,50 +1421,35 @@ class PublishConfirmation(SafeView):
     @discord.ui.button(label="Подтвердить публикацию", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        if self.used:
-            if self.confirming_interaction == interaction.id:
-                return
-            raise UserError("Подтверждение уже обработано.")
-        self.confirming_interaction = interaction.id
-        self.used = True
-        try:
-            await interaction.response.defer()
-        except (discord.HTTPException, discord.InteractionResponded) as exc:
-            self.used = False
-            if acknowledgement_lost(exc):
-                return
-            raise
-        try:
-            channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
-            from .settings import read_cover
+        if not await consume_confirmation(self, interaction, replay_ok=True):
+            return
+        channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
+        from .settings import read_cover
 
-            image = await read_cover(self.cover) if self.cover is not None else None
-            expected = {
-                key: self.event[key]
-                for key in (
-                    "title",
-                    "description",
-                    "starts",
-                    "ends",
-                    "open_end",
-                    "discord_id",
-                    "state",
-                )
-            }
-            native_id = await self.bot.roles.announce(
-                self.event["id"],
-                self.location,
-                self.user_id,
-                channel_id=self.voice_id,
-                image=image,
-                post=self.post,
-                expected=expected,
-                scheduled_start=self.scheduled_start,
+        image = await read_cover(self.cover) if self.cover is not None else None
+        expected = {
+            key: self.event[key]
+            for key in (
+                "title",
+                "description",
+                "starts",
+                "ends",
+                "open_end",
+                "discord_id",
+                "state",
             )
-            result = await self.bot.notifier.post_announcement(native_id)
-        except UserError:
-            self.used = False
-            raise
+        }
+        native_id = await self.bot.roles.announce(
+            self.event["id"],
+            self.location,
+            self.user_id,
+            channel_id=self.voice_id,
+            image=image,
+            post=self.post,
+            expected=expected,
+            scheduled_start=self.scheduled_start,
+        )
+        result = await self.bot.notifier.post_announcement(native_id)
         link = native_event_url(self.bot, native_id)
         status = {
             "sent": f"Пост отправлен в {channel.mention}.",
@@ -1426,12 +1463,11 @@ class PublishConfirmation(SafeView):
 
     @discord.ui.button(label="Отмена")
     async def cancel(self, interaction, button):
-        if self.used:
-            raise UserError("Публикация уже обрабатывается.")
-        self.used = True
-        await interaction.response.edit_message(
-            content="Публикация отменена.", embed=None, view=None
-        )
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if await consume_confirmation(self, interaction):
+            await interaction.edit_original_response(
+                content="Публикация отменена.", embed=None, view=None
+            )
 
 
 class ReminderSettingsModal(discord.ui.Modal):
@@ -2190,15 +2226,15 @@ class ConfirmCancellation(SafeView):
         super().__init__(card.bot, card.user_id)
         self.card = card
         self.task_id = task_id
-        add_back_button(self, card, label="Назад", row=0)
+        add_back_button(self, card, label="Назад", row=0, close=True)
 
     @discord.ui.button(label="Подтвердить отмену", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         await self.bot.planner.change_task(self.task_id, self.user_id, state="canceled")
         await interaction.edit_original_response(embed=await self.card.render(), view=self.card)
-        self.stop()
 
 
 class ResultsView(SafeView):
