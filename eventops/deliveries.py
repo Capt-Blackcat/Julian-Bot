@@ -432,15 +432,12 @@ async def open_project_tasks(bot, project_id):
 
 async def project_delivery(bot, data, member):
     project = await bot.planner.event(data["id"])
-    if (
-        not member
-        or not project
-        or entry_kind(project) != "project"
-        or (data["assignees_only"] and not assigned_member(project, member))
-    ):
+    if not member or not project or entry_kind(project) != "project":
         return None
     tasks = await open_project_tasks(bot, project["id"])
-    if not tasks:
+    if not tasks or (
+        data["assignees_only"] and not any(assigned_member(task, member) for task in tasks)
+    ):
         return None
     title = f"Проект #{project['id']} · {project['title']}"
     header = f"{title}\nОткрытых задач · {len(tasks)}"
@@ -477,7 +474,7 @@ class ProjectNotice(discord.ui.Modal, title="Отправить открытые
         self.add_item(
             discord.ui.Label(
                 text="Кому отправить в ЛС",
-                description="Оставь пустым для всех ответственных проекта.",
+                description="Оставь пустым для всех ответственных за открытые задачи.",
                 component=self.recipient,
             )
         )
@@ -501,7 +498,11 @@ class ProjectNotice(discord.ui.Modal, title="Отправить открытые
                 raise UserError("Роль больше недоступна.")
             users = sorted({member.id for member in role.members if not member.bot})
         elif assignees_only:
-            users = audience_ids(interaction.guild, project)
+            users = sorted({uid for task in tasks for uid in audience_ids(interaction.guild, task)})
+            if not users:
+                raise UserError(
+                    "У открытых задач пока нет ответственных. Выбери роль или участника."
+                )
         data = {
             "source": "project",
             "id": card.event_id,

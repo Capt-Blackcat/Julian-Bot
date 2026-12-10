@@ -1134,7 +1134,11 @@ async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner
     root, i, member, _ = task_ui
     role = Mock(spec=discord.Role, id=8, guild=i.guild, members=[member])
     member.roles = [role]
-    i.guild.get_role = {8: role}.get
+    other = Mock(spec=discord.Member, id=44, bot=False)
+    task_role = Mock(spec=discord.Role, id=9, guild=i.guild, members=[other])
+    other.roles = [task_role]
+    i.guild.get_member = {42: i.user, 43: member, 44: other}.get
+    i.guild.get_role = {8: role, 9: task_role}.get
     i.guild.fetch_member = AsyncMock(side_effect=i.guild.get_member)
     group = await planner.add_group("Разработка", "ADM", actor=42)
     project = await planner.create_event(
@@ -1149,12 +1153,19 @@ async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner
         project=True,
     )
     full_title = "Открытая " + "А" * 151
-    parent = await planner.add_task(project, full_title, None, None, None, 42)
+    parent = await planner.add_task(project, full_title, member.id, None, None, 42)
     child = await planner.add_task(
-        project, "Подзадача", None, parent, None, 42, description="Подготовить черновик"
+        project,
+        "Подзадача",
+        member.id,
+        parent,
+        None,
+        42,
+        description="Подготовить черновик",
+        roles=[task_role.id],
     )
     for title, status in (("Закрытая", "completed"), ("Снятая", "canceled")):
-        task = await planner.add_task(project, title, None, None, None, 42)
+        task = await planner.add_task(project, title, i.user.id, None, None, 42)
         await planner.change_task(task, 42, state=status)
     card = TaskView(root.bot, 42, project)
     card.expanded.add(parent)
@@ -1164,12 +1175,19 @@ async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner
     assert names[f"ADM-{group['id']}РАЗ-{child}"] == "Подзадача"
     await click_button(card, i, "Отправить проект")
     form = i.response.send_modal.await_args.args[0]
-    for values, expected in (([], 42), ([member], 43), ([role], 43)):
+    for values, expected in (([], [43, 44]), ([member], [43]), ([role], [43])):
         form.recipient._values = values
         await form.on_submit(i)
         preview = i.followup.send.await_args.kwargs
         assert "Открытых задач · 2" in preview["content"]
-        assert [uid for _, uid, _ in preview["view"].targets] == [expected]
+        assert [uid for _, uid, _ in preview["view"].targets] == expected
+        if not values:
+            data = preview["view"].targets[0][2]
+            default_row = {"actor_id": 42, "kind": "dm", "target": 44, "data": json.dumps(data)}
+            assert (await delivery_body(root.bot, i.guild, default_row))[0] is other
+            assert await delivery_body(root.bot, i.guild, default_row | {"target": 42}) is None
+            other.roles = []
+            assert await delivery_body(root.bot, i.guild, default_row) is None
     assert not await db.rows("SELECT * FROM deliveries")
     confirmation = preview["view"]
     await confirmation.confirm.callback(i)
