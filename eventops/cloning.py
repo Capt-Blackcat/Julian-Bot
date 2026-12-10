@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 
 from .domain import (
     UserError,
+    allocate_id,
     clean,
     fetch_one,
     read_assignees,
@@ -151,10 +152,11 @@ async def apply_clone(db, plan, actor, token, expected):
             start, end = (event["starts"], event["ends"]) if plan.dates else (None, None)
             owner = next(iter(state["people"]), None)
             cursor = await conn.execute(
-                "INSERT INTO events(title,description,starts,ends,open_end,deadline,state,"
+                "INSERT INTO events(id,title,description,starts,ends,open_end,deadline,state,"
                 "owner_id,creator_id)"
-                " VALUES(?,?,?,?,?,?,'draft',?,?)",
+                " VALUES(?,?,?,?,?,?,?,'draft',?,?)",
                 (
+                    await allocate_id(conn, "event"),
                     state["title"],
                     event["description"],
                     start,
@@ -198,10 +200,11 @@ async def apply_clone(db, plan, actor, token, expected):
             if mode == "group" and task["reminder_group"] not in allowed_groups:
                 mode = "off"
             cursor = await conn.execute(
-                "INSERT INTO tasks(event_id,title,description,creator_id,owner_id,deadline,"
+                "INSERT INTO tasks(id,event_id,title,description,creator_id,owner_id,deadline,"
                 "reminders_enabled,reminder_mode,reminder_group,reminder_config)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    await allocate_id(conn, "task"),
                     target,
                     state["title"]
                     if plan.kind == "task" and task["id"] == plan.source

@@ -57,6 +57,9 @@ async def test_all_guild_slash_commands_fit_discord_limit(tmp_path, monkeypatch)
         upsert.assert_awaited_once()
         definitions = upsert.await_args.kwargs["payload"]
         assert all(cmd["name"] != "отзыв" for cmd in definitions)
+        menu = next(cmd for cmd in definitions if cmd["name"] == "Редактировать пост")
+        assert menu["type"] == discord.AppCommandType.message.value
+        assert menu["default_member_permissions"] == 0
         global_upsert.assert_awaited_once()
         (dm_command,) = global_upsert.await_args.kwargs["payload"]
         assert dm_command["name"] == "отзыв" and dm_command["contexts"] == [1]

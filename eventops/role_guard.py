@@ -343,7 +343,9 @@ def install_guard(bot, service):
     async def restore(interaction: discord.Interaction):
         await preview(interaction, "restore")
 
-    commands = (commander, lockdown, restore)
+    from .purge import install_purge
+
+    commands = (commander, lockdown, restore, install_purge(bot, service))
     for command in commands:
         command.add_check(check(command is commander))
     return commands

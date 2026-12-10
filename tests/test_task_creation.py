@@ -971,11 +971,17 @@ async def test_card_completes_internal_work_and_member_attendance(task_ui, plann
     assert "В очереди" in (await project.render()).fields[0].value
     await planner.change_task(tid, 42, state="blocked", problem="Проверка")
     assert "Проблема" in (await project.render()).fields[0].value
+    await transition(admin, "done")
+    form = i.response.send_modal.await_args.args[0]
+    form.summary._value = "Определили следующие шаги"
     with pytest.raises(UserError):
-        await transition(admin, "done")
+        await form.on_submit(i)
     await planner.change_task(tid, 42, state="todo")
     await click_button(project, i, "Завершить")
     await transition(admin, "done")
+    form = i.response.send_modal.await_args.args[0]
+    form.summary._value = "Определили следующие шаги"
+    await form.on_submit(i)
     assert (await planner.event(internal))["state"] == "done"
     assert not await card.bot.db.one("SELECT 1 FROM event_closures")
     assert "MEM" in (await card.render()).description
@@ -1056,6 +1062,8 @@ async def test_post_edit_claims_before_discord_write(task_ui):
 
     card, interaction, _, channel = task_ui
     group = discord.app_commands.Group(name="с", description="Организатор")
+    client = discord.Client(intents=discord.Intents.none())
+    card.bot.tree = discord.app_commands.CommandTree(client)
     install_delivery(card.bot, group)
     card.bot.user = SimpleNamespace(id=100)
     post = SimpleNamespace(
@@ -1076,8 +1084,20 @@ async def test_post_edit_claims_before_discord_write(task_ui):
     with pytest.raises(UserError):
         await command(interaction, channel, "Новый текст", править=str(post.id))
     post.author.id = 100
-    await command(interaction, channel, "Новый текст @everyone", править=str(post.id))
+    interaction.channel_id = channel.id
+    menu = card.bot.tree.get_command("Редактировать пост", type=discord.AppCommandType.message)
+    interaction.user.roles = []
+    with pytest.raises(UserError):
+        await menu.callback(interaction, post)
+    interaction.user.roles = [SimpleNamespace(id=3)]
+    await menu.callback(interaction, post)
+    form = interaction.response.send_modal.await_args.args[0]
+    assert str(form.text) == post.content
+    form.text._value = "Новый текст @everyone"
+    await form.on_submit(interaction)
     preview = interaction.followup.send.await_args.kwargs["view"]
+    post.edit.assert_not_awaited()
+    await client.close()
 
     entered = asyncio.Event()
     release = asyncio.Event()

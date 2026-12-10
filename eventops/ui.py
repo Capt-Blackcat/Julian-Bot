@@ -1068,6 +1068,11 @@ async def add_event_stage(view, event, *, row):
                 view=prompt,
             )
             return
+        if target == "done" and entry_kind(current) == "meet":
+            from .meetings import MeetingMinutesForm
+
+            await interaction.response.send_modal(MeetingMinutesForm(view, current))
+            return
         if target == "done" and current["side"] == "MEM":
             from .community_ui import AttendanceView
 

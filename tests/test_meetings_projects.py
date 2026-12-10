@@ -162,14 +162,16 @@ async def test_upgrade_preserves_adm_meeting_tasks(tmp_path, monkeypatch):
 
     db = Database(tmp_path / "upgrade.db")
     with monkeypatch.context() as patch:
+        patch.delitem(MIGRATIONS, 40208)
         patch.delitem(MIGRATIONS, 40206)
         patch.delitem(MIGRATIONS, 40205)
         await db.open()
         planner = Planner(db)
         await planner.add_group("Команда", "ADM", actor=42)
-        meeting = await planner.create_event(
-            "Ретро", None, None, "Команда", 42, 42, description="Итоги"
+        meeting = await db.write(
+            "INSERT INTO events(title,description,open_end,creator_id) VALUES('Ретро','Итоги',1,42)"
         )
+        await db.write("INSERT INTO event_groups SELECT ?,id FROM groups", (meeting,))
         await db.write("INSERT INTO tasks(event_id,title) VALUES(?,?)", (meeting, "Итоги"))
         await db.close()
     await db.open()

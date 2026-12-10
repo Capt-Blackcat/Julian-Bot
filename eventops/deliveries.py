@@ -316,6 +316,11 @@ async def editable_post(bot, channel, message_id):
         message = await channel.fetch_message(message_id)
     except (discord.NotFound, discord.Forbidden) as exc:
         raise UserError("Пост недоступен. Проверь канал и ID сообщения.") from exc
+    validate_post(bot, message)
+    return message
+
+
+def validate_post(bot, message):
     if (
         message.author.id != bot.user.id
         or message.webhook_id
@@ -323,7 +328,42 @@ async def editable_post(bot, channel, message_id):
         or message.type not in (discord.MessageType.default, discord.MessageType.reply)
     ):
         raise UserError("Можно править текстовые посты Julian без интерактивных кнопок.")
-    return message
+
+
+async def preview_post_edit(bot, interaction, lock, message, text, *, formatted=False):
+    formatted = formatted or any(embed.type == "rich" for embed in message.embeds)
+    await interaction.followup.send(
+        f"Сохранить новый текст для этого поста? {message.jump_url}",
+        embed=discord.Embed(description=text),
+        view=PostEditConfirmation(bot, interaction.user.id, lock, message, text, formatted),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+class PostEditForm(discord.ui.Modal, title="Редактировать пост"):
+    def __init__(self, bot, actor, lock, message):
+        super().__init__(timeout=600)
+        self.bot, self.actor, self.lock, self.message = bot, actor, lock, message
+        formatted = next((e.description for e in message.embeds if e.type == "rich"), None)
+        self.text = discord.ui.TextInput(
+            label="Текст поста",
+            default=(formatted or message.content)[:1800],
+            max_length=1800,
+            style=discord.TextStyle.paragraph,
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.actor)
+        if not str(self.text).strip():
+            raise UserError("Введи текст поста.")
+        destination(interaction.guild, self.message.channel.id, actor=interaction.user)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await preview_post_edit(self.bot, interaction, self.lock, self.message, str(self.text))
+
+    async def on_error(self, interaction, error):
+        await error_reply(interaction, error)
 
 
 class PostEditConfirmation(SafeView):
@@ -485,6 +525,23 @@ class TaskNoticeDM(discord.ui.Modal, title="Уведомить о задаче")
 def install_delivery(bot, org):
     post_edit_lock = asyncio.Lock()
 
+    @app_commands.guild_only()
+    @app_commands.default_permissions()
+    async def edit_from_message(interaction: discord.Interaction, message: discord.Message):
+        require_organizer(bot, interaction)
+        channel, _ = destination(interaction.guild, message.channel.id, actor=interaction.user)
+        if channel.id != interaction.channel_id:
+            raise UserError("Открой меню у сообщения в исходном канале.")
+        validate_post(bot, message)
+        await interaction.response.send_modal(
+            PostEditForm(bot, interaction.user.id, post_edit_lock, message)
+        )
+
+    if hasattr(bot, "tree"):
+        bot.tree.add_command(
+            app_commands.ContextMenu(name="Редактировать пост", callback=edit_from_message)
+        )
+
     @org.command(name="пост", description="Опубликовать или править")
     @app_commands.describe(править="ID поста")
     async def post(
@@ -511,15 +568,8 @@ def install_delivery(bot, org):
                 raise UserError("Для правки укажи канал, ID сообщения и новый текст.")
             channel, _ = destination(interaction.guild, канал.id, actor=interaction.user)
             message = await editable_post(bot, channel, message_id)
-            formatted = оформить or any(embed.type == "rich" for embed in message.embeds)
-            await interaction.followup.send(
-                f"Сохранить новый текст для этого поста? {message.jump_url}",
-                embed=discord.Embed(description=текст),
-                view=PostEditConfirmation(
-                    bot, interaction.user.id, post_edit_lock, message, текст, formatted
-                ),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
+            await preview_post_edit(
+                bot, interaction, post_edit_lock, message, текст, formatted=оформить
             )
             return
         destination(interaction.guild, канал.id, роль.id if роль else None, actor=interaction.user)

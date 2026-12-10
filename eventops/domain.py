@@ -263,6 +263,16 @@ async def require_event(conn, event_id):
     return row
 
 
+async def require_tasks_complete(conn, event_id):
+    pending = await fetch_one(
+        conn,
+        "SELECT id FROM tasks WHERE event_id=? AND archived=0 AND state!='done' LIMIT 1",
+        (event_id,),
+    )
+    if pending:
+        raise UserError(f"Сначала закрой задачу #{pending['id']} и остальные открытые задачи.")
+
+
 async def require_task(conn, task_id):
     row = await fetch_one(conn, "SELECT * FROM tasks WHERE id=? AND archived=0", (task_id,))
     if not row:
@@ -469,9 +479,10 @@ class Planner:
             raise UserError("Конец события должен быть позже начала.")
         async with self.db.transaction() as conn:
             cur = await conn.execute(
-                "INSERT INTO events(title,description,starts,ends,owner_id,open_end,"
-                "deadline,creator_id,reminder_offsets) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO events(id,title,description,starts,ends,owner_id,open_end,"
+                "deadline,creator_id,reminder_offsets) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
+                    await allocate_id(conn, "event"),
                     title,
                     description,
                     starts,
@@ -573,16 +584,7 @@ class Planner:
             if people is not None:
                 new["owner_id"] = next(iter(people), None)
             if changes.get("state") in ("ready", "done"):
-                pending = await fetch_one(
-                    conn,
-                    "SELECT id FROM tasks WHERE event_id=? AND archived=0 "
-                    "AND state!='done' LIMIT 1",
-                    (event_id,),
-                )
-                if pending:
-                    raise UserError(
-                        f"Сначала закрой задачу #{pending['id']} и остальные открытые задачи."
-                    )
+                await require_tasks_complete(conn, event_id)
             fields = (
                 *NATIVE_EVENT_FIELDS,
                 "owner_id",
@@ -959,9 +961,10 @@ class Planner:
                 await require_dependency(conn, event_id, dependency)
             cur = await conn.execute(
                 "INSERT INTO tasks("
-                "event_id,parent_id,title,owner_id,depends_on,deadline,description,creator_id) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "id,event_id,parent_id,title,owner_id,depends_on,deadline,description,creator_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
+                    await allocate_id(conn, "task"),
                     event_id,
                     parent,
                     title,
@@ -1481,9 +1484,9 @@ class Planner:
             if not group:
                 return None
             cur = await conn.execute(
-                "INSERT INTO events(title,description,starts,ends,state,open_end,discord_id) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (*values.values(), native["id"]),
+                "INSERT INTO events(id,title,description,starts,ends,state,open_end,discord_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (await allocate_id(conn, "event"), *values.values(), native["id"]),
             )
             await conn.execute(
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",

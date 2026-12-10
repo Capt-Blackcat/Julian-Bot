@@ -118,7 +118,7 @@ async def test_role_revocation_blocks_existing_view():
 
 async def test_command_tree_constructs_and_serializes():
     bot = EventBot(Config("fake", 1, 2, 3, ZoneInfo("UTC"), Path("/tmp/unused.db")))
-    commands = bot.tree.get_commands()
+    commands = bot.tree.get_commands(type=discord.AppCommandType.chat_input)
     assert {c.name for c in commands} == {
         "с",
         "помощь",
@@ -131,6 +131,8 @@ async def test_command_tree_constructs_and_serializes():
         "репутация",
         "ачивки",
     }
+    post_edit = bot.tree.get_command("Редактировать пост", type=discord.AppCommandType.message)
+    assert post_edit.to_dict(bot.tree)["default_member_permissions"] == 0
     for command in commands:
         payload = command.to_dict(bot.tree)
         assert payload["default_member_permissions"] == (

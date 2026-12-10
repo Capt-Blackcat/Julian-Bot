@@ -74,22 +74,29 @@ async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch
     db = Database(tmp_path / "existing.sqlite3")
     planner = Planner(db)
     with monkeypatch.context() as patch:
+        patch.delitem(MIGRATIONS, 40208)
         patch.delitem(MIGRATIONS, 40206)
         await db.open()
         try:
             for name, side in (("Штаб", "ADM"), ("Общие", "MEM")):
                 await planner.add_group(name, side, actor=42)
-            old, project, public = [
-                await planner.create_event(
-                    name, None, None, group, 42, 42, description=name, project=is_project
+            ids = []
+            for name, group, project_flag in (
+                ("Сбор", "Штаб", False),
+                ("План", "Штаб", True),
+                ("Игра", "Общие", False),
+            ):
+                pk = await db.write(
+                    "INSERT INTO events(title,open_end,creator_id,project) VALUES(?,1,42,?)",
+                    (name, project_flag),
                 )
-                for name, group, is_project in (
-                    ("Сбор", "Штаб", False),
-                    ("План", "Штаб", True),
-                    ("Игра", "Общие", False),
+                await db.write(
+                    "INSERT INTO event_groups SELECT ?,id FROM groups WHERE name=?", (pk, group)
                 )
-            ]
-            task = await planner.add_task(old, "Список", 43, None, None, 42)
+                ids.append(pk)
+            old, project, public = ids
+            task = await db.write("INSERT INTO tasks(event_id,title) VALUES(?,'Список')", (old,))
+            await db.write("INSERT INTO task_assignees VALUES(?,43,42)", (task,))
             await db.write("INSERT INTO meeting_sessions VALUES(?,?,?,?)", (old, 42, 110, 1))
             for source, kind, key in (
                 ("meeting", "invite", old),
@@ -106,7 +113,7 @@ async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch
             await db.close()
     await db.open()
     try:
-        assert (await db.one("PRAGMA user_version"))["user_version"] == 40206
+        assert (await db.one("PRAGMA user_version"))["user_version"] == 40208
         assert (
             (await planner.event(old))["project"] == (await planner.event(project))["project"] == 1
         )
