@@ -439,6 +439,11 @@ async def project_delivery(bot, data, member):
         data["assignees_only"] and not any(assigned_member(task, member) for task in tasks)
     ):
         return None
+    body, options = project_report(bot, project, tasks, dm=True)
+    return member, body, options
+
+
+def project_report(bot, project, tasks, *, dm, prefix=""):
     title = f"Проект #{project['id']} · {project['title']}"
     header = f"{title}\nОткрытых задач · {len(tasks)}"
     lines = [header]
@@ -454,14 +459,19 @@ async def project_delivery(bot, data, member):
         lines.append(line)
     report = "\n\n".join(lines)
     options = {"allowed_mentions": discord.AllowedMentions.none()}
-    body = dm_text(escaped(report))
+
+    def message(text):
+        text = f"{prefix}\n{text}" if prefix else text
+        return dm_text(text) if dm else text
+
+    body = message(escaped(report))
     # Count UTF-16 code units to leave room for astral emoji in Discord.
     if len(body.encode("utf-16-le")) > 2 * 2000:
-        body = dm_text(f"{escaped(header)}\nВсе открытые задачи в приложенном файле.")
+        body = message(f"{escaped(header)}\nВсе открытые задачи в приложенном файле.")
         options["file"] = discord.File(
             io.BytesIO(report.encode("utf-8-sig")), filename=f"julian-project-{project['id']}.txt"
         )
-    return member, body, options
+    return body, options
 
 
 class ProjectNotice(discord.ui.Modal, title="Отправить открытые задачи проекта"):
