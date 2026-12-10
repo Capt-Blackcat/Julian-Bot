@@ -658,7 +658,7 @@ class Profiles:
             await enqueue(conn, f"profile-request:{request_id}", "request", request_id, owner)
             return request_id
 
-    async def make_public_card(self, snapshot):
+    async def make_public_card(self, snapshot, *, conn=None):
         # Keep the information the person actually agreed to publish.
         public = {
             key: value for key, value in snapshot.items() if key not in ("all_groups", "chosen")
@@ -676,12 +676,13 @@ class Profiles:
             for key, value in public["reputation"].items()
             if key in ("score", "strikes", "blocked_until")
         }
-        return await self.db.write(
-            "INSERT INTO public_cards(user_id,snapshot,created) VALUES(?,?,?)",
-            (snapshot["user_id"], json.dumps(public, ensure_ascii=False), int(time.time())),
-        )
+        sql = "INSERT INTO public_cards(user_id,snapshot,created) VALUES(?,?,?)"
+        args = (snapshot["user_id"], json.dumps(public, ensure_ascii=False), int(time.time()))
+        if conn is None:
+            return await self.db.write(sql, args)
+        return (await conn.execute(sql, args)).lastrowid
 
-    async def answer(self, request_id, owner, *, consent, card=None):
+    async def answer(self, request_id, owner, *, consent, card=None, snapshot=None):
         now = int(time.time())
         async with self.db.transaction() as conn:
             row = await fetch_one(
@@ -691,6 +692,8 @@ class Profiles:
             )
             if not row:
                 raise UserError("Этот запрос уже закрыт или устарел.")
+            if consent and snapshot is not None:
+                card = await self.make_public_card(snapshot, conn=conn)
             await conn.execute(
                 "UPDATE requests SET state=? WHERE id=?",
                 ("approved" if consent else "declined", request_id),

@@ -5,7 +5,7 @@ from discord import app_commands
 
 from .access import require_home, verified_member
 from .domain import UserError, record_change
-from .ui import error_reply
+from .ui import consume_confirmation, error_reply
 
 FLAGS = """
 administrator manage_roles manage_channels manage_guild manage_webhooks
@@ -261,7 +261,6 @@ class GuardConfirmation(discord.ui.View):
     def __init__(self, bot, actor, action, epoch, rid=None):
         super().__init__(timeout=90)
         self.bot, self.actor, self.action, self.epoch, self.rid = bot, actor, action, epoch, rid
-        self.used = False
 
     async def on_error(self, interaction, error, item):
         await error_reply(interaction, error)
@@ -269,10 +268,11 @@ class GuardConfirmation(discord.ui.View):
     @discord.ui.button(label="Подтвердить", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         require_home(self.bot, interaction)
-        if interaction.user.id != self.actor or self.used:
+        if interaction.user.id != self.actor:
             raise UserError("Вызови команду заново.")
-        self.used = True
-        await interaction.response.defer()
+        await authorize(self.bot, interaction, owner=self.action == "commander")
+        if not await consume_confirmation(self, interaction):
+            return
         if self.action == "commander":
             async with self.bot.roles.lock:
                 await authorize(self.bot, interaction, owner=True, fresh=True)
@@ -287,7 +287,6 @@ class GuardConfirmation(discord.ui.View):
         else:
             msg = await execute(self.bot, interaction, self.action == "restore", self.epoch)
         await interaction.edit_original_response(content=msg, view=None)
-        self.stop()
 
 
 def install_guard(bot, service):

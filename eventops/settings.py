@@ -7,7 +7,7 @@ import discord
 from .access import require_setup, unsafe_permissions
 from .domain import UserError, record_change
 from .timezones import timezone
-from .ui import SafeView
+from .ui import SafeView, consume_confirmation
 
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
@@ -187,9 +187,9 @@ class SetupConfirmation(SafeView):
         require_setup(self.bot, interaction)
         if interaction.user.id != self.user_id:
             raise UserError("Открой собственную настройку.")
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         await save_settings(self.bot, interaction.guild, self.user_id, self.revision, self.updates)
-        self.stop()
         await interaction.edit_original_response(
             content="Настройки сохранены.", view=None, embed=None
         )

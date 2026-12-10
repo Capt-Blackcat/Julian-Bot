@@ -8,7 +8,7 @@ from discord import app_commands
 from .access import require_owner
 from .domain import UserError, record_change
 from .recovery import CATEGORIES, RESTORABLE, apply_restore, original, search_changes
-from .ui import SafeView, escaped, require_organizer
+from .ui import SafeView, consume_confirmation, escaped, require_organizer
 
 
 class UndoConfirm(SafeView):
@@ -21,10 +21,10 @@ class UndoConfirm(SafeView):
         require_owner(self.bot, interaction)
         if interaction.user.id != self.user_id:
             raise UserError("Открой собственный предпросмотр.")
-        await interaction.response.defer()
+        if not await consume_confirmation(self, interaction):
+            return
         await apply_restore(self.bot.db, self.action, self.user_id, self.reason)
         await interaction.edit_original_response(content="Действие восстановлено.", view=None)
-        self.stop()
 
 
 class GrepView(SafeView):

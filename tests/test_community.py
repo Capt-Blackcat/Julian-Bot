@@ -274,12 +274,20 @@ async def test_feedback_uses_five_controls_and_buttons_survive_restarts(communit
 async def test_task_dm_goes_to_new_assignees_once(community_env, eid):
     bot, guild, owner, member, second, *_ = community_env
     tid = await bot.planner.add_task(
-        eid, "Написать сюжет", [member.id, second.id], None, None, owner.id
+        eid,
+        "Написать сюжет",
+        [member.id, second.id],
+        None,
+        None,
+        owner.id,
+        description="Подготовить черновик к встрече",
     )
     await bot.planner.change_task(tid, owner.id, owner=[member.id])
     await bot.community.process_tasks(guild)
     second.send.assert_not_awaited()
-    assert "Кто назначил** · <@42>" in member.send.await_args.kwargs["embed"].description
+    embed = member.send.await_args.kwargs["embed"]
+    assert embed.description == "Подготовить черновик к встрече"
+    assert any(field.name == "Кто назначил" and field.value == "<@42>" for field in embed.fields)
     await bot.planner.change_task(tid, owner.id, owner=[member.id, second.id])
     await bot.community.process_tasks(guild)
     await bot.community.process_tasks(guild)
@@ -327,6 +335,11 @@ async def test_profile_share_requires_owner_and_uses_original_channel(community_
     card_id = await profiles.make_public_card(await profiles.snapshot(owner.id))
     await profiles.character(owner.id, "Новая тайна", "🦇", "Вне опубликованного снимка.")
     await profiles.answer(request_id, owner.id, consent=True, card=card_id)
+    with pytest.raises(UserError, match="закрыт или устарел"):
+        await profiles.answer(
+            request_id, owner.id, consent=True, snapshot=await profiles.snapshot(owner.id)
+        )
+    assert len(await bot.db.rows("SELECT id FROM public_cards")) == 1
     await bot.community.process()
     channel.send.assert_awaited_once()
     post = channel.send.await_args.kwargs
@@ -476,7 +489,8 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
         assert "Встречаемся" in preview["content"]
         confirm = preview["view"].confirm.callback
         await confirm(interaction)
-        await confirm(interaction)
+        with pytest.raises(UserError):
+            await confirm(interaction)
 
     await queue()
     other.roles = []

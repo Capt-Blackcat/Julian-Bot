@@ -333,6 +333,7 @@ class Notifier:
             starts = post["starts"]
             await channel.send(
                 (tags + "\n" if tags else "") + f"📣 **{title}**\nНачало <t:{starts}:F>\n"
+                "Для подписки и записи на участие нажми «Интересно» на карточке Discord.\n"
                 f"{discord_event_url(guild.id, native_id)}",
                 allowed_mentions=allowed,
                 nonce=nonce_for("announcement", native_id),
@@ -683,6 +684,7 @@ class Notifier:
                         )
                         return
                 else:
+                    from .notice_cards import task_notice
                     from .task_dm import task_link
 
                     task = await self.bot.planner.task(row["subject_id"])
@@ -695,8 +697,15 @@ class Notifier:
                         or task["state"] == "done"
                     ):
                         raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
+                    from .access import staff
+
                     await member.send(
                         dm_text(f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>"),
+                        embed=task_notice(
+                            task,
+                            show_context=task["side"] == "MEM"
+                            or staff(guild, member, self.bot.config.organizer_role_id),
+                        ),
                         view=await task_link(self.bot, task["id"], member.id),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
@@ -720,10 +729,25 @@ class Notifier:
                     users.append(member)
             tags, allowed = mention_content(role, users)
             content = event_notice(guild.id, kind, row, private, minutes)
+            details = {}
+            if kind == "task_deadline":
+                from .notice_cards import task_notice
+
+                task = await self.bot.planner.task(row["subject_id"])
+                if not task or task["deadline"] != row["due"] or task["state"] == "done":
+                    raise UserError("Дедлайн задачи уже изменился.")
+                details["embed"] = task_notice(task, show_context=True)
+            elif row.get("side") == "ADM" and not private:
+                from .notice_cards import meeting_notice
+
+                event = await self.bot.planner.event(row["event_id"])
+                if event and not event["project"] and event["state"] not in ("done", "canceled"):
+                    details["embed"] = meeting_notice(event)
             await channel.send(
                 f"{tags}\n{content}" if tags else content,
                 allowed_mentions=allowed,
                 nonce=nonce_for(*key),
+                **details,
             )
         except (UserError, discord.Forbidden, discord.NotFound) as exc:
             log.warning("Reminder %s pending: %s", key, exc)

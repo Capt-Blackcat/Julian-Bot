@@ -607,7 +607,7 @@ class RoleSync:
                     "UPDATE publication_requests SET uncertain=1 WHERE token=?", (token,)
                 )
                 raise UserError(
-                    "Ответ Discord потерян. Повторите подтверждение для сверки публикации."
+                    "Ответ Discord потерян. Откройте предпросмотр заново для сверки публикации."
                 ) from exc
             await self.db.write(
                 "UPDATE publication_requests SET native_id=? WHERE token=?", (native.id, token)

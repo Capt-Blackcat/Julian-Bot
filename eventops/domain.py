@@ -837,6 +837,34 @@ class Planner:
                 await conn.execute("DELETE FROM interests WHERE event_id=?", (event["discord_id"],))
             await audit(conn, event_id, actor, "event.cancel", {"title": event["title"]})
 
+    async def restore_canceled_event(self, event_id, actor):
+        async with self.db.transaction() as conn:
+            event = await require_event(conn, event_id)
+            if event["state"] != "canceled":
+                raise UserError("Восстановить можно только отменённую карточку.")
+            if await fetch_one(
+                conn, "SELECT 1 FROM publication_requests WHERE event_id=?", (event_id,)
+            ):
+                raise UserError("Сначала сверь незавершённую публикацию через анонс события.")
+            previous = event["discord_id"]
+            if previous:
+                await conn.execute("INSERT OR IGNORE INTO superseded_events VALUES(?)", (previous,))
+                await conn.execute(
+                    "UPDATE event_announcements SET status='skipped' WHERE native_id=? "
+                    "AND status='pending'",
+                    (previous,),
+                )
+            await conn.execute(
+                "UPDATE events SET state='draft',discord_id=NULL WHERE id=?", (event_id,)
+            )
+            await audit(
+                conn,
+                event_id,
+                actor,
+                "event.reopen",
+                {"state": {"was": "canceled", "now": "draft"}, "previous_discord_id": previous},
+            )
+
     async def list_events(self, starts, ends, *, private, group=None, completed=None):
         sql = (
             f"SELECT {EVENT_FIELDS} FROM events AS e WHERE archived=0 AND starts<? "

@@ -60,6 +60,7 @@ async def test_meeting_invitations_proposals_and_reminders(db, planner):
     target, body, options = await delivery_body(bot, guild, queued[0])
     assert target is direct and len(options["view"].children) == 2
     assert "Планирование" in body
+    assert options["embed"].description == "Обсудить сроки"
     late = SimpleNamespace(id=45, roles=[team], bot=False)
     team.members.append(late)
     people[45] = late

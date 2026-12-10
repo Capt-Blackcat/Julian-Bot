@@ -16,11 +16,14 @@ from .domain import (
     audit,
     fetch_one,
 )
+from .notice_cards import meeting_notice
 from .notifications import destination
 from .ui import (
     SafeView,
     add_back_button,
     add_event_stage,
+    clear_dm_actions,
+    consume_confirmation,
     display_groups,
     display_people,
     error_reply,
@@ -331,6 +334,7 @@ class MeetingButton(
         reply = await respond(
             bot.db, guild, self.eid, self.rev, member, self.action, self.pid, starts
         )
+        await clear_dm_actions(interaction)
         await interaction.followup.send(dm_text(reply), ephemeral=True)
 
 
@@ -368,7 +372,14 @@ async def delivery(bot, guild, data, member, channel):
         if channel:
             if channel.id != session["channel_id"] or not staff_channel(guild, channel):
                 return None
-            return channel, body, {"allowed_mentions": discord.AllowedMentions.none()}
+            return (
+                channel,
+                body,
+                {
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                    "embed": meeting_notice(event),
+                },
+            )
         if not member:
             return None
         if kind == "kept":
@@ -406,7 +417,15 @@ async def delivery(bot, guild, data, member, channel):
         view = discord.ui.View(timeout=None)
         for action in ("accept", "keep", "suggest") if pid else ("yes", "suggest"):
             view.add_item(MeetingButton(eid, rev, pid, member.id, action))
-    return member, dm_text(body), {"allowed_mentions": discord.AllowedMentions.none(), "view": view}
+    return (
+        member,
+        dm_text(body),
+        {
+            "allowed_mentions": discord.AllowedMentions.none(),
+            "view": view,
+            "embed": meeting_notice(event),
+        },
+    )
 
 
 class InvitationPreview(SafeView):
@@ -423,10 +442,12 @@ class InvitationPreview(SafeView):
         self.channel.callback = self.choose
         self.channel_id = None
         self.add_item(self.channel)
-        add_back_button(self, card, label="Назад", row=1)
+        add_back_button(self, card, label="Назад", row=1, close=True)
         self.send.disabled = True
 
     async def choose(self, interaction):
+        if getattr(self, "_confirmation_id", None) is not None:
+            raise UserError("Это подтверждение уже закрыто.")
         self.channel_id = selected_channel(self.channel)
         self.send.disabled = False
         await interaction.response.edit_message(view=self)
@@ -434,14 +455,18 @@ class InvitationPreview(SafeView):
     @discord.ui.button(label="Отправить приглашения", row=1, style=discord.ButtonStyle.primary)
     async def send(self, interaction, button):
         require_organizer(self.bot, interaction, user_id=self.user_id)
-        await interaction.response.defer()
+        channel_id = self.channel_id
+        if not channel_id:
+            raise UserError("Сначала выбери канал мита.")
+        if not await consume_confirmation(self, interaction):
+            return
         await invite(
             self.bot,
             interaction.guild,
             interaction.user,
             self.event["id"],
             self.event["meeting_revision"],
-            self.channel_id,
+            channel_id,
             self.ids,
         )
         await interaction.edit_original_response(embed=await self.card.render(), view=self.card)

@@ -574,6 +574,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     cover.read.assert_awaited_once()
     interaction.guild.create_scheduled_event.assert_awaited_once()
     assert "https://discord.com/events/1/456" in channel.send.await_args.args[0]
+    assert "«Интересно»" in channel.send.await_args.args[0]
     mentions = channel.send.await_args.kwargs["allowed_mentions"].to_dict()
     assert mentions.get("roles", []) == ([55] if mention_role else [])
     channel.send.assert_awaited_once()
@@ -1019,3 +1020,84 @@ async def test_card_announcement_requires_two_confirmations(task_ui):
     await final.confirm.callback(i)
     await final.confirm.callback(i)
     card.bot.roles.announce.assert_awaited_once()
+
+
+async def test_restore_canceled_event_from_status(task_ui, planner, eid):
+    import asyncio
+
+    card, interaction, _, _ = task_ui
+    card.bot.roles.lock = asyncio.Lock()
+    task = await planner.add_task(eid, "Список", None, None, None, 42)
+    await card.bot.db.write("UPDATE events SET discord_id=500,state='canceled' WHERE id=?", (eid,))
+    await card.render()
+    status = next(
+        item for item in card.children if getattr(item, "placeholder", "") == "Статус события"
+    )
+    status._handle_submit(interaction, {"values": ["restore"]}, {})
+    await status.callback(interaction)
+    prompt = interaction.response.edit_message.await_args.kwargs["view"]
+    interaction.user.roles = []
+    with pytest.raises(UserError):
+        await prompt.confirm.callback(interaction)
+    interaction.user.roles = [SimpleNamespace(id=3)]
+    await prompt.confirm.callback(interaction)
+    assert (await planner.event(eid))["discord_id"] is None
+    assert (await planner.event(eid))["state"] == "draft"
+    assert (await planner.task(task))["event_id"] == eid
+    assert await card.bot.db.one("SELECT 1 FROM superseded_events WHERE discord_id=500")
+    await planner.sync_native(dict(id=500, title="Старое", starts=1, ends=2, status="canceled"))
+    assert [row["id"] for row in await planner.all_events()] == [eid]
+
+
+async def test_post_edit_claims_before_discord_write(task_ui):
+    import asyncio
+
+    from eventops.deliveries import install_delivery
+
+    card, interaction, _, channel = task_ui
+    group = discord.app_commands.Group(name="с", description="Организатор")
+    install_delivery(card.bot, group)
+    card.bot.user = SimpleNamespace(id=100)
+    post = SimpleNamespace(
+        id=9876,
+        channel=channel,
+        author=SimpleNamespace(id=101),
+        type=discord.MessageType.default,
+        content="Исходный пост",
+        webhook_id=None,
+        components=[],
+        embeds=[],
+        edited_at=None,
+        jump_url="https://discord.com/channels/1/123/9876",
+        edit=AsyncMock(),
+    )
+    channel.fetch_message = AsyncMock(return_value=post)
+    command = group.get_command("пост").callback
+    with pytest.raises(UserError):
+        await command(interaction, channel, "Новый текст", править=str(post.id))
+    post.author.id = 100
+    await command(interaction, channel, "Новый текст @everyone", править=str(post.id))
+    preview = interaction.followup.send.await_args.kwargs["view"]
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hide(**kwargs):
+        assert kwargs["view"] is None
+        entered.set()
+        await release.wait()
+
+    interaction.edit_original_response.side_effect = hide
+    first = asyncio.create_task(preview.confirm.callback(interaction))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(UserError):
+            await preview.confirm.callback(interaction)
+        post.edit.assert_not_awaited()
+    finally:
+        release.set()
+        await first
+    post.edit.assert_awaited_once()
+    assert post.edit.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    assert "attachments" not in post.edit.await_args.kwargs
+    assert await card.bot.db.one("SELECT 1 FROM changes WHERE operation='post.edit'")

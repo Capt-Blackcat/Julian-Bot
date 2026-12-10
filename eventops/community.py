@@ -7,12 +7,12 @@ import discord
 from .access import staff
 from .access import staff_channel as private_log
 from .attendance import reputation_name, reputation_text
-from .bot_feedback import DM_HINT
+from .bot_feedback import DM_HINT, dm_text
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
 from .reminder_intervals import reminder_timing
-from .ui import escaped, stamp
+from .ui import escaped
 
 log = logging.getLogger(__name__)
 NO_PINGS = discord.AllowedMentions.none()
@@ -341,6 +341,7 @@ class Community:
 
     async def process_tasks(self, guild):
         from .access import verified_member
+        from .notice_cards import task_notice
         from .task_dm import task_link
 
         jobs = await self.db.rows(
@@ -364,27 +365,15 @@ class Community:
                     member = await verified_member(guild, job["user_id"])
                     if member and assigned_member(task, member):
                         actor = job["actor_id"]
-                        due = (
-                            stamp(task["deadline"], self.bot.config.timezone)
-                            if task["deadline"] is not None
-                            else "Пока нет"
-                        )
-                        assigner = f"<@{actor}>" if actor else "Julian"
                         visible_event = task["side"] == "MEM" or staff(
                             guild, member, self.bot.config.organizer_role_id
                         )
-                        event_name = (
-                            escaped(task["event_title"]) if visible_event else "Закрытое событие"
-                        )
                         await member.send(
-                            content=DM_HINT,
-                            embed=discord.Embed(
-                                title=f"Тебе назначили задачу #{task['id']} · {task['title']}",
-                                description=(
-                                    f"**Событие** · {event_name}\n"
-                                    f"**Кто назначил** · {assigner}\n**Дедлайн** · {due}"
-                                ),
-                                color=0xA878FF,
+                            content=dm_text("📋 Тебе назначили задачу"),
+                            embed=task_notice(
+                                task,
+                                show_context=visible_event,
+                                assigner=f"<@{actor}>" if actor else "Julian",
                             ),
                             view=await task_link(self.bot, task["id"], member.id),
                             allowed_mentions=NO_PINGS,
