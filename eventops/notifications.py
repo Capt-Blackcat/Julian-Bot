@@ -277,7 +277,7 @@ class Notifier:
         )
 
     async def configure(
-        self, kind, offsets, *, channel_id, role_id=None, user_id=None, send_dm=False
+        self, kind, offsets, *, channel_id, role_id=None, user_id=None, send_dm=False, actor=None
     ):
         if kind not in REMINDER_TYPES:
             raise UserError("Выбери тип напоминания.")
@@ -288,19 +288,52 @@ class Notifier:
             raise UserError("Выбери канал для напоминаний.")
         if send_dm and not (role_id or kind == "discord" and self.bot.config.event_role_id):
             raise UserError("Для личных напоминаний выберите роль участников.")
-        await self.db.write(
-            "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id,send_dm) "
-            "VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(kind) DO UPDATE SET channel_id=excluded.channel_id,"
-            "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id,"
-            "send_dm=excluded.send_dm",
-            (kind, channel_id, json.dumps(sorted(set(offsets))), role_id, user_id, int(send_dm)),
-        )
+        from .domain import record_change
 
-    async def disable(self, kind):
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id,send_dm) "
+                "VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(kind) DO UPDATE SET channel_id=excluded.channel_id,"
+                "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id,"
+                "send_dm=excluded.send_dm",
+                (
+                    kind,
+                    channel_id,
+                    json.dumps(sorted(set(offsets))),
+                    role_id,
+                    user_id,
+                    int(send_dm),
+                ),
+            )
+
+            await record_change(
+                conn,
+                actor,
+                "settings",
+                "reminder.configure",
+                "guild",
+                self.bot.config.guild_id,
+                {"kind": kind},
+            )
+
+    async def disable(self, kind, *, actor=None):
+        from .domain import record_change
+
         if kind == "discord":
             raise UserError("Напоминания о событиях Discord всегда включены.")
-        await self.db.write("DELETE FROM reminder_settings WHERE kind=?", (kind,))
+        async with self.db.transaction() as conn:
+            cur = await conn.execute("DELETE FROM reminder_settings WHERE kind=?", (kind,))
+            if cur.rowcount:
+                await record_change(
+                    conn,
+                    actor,
+                    "settings",
+                    "reminder.disable",
+                    "guild",
+                    self.bot.config.guild_id,
+                    {"kind": kind},
+                )
 
     def guild(self):
         guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -424,13 +457,15 @@ class Notifier:
         if not by_role:
             return
         native = row["native_id"]
+        joined = {}
         if native:
-            candidates = [
-                r["user_id"]
+            joined = {
+                r["user_id"]: r["joined_at"]
                 for r in await self.db.rows(
-                    "SELECT user_id FROM interests WHERE event_id=?", (native,)
+                    "SELECT user_id,joined_at FROM interests WHERE event_id=?", (native,)
                 )
-            ]
+            }
+            candidates = joined.keys()
         else:
             candidates = set()
             for rid in by_role:
@@ -457,6 +492,8 @@ class Notifier:
                 if not roles:
                     continue
             minutes = min(roles.values())
+            if kind == "discord" and not subscription_allows(row["due"], minutes, joined.get(uid)):
+                continue
             await self.send_reminder(
                 guild,
                 kind,

@@ -8,7 +8,6 @@ from .community import postable_channel, review_scores
 from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed
 from .domain import UserError
 from .feedback_setup import FeedbackTemplate
-from .manage import GrepView
 from .profile_layout import SECTIONS, select_fields
 from .profiles import checked_emoji
 from .select_search import SearchableSelect
@@ -107,9 +106,16 @@ class OrganizerDashboard(SafeView):
             ("Отзывы", "💬", 1, lambda: ReviewDashboard(self)),
             ("Вклады", "🏅", 1, lambda: ContributionCatalog(self)),
             ("Настройки", "⚙️", 2, lambda: SettingsDashboard(self)),
-            ("Журнал", "📖", 2, lambda: GrepView(bot, uid, {})),
         ):
             follow(self, label, emoji, row, factory)
+        from .moderation import can_manage
+        from .moderation_ui import PlayerCatalog
+
+        async def catalog(i):
+            require_organizer(bot, i, user_id=uid)
+            await replace_view(i, PlayerCatalog(bot, uid, moderation=await can_manage(bot, i)))
+
+        action(self, "Участники", "👥", 1, catalog)
         return embed
 
 
@@ -303,6 +309,12 @@ class ContributionCatalog(OrganizerCatalog):
             await interaction.response.send_modal(ContributionEditForm(self))
 
         action(self, "Создать", "➕", 2, make, primary=True)
+
+        async def grants(i):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            await replace_view(i, ContributionGrants(self, self.selected))
+
+        action(self, "Назначения", "📋", 3, grants)
         if selected:
             embed.set_footer(text=f"Выбран: {selected['name']}")
 
@@ -318,6 +330,81 @@ class ContributionCatalog(OrganizerCatalog):
             button = action(self, "Удалить", "🗑️", 2, archive)
             button.style = discord.ButtonStyle.danger
         return embed
+
+
+class ContributionGrants(ResultsView):
+    def __init__(self, parent, type_id):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent, self.type_id = parent, type_id
+
+    async def render(self):
+        self.clear_items()
+        rows = await self.bot.db.rows(
+            """
+            SELECT g.event_id,g.user_id,g.actor_id,e.title,t.name
+            FROM contribution_grants g JOIN events e ON e.id=g.event_id
+            JOIN contribution_types t ON t.id=g.type_id WHERE (? IS NULL OR g.type_id=?)
+            UNION ALL
+            SELECT c.event_id,c.user_id,c.actor_id,e.title,
+              coalesce(t.name,CASE c.kind WHEN 'organizer' THEN 'Организатор'
+              WHEN 'mapper' THEN 'Маппер' WHEN 'actor' THEN 'Актёр' ELSE 'Другой вклад' END)
+            FROM event_credits c JOIN events e ON e.id=c.event_id
+            LEFT JOIN contribution_types t ON t.legacy_key=c.kind
+            WHERE (? IS NULL OR t.id=?) ORDER BY 1 DESC,5,2 LIMIT 9 OFFSET ?
+        """,
+            (self.type_id, self.type_id, self.type_id, self.type_id, self.page * 8),
+        )
+        embed = discord.Embed(title="Назначения вклада", color=ADM_COLOR)
+        for r in rows[:8]:
+            embed.add_field(
+                name=f"#{r['event_id']} · {escaped(r['title'])}",
+                value=f"{escaped(r['name'])} · <@{r['user_id']}> · назначил <@{r['actor_id']}>",
+                inline=False,
+            )
+        if not rows:
+            embed.description = "Назначений пока нет."
+        self.page_controls(self.page + 1 + int(len(rows) > 8))
+        if self.type_id:
+
+            async def assign(i):
+                require_organizer(self.bot, i, user_id=self.user_id)
+                await i.response.send_modal(GrantForm(self))
+
+            action(self, "Изменить назначение", "🏅", 2, assign)
+        add_back_button(self, self.parent, row=1)
+        return embed
+
+
+class GrantForm(discord.ui.Modal, title="Вклад в событие"):
+    def __init__(self, view):
+        super().__init__(timeout=300)
+        self.view = view
+        self.event = discord.ui.TextInput(label="Номер завершённого события MEM", max_length=18)
+        self.member = discord.ui.UserSelect()
+        self.mode = discord.ui.Select(
+            options=[
+                discord.SelectOption(label="Назначить", value="add"),
+                discord.SelectOption(label="Снять", value="remove"),
+            ]
+        )
+        self.add_item(self.event)
+        self.add_item(discord.ui.Label(text="Участник", component=self.member))
+        self.add_item(discord.ui.Label(text="Действие", component=self.mode))
+
+    async def on_submit(self, i):
+        v = self.view
+        require_organizer(v.bot, i, user_id=v.user_id)
+        uid = self.member.values[0]
+        if uid.bot or not str(self.event).isascii() or not str(self.event).isdigit():
+            raise UserError("Выбери участника и введи номер события.")
+        await i.response.defer()
+        await v.bot.community.profiles.set_contribution(
+            int(str(self.event)), uid.id, v.type_id, v.user_id, present=self.mode.values[0] == "add"
+        )
+        await i.edit_original_response(embed=await v.render(), view=v)
+
+    async def on_error(self, i, error):
+        await error_reply(i, error)
 
 
 class ContributionEditForm(discord.ui.Modal):

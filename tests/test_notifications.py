@@ -579,3 +579,30 @@ async def test_delayed_dm_only_once(adm_env, db):
         ("dm", first.id),
         ("dm", second.id),
     }
+
+
+async def test_late_subscription_filters_confirmation_and_dm_but_preserves_channel(
+    notifications, db, planner
+):
+    notifier, channels = notifications
+    guild = notifier.guild()
+    member = guild.get_member(42)
+    member.roles = [guild.get_role(6)]
+    member.send = AsyncMock()
+    guild.fetch_member = AsyncMock(return_value=member)
+    due = NOW + 6 * 3600
+    eid = await planner.sync_native(
+        dict(id=900, title="Встреча", starts=due, ends=due + 300, status="scheduled")
+    )
+    await db.write("INSERT INTO role_events VALUES(900,'scheduled',?)", (due + 300,))
+    await db.write("INSERT INTO interests VALUES(900,42,?)", (NOW,))
+    await planner.set_event_reminders(eid, 42, [1440, 180, 120, 0])
+    await notifier.configure("discord", [15], channel_id=11, role_id=6, send_dm=True)
+    assert await notifier.subscription_offsets(900, now=NOW, member=member) == [0, 120]
+    await notifier.process(now=NOW)
+    await notifier.process(now=due - 180 * 60)
+    member.send.assert_not_awaited()
+    assert channels[11].send.await_count == 2
+    await notifier.process(now=due - 120 * 60)
+    await Notifier(notifier.bot).process(now=due - 120 * 60 + 1)
+    member.send.assert_awaited_once()

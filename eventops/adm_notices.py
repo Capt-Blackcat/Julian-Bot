@@ -97,6 +97,8 @@ async def queue(conn, guild, rule, item, operation, *, timing=None, scheduled=Tr
     if item["project"] and not item["task_count"]:
         return
     ids = recipients(guild, rule, item)
+    if not ids and not rule["channel_id"]:
+        return
     data = {
         "source": "adm_notice",
         "kind": rule["kind"],

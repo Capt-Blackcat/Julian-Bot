@@ -230,6 +230,9 @@ class EventBot(discord.Client):
         try:
             await self.community.process()
             await process_delivery(self)
+            from .journal import flush
+
+            await flush(self)
             from .factions import sync_roles
 
             await sync_roles(self)

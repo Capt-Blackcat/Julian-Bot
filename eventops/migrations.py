@@ -387,6 +387,95 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40304: (
+        "ALTER TABLE instance ADD COLUMN journal_channel INTEGER",
+        "ALTER TABLE instance ADD COLUMN denied_channel_id INTEGER",
+        "UPDATE instance SET denied_channel_id=(SELECT denied_channel FROM settings WHERE id=1)",
+        "ALTER TABLE events ADD COLUMN native_pristine INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE events ADD COLUMN native_completed INTEGER NOT NULL DEFAULT 0",
+        """UPDATE events SET native_pristine=EXISTS(SELECT 1 FROM audit a WHERE a.event_id=events.id
+            AND a.action='discord.import' AND json_extract(a.detail,'$.id')=events.discord_id)
+            AND NOT EXISTS(SELECT 1 FROM audit a WHERE a.event_id=events.id AND
+            (a.actor_id IS NOT NULL OR a.action NOT IN ('discord.import','discord.update'))),
+            native_completed=EXISTS(SELECT 1 FROM audit a WHERE a.event_id=events.id
+            AND a.action IN ('discord.import','discord.update')
+            AND json_extract(a.detail,'$.status')='completed')""",
+        "DELETE FROM audit WHERE action NOT IN ('note','task.block')",
+        """CREATE TRIGGER native_facts AFTER INSERT ON audit BEGIN
+            UPDATE events SET native_pristine=CASE WHEN NEW.action='discord.import'
+            AND NEW.actor_id IS NULL THEN 1
+            WHEN NEW.action='discord.update' AND NEW.actor_id IS NULL
+            THEN native_pristine ELSE 0 END,
+            native_completed=native_completed OR (NEW.action IN ('discord.import','discord.update')
+            AND json_extract(NEW.detail,'$.status') IS 'completed') WHERE id=NEW.event_id;
+            DELETE FROM audit WHERE id=NEW.id AND action NOT IN ('note','task.block');
+            END""",
+        """CREATE TABLE journal_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id INTEGER NOT NULL,
+            actor_id INTEGER, operation TEXT NOT NULL, object_type TEXT NOT NULL, object_id INTEGER,
+            created INTEGER NOT NULL DEFAULT (unixepoch()), undo_id INTEGER, fields TEXT,
+            status TEXT NOT NULL DEFAULT 'queued', retry_at INTEGER NOT NULL DEFAULT 0)""",
+        "CREATE INDEX journal_pending ON journal_outbox(status,retry_at,id)",
+        # Keep only undo snapshots and one version counter per object.
+        """DELETE FROM changes WHERE id NOT IN (SELECT max(id) FROM changes
+            GROUP BY object_type,object_id)""",
+        """UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',
+            correlation=''
+            WHERE operation NOT IN ('event.archive','event.edit','task.edit',
+            'task.archive',
+            'group.delete','group.rename','character.delete','character.edit',
+            'preset.edit','preset.delete',
+            'contribution.edit','contribution.delete','achievement.delete','achievement.edit')
+            OR created<=unixepoch()-86400*(SELECT undo_days FROM instance WHERE id=1)""",
+        """CREATE TRIGGER route_journal AFTER INSERT ON changes BEGIN
+            INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id,
+                undo_id,fields)
+            SELECT journal_channel,NEW.actor_id,NEW.operation,NEW.object_type,NEW.object_id,NEW.id,
+            rtrim(coalesce(
+              CASE WHEN NEW.object_type IN ('event','task','group') THEN
+                   substr(coalesce(json_extract(NEW.detail,'$.title.now'),
+                   CASE WHEN json_type(NEW.detail,'$.title')='text'
+                       THEN json_extract(NEW.detail,'$.title') END),1,160)
+              WHEN NEW.operation='delivery.enqueue' THEN
+                   'Получателей: '||json_extract(NEW.detail,'$.recipients') END || ' · ','') ||
+              coalesce((SELECT group_concat(key,', ') FROM json_each(NEW.detail)
+             WHERE key IN ('title','description','state','deadline','starts','ends',
+                'assignees','roles')),''),' ·')
+            FROM instance WHERE id=1 AND journal_channel IS NOT NULL;
+            DELETE FROM changes WHERE object_type=NEW.object_type AND object_id=NEW.object_id
+            AND operation='revision' AND id!=NEW.id;
+            UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',
+            correlation=''
+            WHERE id=NEW.id AND operation NOT IN ('event.archive','event.edit','task.edit',
+            'task.archive',
+            'group.delete','group.rename','character.delete','character.edit',
+            'preset.edit','preset.delete',
+            'contribution.edit','contribution.delete','achievement.delete','achievement.edit');
+            END""",
+        """CREATE TRIGGER delivery_result AFTER UPDATE OF status ON deliveries
+            WHEN NEW.status IN ('sent','failed','uncertain','denied','closed_dm')
+            AND OLD.status!=NEW.status
+            BEGIN INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id)
+            SELECT journal_channel,NEW.actor_id,'delivery.'||NEW.status,'delivery',NEW.id
+            FROM instance
+            WHERE id=1 AND journal_channel IS NOT NULL; END""",
+        """CREATE TRIGGER community_receipt AFTER UPDATE OF status ON jobs
+            WHEN NEW.status='sent' AND OLD.status!='sent' AND NEW.kind NOT LIKE 'moderation_%'
+            BEGIN INSERT INTO journal_outbox(channel_id,operation,object_type,object_id)
+            SELECT journal_channel,'send.'||NEW.kind,'job',NEW.id FROM instance
+            WHERE id=1 AND journal_channel IS NOT NULL; END""",
+        """CREATE TRIGGER task_receipt AFTER UPDATE OF status ON task_assignment_dm
+            WHEN NEW.status='sent' AND OLD.status!='sent'
+            BEGIN INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id)
+            SELECT journal_channel,NEW.actor_id,'task.notify','task',NEW.task_id FROM instance
+            WHERE id=1 AND journal_channel IS NOT NULL; END""",
+        """CREATE TRIGGER reminder_receipt AFTER UPDATE OF status ON reminder_deliveries
+            WHEN NEW.status='sent' AND OLD.status!='sent'
+            BEGIN INSERT INTO journal_outbox(channel_id,operation,object_type,object_id)
+            SELECT journal_channel,'reminder.send','reminder',NEW.subject_id FROM instance
+            WHERE id=1 AND journal_channel IS NOT NULL; END""",
+        "CREATE INDEX mod_expiry ON moderation_cases(until) WHERE closed IS NULL",
+    ),
     40303: (
         "ALTER TABLE instance ADD COLUMN moderation_roles TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE instance ADD COLUMN moderation_channel INTEGER",

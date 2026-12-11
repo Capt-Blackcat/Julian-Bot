@@ -47,9 +47,9 @@ async def test_empty_install_side_boundaries_and_atomic_audit(tmp_path):
         rows = await db.rows(
             "SELECT * FROM changes WHERE object_type='event' AND object_id=? ORDER BY id", (eid,)
         )
-        assert [r["revision"] for r in rows] == [1, 2, 3]
+        assert [r["revision"] for r in rows] == [2, 3]
         assert {r["guild_id"] for r in rows} == {7}
-        assert len({r["correlation"] for r in rows}) == 3
+        assert len({r["correlation"] for r in rows}) == 2
     finally:
         await db.close()
 
@@ -60,6 +60,7 @@ async def test_setup_checks_actor_revision_and_restart(tmp_path):
     bot = EventBot(cfg)
     await bot.db.open()
     try:
+        await bot.db.write("UPDATE instance SET journal_channel=123 WHERE id=1")
         await load_settings(bot)
         guild = SimpleNamespace(id=7, owner_id=42)
         interaction = SimpleNamespace(
@@ -91,7 +92,14 @@ async def test_setup_checks_actor_revision_and_restart(tmp_path):
     try:
         await load_settings(restarted)
         assert str(restarted.config.timezone) == "Europe/Berlin"
-        assert len(await restarted.db.rows("SELECT * FROM changes WHERE category='settings'")) == 1
+        assert (
+            len(
+                await restarted.db.rows(
+                    "SELECT * FROM journal_outbox WHERE operation='settings.edit'"
+                )
+            )
+            == 1
+        )
     finally:
         await restarted.close()
 

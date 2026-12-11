@@ -482,15 +482,6 @@ class Attendance:
                 user_id,
                 {"delta": delta, "score": state.score, "reason": reason},
             )
-            await enqueue(
-                conn,
-                f"rep-balance:{request_id}",
-                "reputation_dm",
-                0,
-                user_id,
-                delta=delta,
-                reason=reason,
-            )
         return state
 
     async def reset(self, user_id, actor, days, reason, *, now=None):
@@ -499,7 +490,7 @@ class Attendance:
         reason = clean_entry(reason, 240, "Причина")
         now = int(time.time()) if now is None else now
         async with self.db.transaction() as conn:
-            cur = await conn.execute(
+            await conn.execute(
                 "INSERT INTO reputation_actions"
                 "(user_id,actor_id,action,reason,created,manual_until) VALUES(?,?,'reset',?,?,?)",
                 (user_id, actor, reason, now, now + days * DAY if days else None),
@@ -514,15 +505,6 @@ class Attendance:
                 {"reason": reason, "days": days},
             )
             state = await recompute(conn, user_id, now)
-            await enqueue(
-                conn,
-                f"rep-reset:{cur.lastrowid}",
-                "reputation_dm",
-                0,
-                user_id,
-                reason=reason,
-                blocked_until=state.blocked_until,
-            )
         return state
 
     async def refresh_expired(self, now):
@@ -535,33 +517,11 @@ class Attendance:
                 state = await recompute(conn, row["user_id"], now)
                 if row["blocked_until"] and not state.blocked_until:
                     released = True
-                    mod = await fetch_one(
-                        conn,
-                        "SELECT 1 FROM moderation_cases WHERE user_id=? AND kind='ban' AND until=?",
-                        (row["user_id"], row["blocked_until"]),
-                    )
-                    if mod:
-                        continue
-                    await enqueue(
-                        conn,
-                        f"rep-expired:{row['user_id']}:{row['blocked_until']}",
-                        "reputation_dm",
-                        0,
-                        row["user_id"],
-                    )
         return released
 
     async def interested_notice(self, native_id, user_id, granted):
-        if not granted:
-            current = await self.db.one(
-                "SELECT strikes,blocked_until FROM reputation WHERE user_id=?", (user_id,)
-            )
-            if not current or not (current["strikes"] or current["blocked_until"]):
-                return
         now = int(time.time())
         row = await self.reputation(user_id, now=now)
-        if not (granted or row["strikes"] or row["blocked_until"]):
-            return
         # A fresh click after an unsubscribe can notify, with a per-hour anti-spam window.
         category = "blocked" if row["blocked_until"] else "interest"
         subject = 0 if category == "blocked" else native_id

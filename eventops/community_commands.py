@@ -255,9 +255,15 @@ def install_community_commands(bot, org, event, service):
 
         row = await bot.roles.attendance.reputation(target.id)
         history = await public_history(bot.db, target.id)
+        attachments = {}
+        if len(history) > 3900:
+            from io import BytesIO
+
+            attachments["file"] = discord.File(BytesIO(history.encode("utf-8")), "violations.txt")
         await interaction.followup.send(
             f"<@{target.id}>\n{reputation_text(row)}",
-            embed=discord.Embed(title="Публичные нарушения", description=history[:4000])
+            **attachments,
+            embed=discord.Embed(title="Публичные нарушения", description=history[:3900])
             if history
             else None,
             ephemeral=True,
@@ -297,6 +303,9 @@ def install_community_commands(bot, org, event, service):
         await require_staff(bot, interaction)
         require_human(участник)
         if отметка == "balance":
+            from .moderation_ui import require_mod
+
+            await require_mod(bot, interaction)
             if событие is not None or дата is not None:
                 raise UserError("Для правки баланса оставь событие и дату пустыми.")
             form = BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)

@@ -42,9 +42,18 @@ class ModerationPanel(CommunityView):
 
 
 class PlayerCatalog(ModerationPanel):
-    def __init__(self, bot, owner):
+    def __init__(self, bot, owner, *, moderation=True):
         super().__init__(bot, owner)
         self.filter = "all"
+        self.moderation = moderation
+
+    async def check(self, i):
+        if self.moderation:
+            await super().check(i)
+        else:
+            from .ui import require_organizer
+
+            require_organizer(self.bot, i, user_id=self.user_id)
 
     async def render(self):
         guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -53,10 +62,14 @@ class PlayerCatalog(ModerationPanel):
             """SELECT user_id,score,strikes,blocked_until FROM reputation"""
         )
         rep = {r["user_id"]: r for r in rows}
-        cases = await self.bot.db.rows(
-            """SELECT DISTINCT user_id,kind FROM moderation_cases
+        cases = (
+            await self.bot.db.rows(
+                """SELECT DISTINCT user_id,kind FROM moderation_cases
             WHERE closed IS NULL AND (until IS NULL OR until>?)""",
-            (now,),
+                (now,),
+            )
+            if self.moderation
+            else []
         )
         flags = {}
         for c in cases:
@@ -73,6 +86,7 @@ class PlayerCatalog(ModerationPanel):
                 "violation": "violation" in kinds,
                 "penalty": bool(kinds & {"ban", "points", "warning"})
                 or (state.get("blocked_until") or 0) > now,
+                "positive": state.get("score", 0) > 0,
                 "rep": bool(state.get("strikes") or (state.get("score") or 0) < 0),
             }[self.filter]
 
@@ -92,17 +106,27 @@ class PlayerCatalog(ModerationPanel):
                 for k, v in (
                     ("all", "Все участники"),
                     ("rep", "Неявки или отрицательный баланс"),
+                    ("positive", "Положительный баланс"),
                     ("violation", "Нарушения"),
                     ("penalty", "Действующие наказания"),
                     ("watch", "Под наблюдением"),
                 )
+                if self.moderation or k in ("all", "rep", "positive")
             ],
             filter_by,
             0,
         )
 
         async def select(i, value):
-            await replace_view(i, CasePanel(self.bot, self.user_id, int(value)))
+            if self.moderation:
+                await replace_view(i, CasePanel(self.bot, self.user_id, int(value)))
+            else:
+                from .players import PlayerView
+
+                member = i.guild.get_member(int(value))
+                if not member:
+                    raise UserError("Участник покинул сервер.")
+                await replace_view(i, PlayerView(self.bot, self.user_id, member))
 
         if shown:
             self.menu(
@@ -237,7 +261,92 @@ class CasePanel(ModerationPanel):
             await replace_view(i, PlayerCatalog(self.bot, self.user_id))
 
         self.button("Каталог участников", catalog, 3)
+
+        async def open_timeline(i):
+            await replace_view(i, PlayerHistory(self))
+
+        self.button("Полная история", open_timeline, 3)
         return embed
+
+
+class PlayerHistory(ModerationPanel):
+    def __init__(self, parent):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent = parent
+
+    async def render(self):
+        self.clear_items()
+        rows = await self.bot.db.rows(
+            """
+            SELECT a.id,a.created,a.actor_id,a.reason AS text,a.action,a.event_id,0 AS mod,
+                a.delta,a.manual_until FROM reputation_actions a WHERE a.user_id=?
+            UNION ALL SELECT h.id,h.created,h.actor_id,h.detail,c.kind||' · '||h.action,
+                c.id,1,0,NULL FROM moderation_history h JOIN moderation_cases c ON c.id=h.case_id
+            WHERE c.user_id=? ORDER BY created DESC,mod DESC,id DESC LIMIT 4 OFFSET ?
+        """,
+            (self.parent.uid, self.parent.uid, self.page * 3),
+        )
+        e = discord.Embed(title="История участника", description=f"<@{self.parent.uid}>")
+        for r in rows[:3]:
+            author = f"<@{r['actor_id']}>" if r["actor_id"] else "Julian"
+            if r["mod"]:
+                kind, op = r["action"].split(" · ")
+                name = f"{KINDS[kind]} #{r['event_id']} · {ACTIONS[op]}"
+            else:
+                from .attendance import ATTENDANCE_LABELS
+
+                name = ATTENDANCE_LABELS.get(
+                    r["action"],
+                    {"balance": "Баланс", "reset": "Ограничение"}.get(r["action"], r["action"]),
+                )
+                if r["delta"]:
+                    name += f" · {r['delta']:+d}"
+                if r["event_id"]:
+                    name += f" · событие #{r['event_id']}"
+            e.add_field(
+                name=name,
+                value=f"{author} · <t:{r['created']}:f>\n"
+                + discord.utils.escape_markdown(r["text"] or "")[:880],
+                inline=False,
+            )
+        notices = [r for r in rows[:3] if not r["mod"] and r["action"] in ("balance", "reset")]
+        if notices:
+
+            async def confirm(i, value):
+                r = next(r for r in notices if r["id"] == int(value))
+                await i.response.send_message(
+                    "Отправить участнику причину изменения?\n"
+                    + discord.utils.escape_markdown(r["text"]),
+                    view=ConfirmDM(self.parent, r, legacy=True),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+            self.menu(
+                "Уведомить о корректировке в ЛС",
+                [
+                    discord.SelectOption(
+                        label=f"#{r['id']} · {r['text']}"[:100], value=str(r["id"])
+                    )
+                    for r in notices
+                ],
+                confirm,
+                0,
+            )
+        for label, step, enabled in (("Новее", -1, self.page > 0), ("Старее", 1, len(rows) > 3)):
+            if enabled:
+
+                async def flip(i, step=step):
+                    self.page += step
+                    await replace_view(i, self)
+
+                self.button(label, flip, 1)
+
+        async def back(i):
+            await replace_view(i, self.parent)
+
+        self.button("К участнику", back, 1)
+        return e
 
 
 class History(ModerationPanel):
@@ -254,8 +363,9 @@ class History(ModerationPanel):
         e = discord.Embed(title=f"История #{self.case['id']}")
         if rows:
             r = rows[0]
+            author = f"<@{r['actor_id']}>" if r["actor_id"] else "Julian"
             e.description = (
-                f"{ACTIONS[r['action']]} · <@{r['actor_id']}> · <t:{r['created']}:f>\n"
+                f"{ACTIONS[r['action']]} · {author} · <t:{r['created']}:f>\n"
                 + discord.utils.escape_markdown(r["detail"])
             )
         for label, step, enabled in (("Новее", -1, self.page > 0), ("Старее", 1, len(rows) > 1)):
@@ -339,19 +449,32 @@ class CaseForm(Form):
 
 
 class ConfirmDM(ModerationPanel):
-    def __init__(self, panel, case):
+    def __init__(self, panel, case, *, legacy=False):
         super().__init__(panel.bot, panel.user_id)
-        self.case = case
+        self.case, self.uid, self.legacy = case, panel.uid, legacy
 
     @discord.ui.button(label="Подтвердить отправку", style=discord.ButtonStyle.primary)
     async def confirm(self, i, button):
         await self.check(i)
         if await consume_confirmation(self, i):
-            await queue_notice(
-                self.bot.db,
-                self.case["user_id"],
-                self.case["id"],
-                self.case["revision"],
-                self.user_id,
-            )
+            if self.legacy:
+                from .community_db import enqueue
+
+                async with self.bot.db.transaction() as conn:
+                    await enqueue(
+                        conn,
+                        f"rep-manual-dm:{self.case['id']}",
+                        "moderation_legacy",
+                        self.case["id"],
+                        self.uid,
+                        actor=self.user_id,
+                    )
+            else:
+                await queue_notice(
+                    self.bot.db,
+                    self.case["user_id"],
+                    self.case["id"],
+                    self.case["revision"],
+                    self.user_id,
+                )
             await i.edit_original_response(content="Уведомление поставлено в очередь.", view=None)

@@ -382,7 +382,7 @@ async def test_expired_restriction_is_not_consumed_by_profile_view(db):
     assert await attendance.refresh_expired(int(time.time()))
     assert not await attendance.refresh_expired(int(time.time()))
     messages = await db.rows("SELECT key FROM jobs WHERE kind='reputation_dm' ORDER BY id")
-    assert [row["key"].split(":")[0] for row in messages] == ["rep-reset", "rep-expired"]
+    assert not messages
 
 
 async def test_restriction_marker_is_removed_after_expiry(community_env):
@@ -817,9 +817,9 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     with pytest.raises(UserError, match="уже"):
         await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
     assert not await bot.db.rows("SELECT id FROM events")
-    assert len(await bot.db.rows("SELECT 1 FROM jobs WHERE kind='reputation_dm'")) == 1
+    assert not await bot.db.rows("SELECT 1 FROM jobs WHERE kind='reputation_dm'")
     await bot.community.process()
-    assert "+3" in member.send.await_args.kwargs["embed"].description
+    member.send.assert_not_awaited()
     eid = await bot.planner.create_event(
         "Проверка", None, None, "Ивент", None, actor.id, description="Описание"
     )
@@ -832,7 +832,10 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 3
     result = await attendance.adjust_balance(uid, actor.id, -3, "Вычет", 335)
     assert result.score == 0 and result.blocked_until
-    assert len(await bot.db.rows("SELECT 1 FROM changes WHERE operation='reputation.balance'")) == 3
+    assert (
+        len(await bot.db.rows("SELECT 1 FROM journal_outbox WHERE operation='reputation.balance'"))
+        == 3
+    )
 
 
 async def test_balance_modal_rechecks_staff_and_target(community_env):

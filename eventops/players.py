@@ -38,6 +38,11 @@ class PlayerView(CommunityView):
         self.member = member
 
     async def render(self):
+        from .moderation import member_can_manage
+
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if not await member_can_manage(self.bot, guild, guild.get_member(self.user_id)):
+            self.remove_item(self.moderation)
         estate = await self.bot.roles.attendance.reputation(self.member.id)
         embed = discord.Embed(
             title="Участник", description=f"<@{self.member.id}>\n{reputation_text(estate)}"
@@ -83,20 +88,24 @@ def install_player_panel(bot, org):
     @org.command(name="игрок", description="Профиль и репутация")
     async def player(interaction: discord.Interaction, участник: discord.Member | None = None):
         from .access import organizer
-        from .moderation_ui import CasePanel, PlayerCatalog, require_mod
+        from .moderation_ui import CasePanel, PlayerCatalog
 
         require_home(bot, interaction)
         if участник and участник.bot:
             raise UserError("Выбери участника сервера.")
-        if участник and organizer(bot, interaction):
-            view = PlayerView(bot, interaction.user.id, участник)
-        else:
-            await require_mod(bot, interaction)
+        from .moderation import can_manage
+
+        allowed = await can_manage(bot, interaction)
+        if not organizer(bot, interaction) and not allowed:
+            raise UserError("Нужна роль организатора или модерации.")
+        if участник:
             view = (
-                CasePanel(bot, interaction.user.id, участник.id)
-                if участник
-                else PlayerCatalog(bot, interaction.user.id)
+                PlayerView(bot, interaction.user.id, участник)
+                if organizer(bot, interaction)
+                else CasePanel(bot, interaction.user.id, участник.id)
             )
+        else:
+            view = PlayerCatalog(bot, interaction.user.id, moderation=allowed)
         await interaction.response.defer(ephemeral=True)
         await view.open(interaction)
 

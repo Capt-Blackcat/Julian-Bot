@@ -98,7 +98,7 @@ async def click_button(view, interaction, label):
             }
             and not view.communication
         ):
-            await click_button(view, interaction, "Уведомления и журнал")
+            await click_button(view, interaction, "Уведомления и заметки")
     choice = next(item for item in view.children if getattr(item, "label", None) == label)
     await choice.callback(interaction)
 
@@ -188,10 +188,12 @@ async def test_create_task_with_settings_from_one_form(task_ui, planner, db, eid
     assert assignee_ids(task) == [interaction.user.id, assignee.id]
     due = datetime.fromtimestamp(task["deadline"], view.bot.config.timezone)
     assert (due.day, due.month, due.hour, due.minute) == (20, 4, 19, 0)
-    entry = await db.one("SELECT * FROM audit ORDER BY id DESC LIMIT 1")
-    assert entry["action"] == "task.create"
+    entry = await db.one(
+        "SELECT * FROM journal_outbox WHERE operation='task.create' ORDER BY id DESC LIMIT 1"
+    )
+    assert entry["operation"] == "task.create"
     assert entry["actor_id"] == interaction.user.id
-    assert json.loads(entry["detail"])["deadline"] == task["deadline"]
+    assert "deadline" in entry["fields"] and entry["object_id"] == task["id"]
 
     channel.send.assert_awaited_once()
     args, kwargs = channel.send.await_args
@@ -817,7 +819,7 @@ async def test_groups_select_changes_across_pages_and_move_keeps_other_membershi
     assert [row["id"] for row in await planner.all_events(group_id=custom["id"])] == [eid]
     await group.get_command("показать").callback(interaction, группа="наша группа")
     assert "Закрытый турнир" in interaction.followup.send.await_args.kwargs["embed"].description
-    entries = await db.rows("SELECT * FROM audit WHERE action='event.groups'")
+    entries = await db.rows("SELECT * FROM journal_outbox WHERE operation='event.groups'")
     assert len(entries) == 2 and all(entry["actor_id"] == 42 for entry in entries)
     await client.close()
 
@@ -902,8 +904,8 @@ async def test_critical_event_and_note_actions_require_command_and_organizer(tas
     change = await db.one(
         "SELECT id FROM changes WHERE operation='event.archive' AND object_id=?", (event_id,)
     )
-    grep = bot.tree.get_command("с").get_command("сервис").get_command("греп")
-    arguments = dict(восстановить=change["id"], причина="Вернуть событие")
+    grep = bot.tree.get_command("с").get_command("сервис").get_command("откат")
+    arguments = dict(действие=change["id"], причина="Вернуть событие")
     with pytest.raises(UserError, match="владельцу"):
         await grep.callback(interaction, **arguments)
     interaction.guild.owner_id = interaction.user.id
@@ -1136,7 +1138,7 @@ async def test_post_edit_claims_before_discord_write(task_ui):
     post.edit.assert_awaited_once()
     assert post.edit.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     assert "attachments" not in post.edit.await_args.kwargs
-    assert await card.bot.db.one("SELECT 1 FROM changes WHERE operation='post.edit'")
+    assert await card.bot.db.one("SELECT 1 FROM journal_outbox WHERE operation='post.edit'")
 
 
 async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner):

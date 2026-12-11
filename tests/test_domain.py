@@ -40,7 +40,7 @@ async def test_dates_and_invalid_edit_rollback(planner, eid, db):
     with pytest.raises(UserError):
         await planner.edit_event(eid, 42, ends=1)
     assert (await db.one("SELECT ends FROM events WHERE id=?", (eid,)))["ends"] == 1_800_010_000
-    assert len(await db.rows("SELECT * FROM audit")) == 1
+    assert len(await db.rows("SELECT id FROM journal_outbox WHERE object_type='event'")) == 1
 
 
 async def test_tasks_readiness_and_automatic_reopen(planner, eid, db):
@@ -124,9 +124,9 @@ async def test_blocked_requires_reason_and_audits_actor(planner, eid, db):
         await planner.change_task(tid, 99, state="blocked")
     await planner.change_task(tid, 99, state="blocked", problem="Нет доступа к серверу")
     await planner.change_task(tid, 99, owner=55)
-    rows = await db.rows("SELECT * FROM audit ORDER BY id")
+    rows = await db.rows("SELECT * FROM journal_outbox ORDER BY id")
     assert rows[-1]["actor_id"] == 99
-    assert "55" in rows[-1]["detail"]
+    assert rows[-1]["object_id"] == tid and "assignees" in rows[-1]["fields"]
     assert (await planner.tasks(eid))[0]["problem"] == "Нет доступа к серверу"
 
 
@@ -140,7 +140,10 @@ async def test_subtree_archive_preserves_history_and_dependency_guard(planner, e
     await planner.remove_task(root, 42)
     assert not await planner.tasks(eid)
     assert len(await db.rows("SELECT * FROM tasks")) == 3
-    assert len(await db.rows("SELECT * FROM audit")) == 6
+    assert (
+        len(await db.rows("SELECT id FROM journal_outbox WHERE object_type IN ('task','event')"))
+        == 6
+    )
 
 
 async def test_notes_survive_event_archive(planner, eid, db):

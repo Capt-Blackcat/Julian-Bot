@@ -596,7 +596,7 @@ class JournalEntryModal(discord.ui.Modal):
             required=False,
         )
         self.channel = discord.ui.ChannelSelect(
-            placeholder="Только в журнал",
+            placeholder="В карточке",
             channel_types=list(TEXT_CHANNEL_TYPES),
             min_values=0,
             required=False,
@@ -642,7 +642,7 @@ class JournalEntryModal(discord.ui.Modal):
         text = task["problem"]
         task_line = f"\nЗадача #{task['id']} · {escaped(task['title'])}"
         title = "⛔ Проблема"
-        reply = "Пометил задачу как проблемную и записал причину в журнал."
+        reply = "Пометил задачу как проблемную и записал причину в карточку."
         if channel_id is not None:
             notice = discord.Embed(
                 title=title,
@@ -664,7 +664,7 @@ class JournalEntryModal(discord.ui.Modal):
             else:
                 reply += f" Отправил в {target.mention}."
         elif tags:
-            reply += " Теги оставил в журнале."
+            reply += " Теги оставил в карточке."
         focus = self.task_id if isinstance(card, TaskView) else None
         await refresh_card(card, interaction, reply, focus_task_id=focus)
 
@@ -1157,7 +1157,7 @@ class EventActions(SafeView):
                 people,
             ),
             ("Клонировать", "📋", clone),
-            ("Журнал", "📖", journal),
+            ("Заметки", "📝", journal),
             ("Напоминания", "🔔", reminders),
         ):
             if kind == "project" and callback == reminders:
@@ -1473,7 +1473,8 @@ class PublishConfirmation(SafeView):
 
 
 class ReminderSettingsModal(SearchableModal):
-    def __init__(self, bot, user_id, kind, settings):
+    def __init__(self, bot, user_id, kind, settings, *, wizard=None):
+        self.wizard = wizard
         super().__init__(title=REMINDER_TYPES[kind], timeout=600)
         self.bot, self.user_id, self.kind = bot, user_id, kind
         native = kind == "discord"
@@ -1481,7 +1482,8 @@ class ReminderSettingsModal(SearchableModal):
         if kind in ("discord", "internal"):
             choices[0] = "В момент начала"
         self.offsets = SearchableSelect(
-            min_values=1,
+            min_values=1 if native else 0,
+            required=native,
             max_values=len(choices),
             options=[
                 discord.SelectOption(
@@ -1550,10 +1552,17 @@ class ReminderSettingsModal(SearchableModal):
             self.add_item(discord.ui.Label(text="Участник для упоминания", component=self.user))
 
     async def search_access(self, interaction):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
+        if self.wizard:
+            self.wizard.check(interaction)
+        else:
+            require_organizer(self.bot, interaction, user_id=self.user_id)
 
     async def on_submit(self, interaction):
-        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await self.search_access(interaction)
+        if not self.offsets.values and self.kind != "discord":
+            await self.bot.notifier.disable(self.kind, actor=interaction.user.id)
+            await interaction.response.send_message("Правило выключено.", ephemeral=True)
+            return
         channel_id = selected_channel(self.channel)
         native = self.kind == "discord"
         role_id = self.role.values[0].id if self.role.values else None
@@ -1567,6 +1576,7 @@ class ReminderSettingsModal(SearchableModal):
         await self.bot.notifier.configure(
             self.kind,
             list(map(int, self.offsets.values)),
+            actor=interaction.user.id,
             channel_id=channel_id,
             role_id=role_id,
             user_id=users[0] if users else None,
@@ -1771,9 +1781,9 @@ def add_event_picker(view, rows, *, in_place=False):
             label=r["title"][:100],
             value=str(r["id"]),
             description=(
-                f"#{r['id']} · {stamp(r['starts'], view.bot.config.timezone)}"
+                f"{task_code(r, r['side'])} · {stamp(r['starts'], view.bot.config.timezone)}"
                 if r["starts"] is not None
-                else f"#{r['id']} · Без расписания"
+                else f"{task_code(r, r['side'])} · Без расписания"
             ),
         )
         for r in rows
@@ -2030,7 +2040,7 @@ class TaskSettings(SafeView):
             if control is self.back or (control in delivery) == self.communication:
                 self.add_item(control)
         toggle = discord.ui.Button(
-            label="К задаче" if self.communication else "Уведомления и журнал",
+            label="К задаче" if self.communication else "Уведомления и заметки",
             emoji="📋" if self.communication else "🔔",
             row=4,
         )
@@ -2820,9 +2830,9 @@ class AuditView(ResultsView):
                 container = ENTRY_GENITIVE[entry_kind(event)]
         embed = discord.Embed(
             title=(
-                f"Журнал задачи #{self.task_id}"
+                f"Заметки задачи #{self.task_id}"
                 if self.task_id is not None
-                else f"Журнал {container} #{self.event_id}"
+                else f"Заметки {container} #{self.event_id}"
             ),
             description="Тут пока пусто.",
             color=0xA878FF,
@@ -2835,7 +2845,7 @@ class AuditView(ResultsView):
             if row["action"] == "note":
                 action += f" #{row['id']}"
                 publication = {
-                    "local": "Только в журнале",
+                    "local": "В карточке",
                     "posted": "Отправлена в канал",
                     "pending": "Доставка в канал не подтверждена",
                 }.get(detail.get("publication"), "Старая запись без отметки об отправке")
@@ -2850,7 +2860,7 @@ class AuditView(ResultsView):
             options=[
                 discord.SelectOption(label=label, value=key, default=key == self.filter)
                 for key, label in (
-                    ("all", "Весь журнал"),
+                    ("all", "Заметки и проблемы"),
                     ("problems", "Проблемы"),
                 )
             ],

@@ -5,7 +5,7 @@ import time
 
 import discord
 
-from .access import organizer, staff_channel, verified_member
+from .access import staff_channel, verified_member
 from .attendance import recompute
 from .bot_feedback import dm_text
 from .community_db import enqueue
@@ -23,6 +23,7 @@ ACTIONS = {
     "convert": "Подтверждение нарушения",
     "note": "Заметка",
     "extend": "Продление",
+    "expire": "Срок истёк",
     "close": "Закрытие",
     "void": "Аннулирование",
 }
@@ -36,11 +37,19 @@ async def can_manage(bot, interaction):
         or interaction.user.bot
     ):
         return False
+    return await member_can_manage(bot, interaction.guild, interaction.user)
+
+
+async def member_can_manage(bot, guild, member):
+    from .access import staff
+
+    if not member or member.bot:
+        return False
     row = await bot.db.one("SELECT moderation_roles FROM instance WHERE id=1")
     roles = set(json.loads(row["moderation_roles"]))
     if not roles:
-        return organizer(bot, interaction)
-    return any(r.id in roles and r.id != interaction.guild_id for r in interaction.user.roles)
+        return staff(guild, member, bot.config.organizer_role_id)
+    return any(r.id in roles and r.id != guild.id for r in member.roles)
 
 
 def active(case, now):
@@ -167,8 +176,15 @@ async def change(
         )
         if kind in ("points", "ban", "violation"):
             await recompute(conn, user, now)
+        if kind != "watch":
+            await conn.execute(
+                "INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id) "
+                "SELECT journal_channel,?,?,'moderation',? FROM instance "
+                "WHERE journal_channel IS NOT NULL",
+                (actor, "moderation." + action, case_id),
+            )
         cfg = await fetch_one(conn, "SELECT moderation_channel FROM instance WHERE id=1", ())
-        if cfg["moderation_channel"]:
+        if cfg["moderation_channel"] and kind != "watch":
             await enqueue(
                 conn,
                 f"mod-log:{token}",
@@ -193,6 +209,23 @@ async def public_history(db, user):
     return "\n".join(f"#{r['id']} · {summary(r)}" for r in rows)
 
 
+async def expire(db, now):
+    async with db.transaction() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT id FROM moderation_cases WHERE closed IS NULL AND until<=? LIMIT 100", (now,)
+        )
+        for row in rows:
+            key = row["id"]
+            await conn.execute(
+                "UPDATE moderation_cases SET closed=until,revision=? WHERE id=?", (-key, key)
+            )
+            await conn.execute(
+                "INSERT INTO moderation_history(case_id,action,detail,created,token) "
+                "VALUES(?,'expire','Истёк срок',?,?)",
+                (key, now, -key),
+            )
+
+
 async def queue_notice(db, user, case_id, revision, actor):
     async with db.transaction() as conn:
         case = await fetch_one(
@@ -212,6 +245,27 @@ async def queue_notice(db, user, case_id, revision, actor):
 
 
 async def deliver(bot, guild, job, data):
+    if job["kind"] == "moderation_legacy":
+        if not await member_can_manage(bot, guild, await verified_member(guild, data["actor"])):
+            return "skipped"
+        row = await bot.db.one(
+            "SELECT * FROM reputation_actions WHERE id=? AND user_id=? "
+            "AND action IN ('reset','balance')",
+            (job["subject_id"], job["user_id"]),
+        )
+        member = await verified_member(guild, job["user_id"])
+        if not row or not member:
+            return "skipped"
+        title = (
+            f"Изменение баланса · {row['delta']:+d}"
+            if row["action"] == "balance"
+            else "Изменение ограничения"
+        )
+        await member.send(
+            dm_text(f"{title}\nПричина · {row['reason']}"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return "sent"
     case = await bot.db.one("SELECT * FROM moderation_cases WHERE id=?", (job["subject_id"],))
     if not case:
         return "skipped"
@@ -227,6 +281,8 @@ async def deliver(bot, guild, job, data):
         await ch.send(content, allowed_mentions=discord.AllowedMentions.none())
     else:
         if case["kind"] == "watch" or case["revision"] != data["revision"]:
+            return "skipped"
+        if not await member_can_manage(bot, guild, await verified_member(guild, data["actor"])):
             return "skipped"
         member = await verified_member(guild, case["user_id"])
         if not member:

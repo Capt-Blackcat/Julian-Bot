@@ -246,7 +246,7 @@ async def audit(conn, event_id, actor, action, detail, *, task_id=None):
     await record_change(
         conn, actor, category, action, "task" if task_id else "event", task_id or event_id, detail
     )
-    return cursor.lastrowid
+    return cursor.lastrowid if action in ("note", "task.block") else uuid4().hex
 
 
 async def fetch_one(conn, sql, args):
@@ -1329,10 +1329,10 @@ class Planner:
                 conn, "SELECT * FROM audit WHERE id=? AND action='note'", (note_id,)
             )
             if not note:
-                raise UserError("Заметка не найдена. Её номер указан в журнале.")
+                raise UserError("Заметка не найдена. Номер указан в карточке.")
             state = json.loads(note["detail"]).get("publication")
             if state != "local":
-                raise UserError("Удалить можно только заметку с пометкой «Только в журнале».")
+                raise UserError("Удалить можно только заметку с пометкой «В карточке».")
             await audit(
                 conn,
                 note["event_id"],

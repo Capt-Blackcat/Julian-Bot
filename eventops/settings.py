@@ -1,5 +1,6 @@
 """Первичная настройка экземпляра и доступ к ней."""
 
+import json
 from dataclasses import replace
 
 import discord
@@ -12,6 +13,7 @@ from .ui import SafeView, consume_confirmation
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
     "bot_feedback_channel",
+    "denied_channel_id",
     "setup_role_id",
     "organizer_role_id",
     "event_role_id",
@@ -133,7 +135,8 @@ async def save_settings(bot, guild, actor, revision, updates):
             raise UserError("Для ограничения нужна отдельная роль.")
         for key in ("event_role_id", "restriction_role_id"):
             if updates.get(key) and (
-                updates[key] == current["commander_role_id"]
+                updates[key] in json.loads(current["moderation_roles"])
+                or updates[key] == current["commander_role_id"]
                 or await conn.execute_fetchall(
                     "SELECT 1 FROM role_guard WHERE role_id=?", (updates[key],)
                 )

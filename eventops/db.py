@@ -214,6 +214,10 @@ class Database:
                         "Эта база принадлежит другому серверу. Проверь DATABASE_PATH."
                     )
             await migrate(self)
+            if 40304 in MIGRATIONS:
+                await self.conn.execute(
+                    "UPDATE journal_outbox SET status='uncertain' WHERE status='sending'"
+                )
             await self.conn.execute(
                 "UPDATE deliveries SET status='uncertain' WHERE status='sending'"
             )
