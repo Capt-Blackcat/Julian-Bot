@@ -11,6 +11,7 @@ from .bot_feedback import dm_text
 from .deliveries import store_delivery
 from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, audit, fetch_one
 from .notifications import destination, event_notice, mention_content
+from .reminder_intervals import format_offset, parse_offsets
 from .select_search import SearchableModal, SearchableSelect
 from .ui import SafeView, error_reply, escaped, require_organizer
 
@@ -81,6 +82,9 @@ def recipients(guild, rule, item):
 
 
 def validate_channel(bot, guild, actor, rule, item):
+    if not rule["channel_id"]:
+        recipients(guild, rule, item)
+        return None, None
     channel, role = destination(guild, rule["channel_id"], rule["role_id"], actor=actor)
     if (rule["kind"] == "task" or item["project"]) and not staff_channel(
         guild, channel, bot.config.organizer_role_id
@@ -102,7 +106,7 @@ async def queue(conn, guild, rule, item, operation, *, timing=None, scheduled=Tr
         "audience_role": rule["role_id"],
         "timing": timing,
     }
-    targets = [("channel", rule["channel_id"], data)]
+    targets = [("channel", rule["channel_id"], data)] if rule["channel_id"] else []
     targets.extend(("dm", uid, data) for uid in ids)
     if not scheduled and len(targets) > 50:
         raise UserError("Для отправки сейчас доступно до 49 участников и один канал.")
@@ -126,7 +130,11 @@ async def save(bot, guild, actor, rule, expected, mode, *, now=None):
             raise UserError("Нужна открытая карточка ADM.")
         if mode != "off":
             validate_channel(bot, guild, actor, rule, item)
-            if mode == "later" and not rule["days"] and (kind == "task" or item["project"]):
+            if (
+                mode == "later"
+                and not (rule["days"] or rule.get("delay_minutes"))
+                and (kind == "task" or item["project"])
+            ):
                 raise UserError("Укажи период повторов.")
             if mode == "now" and item["project"] and not item["task_count"]:
                 raise UserError("В проекте нет открытых задач для отправки.")
@@ -138,19 +146,22 @@ async def save(bot, guild, actor, rule, expected, mode, *, now=None):
         await conn.execute("DELETE FROM adm_notices WHERE kind=? AND subject_id=?", (kind, subject))
         if mode != "off":
             days = rule["days"]
+            delay = rule.get("delay_minutes", 0)
+            first = delay * 60 or days * DAY
             await conn.execute(
                 "INSERT INTO adm_notices"
-                "(kind,subject_id,channel_id,role_id,actor_id,days,next_at,revision) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "(kind,subject_id,channel_id,role_id,actor_id,days,next_at,revision,delay_minutes) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     kind,
                     subject,
-                    rule["channel_id"],
+                    rule["channel_id"] or 0,
                     rule["role_id"],
                     actor.id,
                     days,
-                    now + days * DAY if days else None,
+                    now + first if first else None,
                     rule["revision"],
+                    delay,
                 ),
             )
             if mode == "now":
@@ -180,7 +191,7 @@ async def run_due(db, guild, now):
                 period = rule["days"] * DAY
                 due = rule["next_at"]
                 # Skip missed periods after downtime, preserving the original cadence.
-                following = due + ((now - due) // period + 1) * period
+                following = due + ((now - due) // period + 1) * period if period else None
                 cur = await conn.execute(
                     "UPDATE adm_notices SET next_at=? WHERE kind=? AND subject_id=? "
                     "AND revision=? AND next_at=?",
@@ -309,7 +320,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
             (f"{tags}\n{body}" if tags else body),
             {"allowed_mentions": allowed, **details},
         )
-    target = guild.get_channel(rule["channel_id"])
+    target = guild.get_channel(rule["channel_id"]) if rule["channel_id"] else None
     if target and target.permissions_for(member).view_channel:
         body += f"\nКанал · <#{target.id}>"
     opts = {"allowed_mentions": discord.AllowedMentions.none(), **details}
@@ -357,9 +368,10 @@ async def add_controls(card, embed, kind, subject, row, *, project=False):
     saved = await settings(card.bot.db, kind, subject)
     if saved:
         next_time = f" · следующий повтор <t:{saved['next_at']}:R>" if saved["next_at"] else ""
+        route = f"<#{saved['channel_id']}>" if saved["channel_id"] else "Только ЛС"
         embed.add_field(
             name="📣 Канал и ЛС",
-            value=f"<#{saved['channel_id']}> · {audience_label(saved, project=project)} · "
+            value=f"{route} · {audience_label(saved, project=project)} · "
             f"{cadence(saved['days'])}{next_time}",
             inline=False,
         )
@@ -415,12 +427,19 @@ class NoticeForm(SearchableModal, title="ADM · Канал и личные со�
             max_length=24,
             default=str(saved["days"]) if saved.get("days") else None,
         )
+        self.delay = discord.ui.TextInput(
+            placeholder="30 мин, 2 часа, 1 день или 1 неделя — выбери один интервал",
+            required=False,
+            max_length=30,
+            default=format_offset(saved["delay_minutes"]) if saved.get("delay_minutes") else None,
+        )
+        self.add_item(discord.ui.Label(text="Напомнить через", component=self.delay))
         self.add_item(discord.ui.Label(text="Действие", component=self.mode))
         self.add_item(
             discord.ui.Label(
                 text="Канал для упоминания",
                 component=self.channel,
-                description="Для задач и проектов ADM выбери закрытый канал.",
+                description="Пусто — только ЛС. Для задач и проектов нужен закрытый канал.",
             )
         )
         self.add_item(
@@ -452,7 +471,14 @@ class NoticeForm(SearchableModal, title="ADM · Канал и личные со�
         card = self.card
         require_organizer(card.bot, interaction, user_id=card.user_id)
         mode = self.mode.values[0]
+        try:
+            delays = parse_offsets(str(self.delay)) if mode != "off" else None
+        except ValueError as exc:
+            raise UserError(str(exc)) from exc
+        if delays is not None and (len(delays) != 1 or delays[0] == 0):
+            raise UserError("Укажи один интервал от 1 минуты до 365 дней.")
         rule = dict(
+            delay_minutes=(delays or [0])[0],
             kind=self.kind,
             subject_id=self.subject,
             actor_id=card.user_id,
@@ -471,8 +497,6 @@ class NoticeForm(SearchableModal, title="ADM · Канал и личные со�
                 "Убрать выбранный канал и повторы? Обычные настройки напоминаний останутся."
             )
         else:
-            if not rule["channel_id"]:
-                raise UserError("Выбери канал для уведомлений.")
             channel, _ = validate_channel(card.bot, interaction.guild, interaction.user, rule, item)
             if mode == "now" and item["project"] and not item["task_count"]:
                 raise UserError("В проекте нет открытых задач для отправки.")
@@ -483,10 +507,17 @@ class NoticeForm(SearchableModal, title="ADM · Канал и личные со�
                 )
             if count >= 1000:
                 raise UserError("Слишком большая роль. Для одного правила доступно до 999 ЛС.")
-            if mode == "later" and (self.kind == "task" or item["project"]) and not rule["days"]:
+            if (
+                mode == "later"
+                and (self.kind == "task" or item["project"])
+                and not (rule["days"] or rule["delay_minutes"])
+            ):
                 raise UserError("Укажи период повторов или выбери отправку сейчас.")
+            route = f"Канал · <#{channel.id}>" if channel else "Только ЛС"
+            if rule["delay_minutes"]:
+                route += f" · через {format_offset(rule['delay_minutes'])}"
             embed.description = (
-                f"Канал · <#{channel.id}>\n"
+                f"{route}\n"
                 f"Упоминание и ЛС · {audience_label(rule, project=bool(item['project']))} "
                 f"({count} чел. до проверки подписок)\nПовторы · {cadence(rule['days'])}\n"
                 + (
@@ -509,7 +540,9 @@ class NoticeForm(SearchableModal, title="ADM · Канал и личные со�
                 embed.description += (
                     "\nНапоминания о старте и сроке события тоже пойдут этим адресатам."
                 )
-                if not staff_channel(interaction.guild, channel, card.bot.config.organizer_role_id):
+                if channel and not staff_channel(
+                    interaction.guild, channel, card.bot.config.organizer_role_id
+                ):
                     embed.description += "\nВ открытом канале название события скрыто."
             else:
                 embed.description += "\nНапоминания о дедлайне задачи настраиваются отдельно."

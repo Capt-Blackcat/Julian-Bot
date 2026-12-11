@@ -55,6 +55,9 @@ EVENT_SIDE = (
 
 EVENT_FIELDS = f"""
 e.*, {EVENT_SIDE} AS side,
+(SELECT min(group_id) FROM event_groups WHERE event_id=e.id) AS group_no,
+(SELECT g.name FROM event_groups eg JOIN groups g ON g.id=eg.group_id
+ WHERE eg.event_id=e.id ORDER BY eg.group_id LIMIT 1) AS group_name,
 (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
 (SELECT json_group_array(name) FROM (
  SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id

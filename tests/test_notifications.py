@@ -485,7 +485,7 @@ async def test_adm_card_preview_and_revoke(adm_env, db, planner, eid):
         assert len(card.to_components()) <= 5
         await next(c for c in card.children if getattr(c, "label", "") == label).callback(i)
         form = i.response.send_modal.await_args.args[0]
-        assert len(form.to_dict()["components"]) == 4
+        assert len(form.to_dict()["components"]) == 5
     form.mode._values = ["now"]
     form.period._value = "2 дня"
     form.channel._values = [channels[11]]
@@ -563,3 +563,19 @@ async def test_project_repeat_sends_open_tasks_to_channel_and_current_owners(adm
     assert not await settings(db, "event", project)
     second.send.assert_awaited_once()
     channels[11].send.assert_awaited_once()
+
+
+async def test_delayed_dm_only_once(adm_env, db):
+    from eventops.adm_notices import run_due, save
+
+    notifier, guild, _, actor, first, second, rule = adm_env
+    rule.update(channel_id=None, days=0, delay_minutes=90)
+    await save(notifier.bot, guild, actor, rule, None, "later", now=NOW)
+    await run_due(db, guild, NOW + 5399)
+    assert not await db.rows("SELECT id FROM deliveries")
+    await run_due(db, guild, NOW + 5400)
+    await run_due(db, guild, NOW + 5500)
+    assert {(r["kind"], r["target"]) for r in await db.rows("SELECT * FROM deliveries")} == {
+        ("dm", first.id),
+        ("dm", second.id),
+    }
