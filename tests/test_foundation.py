@@ -158,7 +158,7 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
         await form.on_submit(interaction)
         assert wizard.step == 2
         controls = {getattr(button, "label", "") for button in wizard.children}
-        assert {"Анонсы", "Шаблон отзывов", "Отзывы о Julian", "Каналы напоминаний"} <= controls
+        assert {"Анонсы", "Шаблон отзывов", "Поддержка", "Каналы напоминаний"} <= controls
         for step, label in enumerate(
             (
                 "Выбрать роли",

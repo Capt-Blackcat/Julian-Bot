@@ -387,6 +387,17 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40306: (
+        "ALTER TABLE instance ADD COLUMN support_forum_id INTEGER",
+        "ALTER TABLE instance ADD COLUMN support_roles TEXT NOT NULL DEFAULT '[]'",
+        """CREATE TABLE support_threads (
+            user_id INTEGER PRIMARY KEY,
+            forum_id INTEGER NOT NULL,
+            thread_id INTEGER UNIQUE,
+            notified INTEGER NOT NULL DEFAULT 0
+        )""",
+        "CREATE TABLE support_receipts (message_id INTEGER PRIMARY KEY)",
+    ),
     40304: (
         "ALTER TABLE instance ADD COLUMN journal_channel INTEGER",
         "ALTER TABLE instance ADD COLUMN denied_channel_id INTEGER",

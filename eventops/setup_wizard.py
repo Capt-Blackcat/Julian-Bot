@@ -39,9 +39,9 @@ SECTIONS = (
     (
         "Каналы",
         "📣",
-        "Анонсы, голосовой канал, отзывы и журнал",
+        "Анонсы, голосовой канал, отзывы, журнал и поддержка",
         "куда отправлять писать публиковать анонс пост войс голосовой форум лог фидбек канал "
-        "каналы обсуждения отзывы журнал юлиан джулиан бот",
+        "каналы обсуждения отзывы журнал юлиан джулиан бот поддержка modmail переписка лс",
     ),
     (
         "Даты и часовой пояс",
@@ -142,7 +142,7 @@ class SetupWizard(SafeView):
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.voice_channel_id,i.bot_feedback_channel,i.revision,"
+            "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
             "i.native_group_id,i.setup_role_id,i.moderation_roles,i.moderation_channel, "
             "i.journal_channel,i.denied_channel_id, "
             "coalesce(i.restriction_role_id,"
@@ -303,14 +303,14 @@ class SetupWizard(SafeView):
         embed.add_field(
             name="💬 Отзывы",
             value=f"Обсуждения событий · {channel(template.get('channel'))}\n"
-            f"Журнал отзывов · {channel(template.get('history'), 'ЛС организатору')}\n"
-            f"Отзывы о Julian · {channel(self.values['bot_feedback_channel'])}",
+            f"Журнал отзывов · {channel(template.get('history'), 'ЛС организатору')}",
             inline=False,
         )
         embed.add_field(
             name="Служебные каналы",
             value=f"Действия · {channel(self.values['journal_channel'])}\n"
-            f"Модерация · {channel(self.values['moderation_channel'])}",
+            f"Модерация · {channel(self.values['moderation_channel'])}\n"
+            f"Поддержка · {channel(self.values['support_forum_id'])}",
             inline=False,
         )
 
@@ -322,7 +322,7 @@ class SetupWizard(SafeView):
         self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
         self.modal("Голосовой", VoiceForm, emoji="🔊")
         self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
-        self.modal("Отзывы о Julian", BotFeedbackChannel, emoji="✉️")
+        self.modal("Поддержка", SupportForm, emoji="✉️")
 
         async def open_fallback(i):
             await i.response.send_modal(FallbackChannel(self))
@@ -896,24 +896,58 @@ class FallbackChannel(WizardForm, title="Подсказки при закрыт�
         await self.update(i, {"denied_channel_id": channel})
 
 
-class BotFeedbackChannel(WizardForm, title="Отзывы о работе Julian"):
+class SupportForm(WizardForm, title="Переписка с поддержкой"):
     def __init__(self, wizard):
         super().__init__(wizard)
         self.channel = self.field(
-            "Канал для отзывов о боте",
-            channel_select(
-                [discord.ChannelType.text, discord.ChannelType.news],
-                wizard.values["bot_feedback_channel"],
+            "Закрытый форум поддержки",
+            channel_select([discord.ChannelType.forum], wizard.values["support_forum_id"]),
+            "Отдельное обсуждение для каждого участника. Очисти поле, чтобы отключить приём.",
+        )
+        self.roles = self.field(
+            "Кто может отвечать в ЛС",
+            discord.ui.RoleSelect(
+                required=False,
+                min_values=0,
+                max_values=10,
+                default_values=[
+                    discord.SelectDefaultValue(id=role, type=discord.SelectDefaultValueType.role)
+                    for role in json.loads(wizard.values["support_roles"])
+                ],
             ),
-            "Сюда придут сообщения из /отзыв лс. Очисти выбор, чтобы отключить приём.",
+            "Эти роли должны иметь доступ к форуму. Префикс // оставляет заметку внутри форума.",
         )
 
     async def on_submit(self, interaction):
-        self.wizard.check(interaction)
+        from .access import organizer
+        from .modmail import support_forum
+
+        w = self.wizard
+        w.check(interaction)
+        guild = interaction.guild
+        if not w.bot.config.setup_role_id and not (
+            organizer(w.bot, interaction) or guild.owner_id == interaction.user.id
+        ):
+            raise UserError("Настройка поддержки доступна организатору или куратору.")
         channel_id = selected_channel(self.channel)
-        if channel_id is not None:
-            destination(interaction.guild, channel_id, actor=interaction.user)
-        await self.update(interaction, {"bot_feedback_channel": channel_id})
+        roles = [role.id for role in self.roles.values]
+        if guild.id in roles or any(guild.get_role(role_id) is None for role_id in roles):
+            raise UserError("Выбери роли сервера, кроме @everyone.")
+        if channel_id:
+            if not w.bot.config.modmail_enabled:
+                raise UserError(
+                    "Включи Message Content Intent и MODMAIL_ENABLED=1, перезапусти Julian."
+                )
+            if not roles:
+                raise UserError("Выбери хотя бы одну роль поддержки.")
+            if not support_forum(guild, channel_id):
+                raise UserError(
+                    "Выбери закрытый форум без обязательных тегов. Julian нужны права "
+                    "читать историю, отправлять сообщения и вложения, управлять обсуждениями."
+                )
+        await self.update(
+            interaction, {"support_forum_id": channel_id, "support_roles": json.dumps(roles)}
+        )
 
 
 class VoiceForm(WizardForm, title="Голосовой канал событий"):

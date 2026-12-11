@@ -227,23 +227,6 @@ async def test_setup_command_and_help_follow_curator_role_after_restart(tmp_path
         await restarted.close()
 
 
-async def test_direct_message_auto_reply_only_to_people():
-    message = SimpleNamespace(
-        guild=None,
-        author=SimpleNamespace(bot=False),
-        type=discord.MessageType.default,
-        channel=SimpleNamespace(send=AsyncMock()),
-    )
-    await EventBot.on_message(None, message)
-    assert "Я пока не читаю обращения" in message.channel.send.await_args.args[0]
-    message.author.bot = True
-    await EventBot.on_message(None, message)
-    message.author.bot = False
-    message.guild = object()
-    await EventBot.on_message(None, message)
-    message.channel.send.assert_awaited_once()
-
-
 async def test_star_command_prompts_first_and_cancellation_does_not_spend_quota(tmp_path):
     bot = EventBot(Config("fake", 1, 0, 0, ZoneInfo("UTC"), tmp_path / "test.sqlite3"))
     await bot.db.open()

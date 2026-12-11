@@ -5,7 +5,6 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from .bot_feedback import dm_text, feedback_command
 from .commands import install_commands
 from .community import Community
 from .community_ui import CommunityButton
@@ -13,6 +12,7 @@ from .db import Database
 from .deliveries import process_delivery
 from .domain import Planner, UserError
 from .instance import acquire_instance
+from .modmail import Modmail
 from .notifications import Notifier
 from .publication import link_receipt, publication_trace
 from .recovery import prune_audit
@@ -31,6 +31,8 @@ class EventBot(discord.Client):
         intents.emojis_and_stickers = True
         intents.members = True
         intents.dm_messages = True
+        intents.guild_messages = config.modmail_enabled
+        intents.message_content = config.modmail_enabled
         intents.guild_scheduled_events = True
         super().__init__(
             intents=intents,
@@ -44,6 +46,7 @@ class EventBot(discord.Client):
         self.roles = RoleSync(self)
         self.community = Community(self)
         self.notifier = Notifier(self)
+        self.modmail = Modmail(self)
         self.tree = app_commands.CommandTree(self)
         self.last_reconcile = 0
         self.last_prune = 0
@@ -75,10 +78,9 @@ class EventBot(discord.Client):
 
     async def sync_commands(self):
         guild = discord.Object(id=self.config.guild_id)
-        if self.tree.get_command("отзыв") is None:
+        if not self.tree.get_commands(guild=guild):
             self.tree.copy_global_to(guild=guild)
             self.tree.clear_commands(guild=None)
-            self.tree.add_command(feedback_command(self))
         await self.tree.sync(guild=guild)
         await self.tree.sync()
 
@@ -129,18 +131,7 @@ class EventBot(discord.Client):
                 await queue(conn, row["id"])
 
     async def on_message(self, message):
-        if (
-            message.guild is None
-            and not message.author.bot
-            and message.type in (discord.MessageType.default, discord.MessageType.reply)
-        ):
-            try:
-                await message.channel.send(
-                    dm_text("Я пока не читаю обращения в ЛС. С вопросами пишите в чат сервера."),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.Forbidden:
-                pass
+        await self.modmail.on_message(message)
 
     async def on_resumed(self):
         self.roles.requested = True

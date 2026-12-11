@@ -340,6 +340,45 @@ async def test_archiving_group_and_event_preserves_attendance_achievement(commun
     assert final["achievements"] == intermediate["achievements"]
 
 
+async def test_support_settings_reject_public_forum_and_save_roles(community_env):
+    from eventops.config import Config
+    from eventops.setup_wizard import CHANNELS, SetupWizard, SupportForm
+
+    bot, guild, owner, _, _, _, forum, *_ = community_env
+    bot.config = Config("fake", guild.id, 0, 0, ZoneInfo("UTC"), bot.db.path, modmail_enabled=True)
+    role = discord.Object(id=30)
+    guild.get_role = {role.id: role}.get
+    wizard = SetupWizard(bot, owner.id)
+    wizard.step = CHANNELS
+    await wizard.render()
+    modal = SupportForm(wizard)
+    click = SimpleNamespace(
+        user=owner,
+        guild=guild,
+        guild_id=guild.id,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    forum.permissions_for.return_value = discord.Permissions.all()
+    with (
+        patch.object(
+            discord.ui.ChannelSelect, "values", new_callable=PropertyMock, return_value=[forum]
+        ),
+        patch.object(
+            discord.ui.RoleSelect, "values", new_callable=PropertyMock, return_value=[role]
+        ),
+    ):
+        with pytest.raises(UserError, match="закрытый форум"):
+            await modal.on_submit(click)
+        forum.permissions_for.side_effect = lambda who: (
+            discord.Permissions.none() if who == guild.default_role else discord.Permissions.all()
+        )
+        await modal.on_submit(click)
+    saved = await bot.db.one("SELECT support_forum_id,support_roles FROM instance")
+    assert saved == {"support_forum_id": forum.id, "support_roles": "[30]"}
+    assert role.id in bot.protected_role_ids
+
+
 async def test_profile_share_requires_owner_and_uses_original_channel(community_env):
     bot, _, owner, member, other, *_, channel = community_env
     profiles = bot.community.profiles
@@ -515,7 +554,7 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
     member.send.assert_awaited_once()
     assert member.send.await_args.args[0].splitlines() == [
         "Встречаемся в холле @everyone",
-        "-# О работе Julian — /отзыв лс",
+        "-# Поддержка — напиши мне в ЛС",
     ]
     assert not member.send.await_args.kwargs["allowed_mentions"].everyone
     other.send.assert_not_awaited()
@@ -666,7 +705,7 @@ async def test_batch_achievement_privacy_and_holders(community_env):
     rendered = first.send.await_args.kwargs
     assert "Следопыт" in rendered["embed"].description
     assert (
-        f"<@{admin.id}>" not in rendered["embed"].description and "/отзыв лс" in rendered["content"]
+        f"<@{admin.id}>" not in rendered["embed"].description and "Поддержка" in rendered["content"]
     )
     snapshot = await service.snapshot(first.id)
     assert "actor_id" not in snapshot["achievements"][0]
@@ -689,54 +728,6 @@ async def test_batch_achievement_privacy_and_holders(community_env):
             (second.id,),
         )
     )["n"] == 1
-
-
-async def test_dm_bot_feedback_requires_membership_and_configured_destination(community_env):
-    from eventops.bot_feedback import feedback_command
-    from eventops.config import Config
-    from eventops.setup_wizard import BotFeedbackChannel, SetupWizard
-
-    bot, guild, owner, member, _, _, _, _, channel = community_env
-    command = feedback_command(bot).get_command("лс")
-    dm = SimpleNamespace(
-        id=123, user=member, guild_id=None, response=AsyncMock(), edit_original_response=AsyncMock()
-    )
-    with pytest.raises(UserError, match="не настроен"):
-        await command.callback(dm, "Спасибо")
-    wizard = SetupWizard(bot, owner.id)
-    wizard.step = 2
-    await wizard.render()
-    form = BotFeedbackChannel(wizard)
-    assert "Канал для отзывов о боте" in str(form.to_dict())
-    bot.config = Config("fake", guild.id, 0, 0, ZoneInfo("UTC"), bot.db.path)
-    click = SimpleNamespace(
-        user=owner,
-        guild=guild,
-        guild_id=guild.id,
-        response=AsyncMock(),
-        edit_original_response=AsyncMock(),
-    )
-    with patch.object(
-        discord.ui.ChannelSelect, "values", new_callable=PropertyMock, return_value=[channel]
-    ):
-        await form.on_submit(click)
-    assert (await bot.db.one("SELECT bot_feedback_channel FROM instance"))[
-        "bot_feedback_channel"
-    ] == channel.id
-    await command.callback(dm, "Удобно @everyone")
-    assert "@everyone" in channel.send.await_args.args[0]
-    assert not channel.send.await_args.kwargs["allowed_mentions"].everyone
-    assert "/отзыв лс" in dm.edit_original_response.await_args.kwargs["content"]
-    dm.guild_id = guild.id
-    with pytest.raises(UserError, match="личные сообщения"):
-        await command.callback(dm, "В канале")
-    dm.guild_id = None
-    guild.fetch_member = AsyncMock(
-        side_effect=discord.NotFound(Mock(status=404, reason="gone"), "gone")
-    )
-    with pytest.raises(UserError, match="участникам"):
-        await command.callback(dm, "Ушёл")
-    channel.send.assert_awaited_once()
 
 
 async def test_debug_roll_call_and_private_review_without_event(community_env):

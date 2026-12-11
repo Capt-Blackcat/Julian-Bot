@@ -12,7 +12,8 @@ from .ui import SafeView, consume_confirmation
 
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
-    "bot_feedback_channel",
+    "support_forum_id",
+    "support_roles",
     "denied_channel_id",
     "setup_role_id",
     "organizer_role_id",
@@ -136,6 +137,7 @@ async def save_settings(bot, guild, actor, revision, updates):
         for key in ("event_role_id", "restriction_role_id"):
             if updates.get(key) and (
                 updates[key] in json.loads(current["moderation_roles"])
+                or updates[key] in json.loads(current["support_roles"])
                 or updates[key] == current["commander_role_id"]
                 or await conn.execute_fetchall(
                     "SELECT 1 FROM role_guard WHERE role_id=?", (updates[key],)
@@ -158,6 +160,15 @@ async def save_settings(bot, guild, actor, revision, updates):
             "SELECT 1 FROM factions WHERE role_id IN (?,?,?,?)", reserved
         ):
             raise UserError("Для системных настроек нужна роль, отдельная от роли фракции.")
+        if "support_roles" in updates:
+            ids = set(json.loads(updates["support_roles"]))
+            reserved = await conn.execute_fetchall(
+                "SELECT role_id FROM managed_roles UNION SELECT role_id FROM factions"
+            )
+            if ids.intersection(
+                {effective["event_role_id"], restriction, *(r[0] for r in reserved)}
+            ):
+                raise UserError("Julian не должен сам выдавать роли поддержки.")
         validate_settings(guild, effective)
         fields = ", ".join(f"{key}=?" for key in updates)
         await conn.execute(
@@ -176,6 +187,10 @@ async def save_settings(bot, guild, actor, revision, updates):
         )
     bot.config = replace(bot.config, setup_role_id=effective["setup_role_id"])
     await load_settings(bot)
+    if "support_roles" in updates:
+        from .role_guard import refresh_protection
+
+        await refresh_protection(bot)
     bot.roles.requested = True
 
 
