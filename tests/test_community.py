@@ -324,6 +324,22 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert (await bot.community.attendance.reputation(member.id))["score"] == 1
 
 
+async def test_archiving_group_and_event_preserves_attendance_achievement(community_env, eid):
+    bot, _, owner, member, *_ = community_env
+    (original_group,) = await bot.planner.event_group_ids(eid)
+    extra_group = await bot.planner.add_group("Архивный турнир", "MEM", actor=owner.id)
+    await bot.planner.change_event_groups(eid, owner.id, add=(extra_group["id"],))
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.community.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await bot.planner.delete_group(original_group, actor=owner.id)
+    intermediate = await bot.community.profiles.snapshot(member.id)
+    assert [a["id"] for a in intermediate["achievements"]] == [-eid]
+    await bot.planner.archive_event(eid, owner.id)
+    final = await bot.community.profiles.snapshot(member.id)
+    assert not final["events"]
+    assert final["achievements"] == intermediate["achievements"]
+
+
 async def test_profile_share_requires_owner_and_uses_original_channel(community_env):
     bot, _, owner, member, other, *_, channel = community_env
     profiles = bot.community.profiles

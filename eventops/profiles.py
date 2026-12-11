@@ -205,8 +205,8 @@ class Profiles:
             "WHERE g.user_id=? UNION ALL "
             "SELECT -e.id,e.title,'🎟️',p.happened_at FROM attendance p "
             "JOIN events e ON e.id=p.event_id WHERE p.user_id=? AND p.status='present' "
-            "AND e.archived=0 AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
-            "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM' AND gr.archived=0) "
+            "AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
+            "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM') "
             "ORDER BY granted_at DESC,id DESC",
             (user_id, user_id),
         )
