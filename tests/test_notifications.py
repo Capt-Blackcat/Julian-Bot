@@ -232,7 +232,7 @@ async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
         )
         await db.write("INSERT INTO role_events VALUES(991,'scheduled',?)", (due + 300,))
         for uid in (42, 43):
-            await db.write("INSERT INTO interests VALUES(991,?)", (uid,))
+            await db.write("INSERT INTO interests(event_id,user_id) VALUES(991,?)", (uid,))
     else:
         eid = await planner.create_event(
             "Встреча", due, None, "Ивент", 42, 42, description="Подготовка"
@@ -485,7 +485,7 @@ async def test_adm_card_preview_and_revoke(adm_env, db, planner, eid):
         assert len(card.to_components()) <= 5
         await next(c for c in card.children if getattr(c, "label", "") == label).callback(i)
         form = i.response.send_modal.await_args.args[0]
-        assert len(form.to_dict()["components"]) == 4
+        assert len(form.to_dict()["components"]) == 5
     form.mode._values = ["now"]
     form.period._value = "2 дня"
     form.channel._values = [channels[11]]
@@ -563,3 +563,46 @@ async def test_project_repeat_sends_open_tasks_to_channel_and_current_owners(adm
     assert not await settings(db, "event", project)
     second.send.assert_awaited_once()
     channels[11].send.assert_awaited_once()
+
+
+async def test_delayed_dm_only_once(adm_env, db):
+    from eventops.adm_notices import run_due, save
+
+    notifier, guild, _, actor, first, second, rule = adm_env
+    rule.update(channel_id=None, days=0, delay_minutes=90)
+    await save(notifier.bot, guild, actor, rule, None, "later", now=NOW)
+    await run_due(db, guild, NOW + 5399)
+    assert not await db.rows("SELECT id FROM deliveries")
+    await run_due(db, guild, NOW + 5400)
+    await run_due(db, guild, NOW + 5500)
+    assert {(r["kind"], r["target"]) for r in await db.rows("SELECT * FROM deliveries")} == {
+        ("dm", first.id),
+        ("dm", second.id),
+    }
+
+
+async def test_late_subscription_filters_confirmation_and_dm_but_preserves_channel(
+    notifications, db, planner
+):
+    notifier, channels = notifications
+    guild = notifier.guild()
+    member = guild.get_member(42)
+    member.roles = [guild.get_role(6)]
+    member.send = AsyncMock()
+    guild.fetch_member = AsyncMock(return_value=member)
+    due = NOW + 6 * 3600
+    eid = await planner.sync_native(
+        dict(id=900, title="Встреча", starts=due, ends=due + 300, status="scheduled")
+    )
+    await db.write("INSERT INTO role_events VALUES(900,'scheduled',?)", (due + 300,))
+    await db.write("INSERT INTO interests VALUES(900,42,?)", (NOW,))
+    await planner.set_event_reminders(eid, 42, [1440, 180, 120, 0])
+    await notifier.configure("discord", [15], channel_id=11, role_id=6, send_dm=True)
+    assert await notifier.subscription_offsets(900, now=NOW, member=member) == [0, 120]
+    await notifier.process(now=NOW)
+    await notifier.process(now=due - 180 * 60)
+    member.send.assert_not_awaited()
+    assert channels[11].send.await_count == 2
+    await notifier.process(now=due - 120 * 60)
+    await Notifier(notifier.bot).process(now=due - 120 * 60 + 1)
+    member.send.assert_awaited_once()

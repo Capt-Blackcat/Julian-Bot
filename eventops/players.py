@@ -38,11 +38,25 @@ class PlayerView(CommunityView):
         self.member = member
 
     async def render(self):
+        from .moderation import member_can_manage
+
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if not await member_can_manage(self.bot, guild, guild.get_member(self.user_id)):
+            self.remove_item(self.moderation)
         estate = await self.bot.roles.attendance.reputation(self.member.id)
         embed = discord.Embed(
             title="Участник", description=f"<@{self.member.id}>\n{reputation_text(estate)}"
         )
         return embed
+
+    @discord.ui.button(label="Модерация", emoji="⚖️")
+    async def moderation(self, interaction, button):
+        from .moderation_ui import CasePanel, require_mod
+        from .ui import replace_view
+
+        await self.check(interaction)
+        await require_mod(self.bot, interaction)
+        await replace_view(interaction, CasePanel(self.bot, self.user_id, self.member.id))
 
     @discord.ui.button(label="Неявки и ограничения")
     async def reputation(self, interaction, button):
@@ -72,11 +86,28 @@ class PlayerView(CommunityView):
 
 def install_player_panel(bot, org):
     @org.command(name="игрок", description="Профиль и репутация")
-    async def player(interaction: discord.Interaction, участник: discord.Member):
+    async def player(interaction: discord.Interaction, участник: discord.Member | None = None):
+        from .access import organizer
+        from .moderation_ui import CasePanel, PlayerCatalog
+
         require_home(bot, interaction)
-        await require_staff(bot, interaction)
+        if участник and участник.bot:
+            raise UserError("Выбери участника сервера.")
+        from .moderation import can_manage
+
+        allowed = await can_manage(bot, interaction)
+        if not organizer(bot, interaction) and not allowed:
+            raise UserError("Нужна роль организатора или модерации.")
+        if участник:
+            view = (
+                PlayerView(bot, interaction.user.id, участник)
+                if organizer(bot, interaction)
+                else CasePanel(bot, interaction.user.id, участник.id)
+            )
+        else:
+            view = PlayerCatalog(bot, interaction.user.id, moderation=allowed)
         await interaction.response.defer(ephemeral=True)
-        await PlayerView(bot, interaction.user.id, участник).open(interaction)
+        await view.open(interaction)
 
     @org.command(name="персонаж", description="Персонажи участника")
     async def manage_character(

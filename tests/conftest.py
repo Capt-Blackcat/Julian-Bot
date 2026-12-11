@@ -11,6 +11,7 @@ async def db(tmp_path):
     planner = Planner(database)
     await planner.add_group("Ивент", "MEM", actor=42, native_import=True)
     await planner.add_group("Дискорд", "MEM", actor=42)
+    await database.write("UPDATE instance SET journal_channel=123 WHERE id=1")
     yield database
     await database.close()
 

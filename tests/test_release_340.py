@@ -10,7 +10,7 @@ from eventops.bot import EventBot
 from eventops.community import grant_notice
 from eventops.community_ui import entry_view
 from eventops.config import Config
-from eventops.dashboard import MemberCabinet, OrganizerDashboard
+from eventops.dashboard import OrganizerDashboard
 from eventops.db import Database
 from eventops.domain import UserError
 from eventops.migrations import MIGRATIONS
@@ -66,12 +66,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         await mine.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
         assert isinstance(reply["view"], MyWorkspace)
-        assert [f.name for f in reply["embed"].fields] == [
-            "📋 Мои задачи",
-            "⏳ Ближайшие дедлайны",
-            "🧭 Я веду или создал",
-            "🎟 Я участвую",
-        ]
+        assert reply["view"].section == "task"
         await adm.get_command("панель").callback(interaction)
         panel = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(panel, OrganizerDashboard)
@@ -104,7 +99,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         suggest = adm.get_command("событие").get_command("открыть")._params["событие"].autocomplete
         assert not await suggest(interaction, "")
         await mine.callback(interaction)
-        assert isinstance(interaction.followup.send.await_args.kwargs["view"], MemberCabinet)
+        assert not interaction.followup.send.await_args.kwargs["view"].admin
         interaction.guild_id = None
         attendance = entry_view(1, ("attendance", "Явка")).children[0]
         with pytest.raises(UserError, match="роль организатора"):
@@ -131,7 +126,7 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
         {"id": 700, "title": "Событие", "starts": due, "ends": due + 300, "status": "scheduled"}
     )
     await db.write("INSERT INTO role_events VALUES(700,'scheduled',?)", (due + 300,))
-    await db.write("INSERT INTO interests VALUES(700,43)")
+    await db.write("INSERT INTO interests(event_id,user_id) VALUES(700,43)")
     group_id = (await planner.event(event_id))["group_ids"]
     await db.write(
         "INSERT INTO group_event_reminders VALUES(?,'discord',11,'[30, 1440]',NULL,1)",
@@ -269,7 +264,7 @@ async def test_custom_discord_reminders_fall_back_to_current_subscriber_dm(db, p
     )
     await db.write("INSERT INTO role_events VALUES(701,'scheduled',?)", (due + 300,))
     await planner.set_event_reminders(event_id, 42, [20, 10])
-    await db.write("INSERT INTO interests VALUES(701,43)")
+    await db.write("INSERT INTO interests(event_id,user_id) VALUES(701,43)")
     member = Mock(
         spec=discord.Member, bot=False, id=43, roles=[SimpleNamespace(id=6)], send=AsyncMock()
     )

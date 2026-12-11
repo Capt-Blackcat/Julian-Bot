@@ -20,7 +20,9 @@ MASK = discord.Permissions(**dict.fromkeys(FLAGS, True)).value
 
 async def refresh_protection(bot):
     rows = await bot.db.rows(
-        "SELECT role_id FROM role_guard UNION SELECT commander_role_id AS role_id FROM instance"
+        "SELECT role_id FROM role_guard UNION SELECT commander_role_id FROM instance "
+        "UNION SELECT value FROM instance,json_each(moderation_roles) "
+        "UNION SELECT value FROM instance,json_each(support_roles)"
     )
     bot.protected_role_ids = {r["role_id"] for r in rows if r["role_id"]}
 

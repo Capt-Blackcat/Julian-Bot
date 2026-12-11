@@ -211,6 +211,13 @@ def discord_event_url(guild_id, native_id):
     return f"https://discord.com/events/{guild_id}/{native_id}"
 
 
+def subscription_allows(start, minutes, joined):
+    if joined is None:
+        return True
+    scheduled = start - minutes * 60
+    return scheduled > joined and (minutes <= 120 or scheduled >= joined + 86400)
+
+
 def due_offsets(offsets, due, now):
     if now >= due:
         return [0] if 0 in offsets else []
@@ -270,7 +277,7 @@ class Notifier:
         )
 
     async def configure(
-        self, kind, offsets, *, channel_id, role_id=None, user_id=None, send_dm=False
+        self, kind, offsets, *, channel_id, role_id=None, user_id=None, send_dm=False, actor=None
     ):
         if kind not in REMINDER_TYPES:
             raise UserError("Выбери тип напоминания.")
@@ -281,19 +288,52 @@ class Notifier:
             raise UserError("Выбери канал для напоминаний.")
         if send_dm and not (role_id or kind == "discord" and self.bot.config.event_role_id):
             raise UserError("Для личных напоминаний выберите роль участников.")
-        await self.db.write(
-            "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id,send_dm) "
-            "VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(kind) DO UPDATE SET channel_id=excluded.channel_id,"
-            "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id,"
-            "send_dm=excluded.send_dm",
-            (kind, channel_id, json.dumps(sorted(set(offsets))), role_id, user_id, int(send_dm)),
-        )
+        from .domain import record_change
 
-    async def disable(self, kind):
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO reminder_settings(kind,channel_id,offsets,role_id,user_id,send_dm) "
+                "VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(kind) DO UPDATE SET channel_id=excluded.channel_id,"
+                "offsets=excluded.offsets,role_id=excluded.role_id,user_id=excluded.user_id,"
+                "send_dm=excluded.send_dm",
+                (
+                    kind,
+                    channel_id,
+                    json.dumps(sorted(set(offsets))),
+                    role_id,
+                    user_id,
+                    int(send_dm),
+                ),
+            )
+
+            await record_change(
+                conn,
+                actor,
+                "settings",
+                "reminder.configure",
+                "guild",
+                self.bot.config.guild_id,
+                {"kind": kind},
+            )
+
+    async def disable(self, kind, *, actor=None):
+        from .domain import record_change
+
         if kind == "discord":
             raise UserError("Напоминания о событиях Discord всегда включены.")
-        await self.db.write("DELETE FROM reminder_settings WHERE kind=?", (kind,))
+        async with self.db.transaction() as conn:
+            cur = await conn.execute("DELETE FROM reminder_settings WHERE kind=?", (kind,))
+            if cur.rowcount:
+                await record_change(
+                    conn,
+                    actor,
+                    "settings",
+                    "reminder.disable",
+                    "guild",
+                    self.bot.config.guild_id,
+                    {"kind": kind},
+                )
 
     def guild(self):
         guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -381,7 +421,20 @@ class Notifier:
             role = rule["role_id"] or self.bot.config.event_role_id
             if rule["send_dm"] and role and (roles is None or role in roles):
                 offsets.update(override if override is not None else rule["offsets"])
-        return sorted(minute for minute in offsets if row["due"] - minute * 60 > now)
+        joined = None
+        if member:
+            interest = await self.db.one(
+                "SELECT joined_at FROM interests WHERE event_id=? AND user_id=?",
+                (native_id, member.id),
+            )
+            if not interest:
+                return []
+            joined = interest["joined_at"]
+        return sorted(
+            m
+            for m in offsets
+            if row["due"] - m * 60 > now and subscription_allows(row["due"], m, joined)
+        )
 
     async def event_muted(self, event_id, native_id, user_id):
         return await self.db.one(
@@ -404,13 +457,15 @@ class Notifier:
         if not by_role:
             return
         native = row["native_id"]
+        joined = {}
         if native:
-            candidates = [
-                r["user_id"]
+            joined = {
+                r["user_id"]: r["joined_at"]
                 for r in await self.db.rows(
-                    "SELECT user_id FROM interests WHERE event_id=?", (native,)
+                    "SELECT user_id,joined_at FROM interests WHERE event_id=?", (native,)
                 )
-            ]
+            }
+            candidates = joined.keys()
         else:
             candidates = set()
             for rid in by_role:
@@ -437,6 +492,8 @@ class Notifier:
                 if not roles:
                     continue
             minutes = min(roles.values())
+            if kind == "discord" and not subscription_allows(row["due"], minutes, joined.get(uid)):
+                continue
             await self.send_reminder(
                 guild,
                 kind,
@@ -618,11 +675,18 @@ class Notifier:
         member = await verified_member(guild, uid)
         native = row["native_id"]
         subscribed = not native or await self.db.one(
-            "SELECT 1 FROM interests i JOIN role_events r ON r.id=i.event_id "
+            "SELECT i.joined_at FROM interests i JOIN role_events r ON r.id=i.event_id "
             "WHERE i.event_id=? AND i.user_id=? AND (r.status='scheduled' OR "
             "(? AND r.status='active'))",
             (native, uid, kind == "event_deadline" or key[-1] == 0),
         )
+        if (
+            native
+            and kind == "discord"
+            and subscribed
+            and not subscription_allows(row["due"], key[-1], subscribed["joined_at"])
+        ):
+            return False
         muted = await self.event_muted(row["event_id"], native, uid)
         allowed = member and any(r.id in settings["audience"] for r in member.roles)
         due_field = "deadline" if kind == "event_deadline" else "starts"

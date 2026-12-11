@@ -21,7 +21,7 @@ from .select_search import SearchableModal, SearchableSelect
 from .settings import save_settings
 from .task_reminders import ReminderForm
 from .timezones import EXAMPLES
-from .ui import SafeView, error_reply, escaped, selected_channel
+from .ui import SafeView, error_reply, escaped, replace_view, selected_channel
 
 SECTIONS = (
     (
@@ -39,9 +39,9 @@ SECTIONS = (
     (
         "Каналы",
         "📣",
-        "Анонсы, голосовой канал, отзывы и журнал",
+        "Анонсы, голосовой канал, отзывы, журнал и поддержка",
         "куда отправлять писать публиковать анонс пост войс голосовой форум лог фидбек канал "
-        "каналы обсуждения отзывы журнал юлиан джулиан бот",
+        "каналы обсуждения отзывы журнал юлиан джулиан бот поддержка modmail переписка лс",
     ),
     (
         "Даты и часовой пояс",
@@ -142,8 +142,9 @@ class SetupWizard(SafeView):
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.voice_channel_id,i.bot_feedback_channel,i.revision,"
-            "i.native_group_id,i.setup_role_id, "
+            "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
+            "i.native_group_id,i.setup_role_id,i.moderation_roles,i.moderation_channel, "
+            "i.journal_channel,i.denied_channel_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -199,7 +200,12 @@ class SetupWizard(SafeView):
                 for label, key in fields
             ]
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
+            self.modal("Доступ к модерации", ModerationSettings, emoji="⚖️")
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
+            guild = self.bot.get_guild(self.bot.config.guild_id)
+            if guild and guild.owner_id == self.user_id:
+                self.modal("Сроки и санкции", PolicyForm.build, emoji="⏳")
+                self.modal("Служебные роли", OwnerRoles, emoji="🛡️")
         elif self.step == CHANNELS:
             await self.channels(embed)
         elif self.step == TIMEZONE:
@@ -297,14 +303,31 @@ class SetupWizard(SafeView):
         embed.add_field(
             name="💬 Отзывы",
             value=f"Обсуждения событий · {channel(template.get('channel'))}\n"
-            f"Журнал отзывов · {channel(template.get('history'), 'ЛС организатору')}\n"
-            f"Отзывы о Julian · {channel(self.values['bot_feedback_channel'])}",
+            f"Журнал отзывов · {channel(template.get('history'), 'ЛС организатору')}",
             inline=False,
         )
+        embed.add_field(
+            name="Служебные каналы",
+            value=f"Действия · {channel(self.values['journal_channel'])}\n"
+            f"Модерация · {channel(self.values['moderation_channel'])}\n"
+            f"Поддержка · {channel(self.values['support_forum_id'])}",
+            inline=False,
+        )
+
+        async def open_journal(i):
+            await i.response.send_modal(JournalChannel(self))
+
+        self.action("Журнал действий", open_journal, row=3, emoji="📖")
+        self.modal("Канал модерации", ModerationSettings, emoji="⚖️")
         self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
         self.modal("Голосовой", VoiceForm, emoji="🔊")
         self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
-        self.modal("Отзывы о Julian", BotFeedbackChannel, emoji="✉️")
+        self.modal("Поддержка", SupportForm, emoji="✉️")
+
+        async def open_fallback(i):
+            await i.response.send_modal(FallbackChannel(self))
+
+        self.action("Подсказки при закрытых ЛС", open_fallback, row=3)
         self.action("Каналы напоминаний", self.open_section(REMINDERS), row=3, emoji="🔔")
 
     async def groups(self, embed):
@@ -375,6 +398,11 @@ class SetupWizard(SafeView):
                 "Можно также включить личные напоминания участникам с выбранной ролью. "
                 "Интервалы можно изменить в карточке конкретного события."
             )
+
+            async def server_rules(i):
+                await replace_view(i, ServerReminders(self))
+
+            self.action("Общие правила сервера", server_rules, row=3, emoji="🔔")
             if current:
                 schedules = await self.bot.db.rows(
                     "SELECT * FROM group_event_reminders WHERE group_id=? ORDER BY kind",
@@ -497,6 +525,49 @@ class SetupWizard(SafeView):
         self.action("Закрыть", close, row=4)
 
 
+class ServerReminders(SafeView):
+    def __init__(self, wizard):
+        super().__init__(wizard.bot, wizard.user_id)
+        self.wizard = wizard
+
+    async def interaction_check(self, i):
+        return await self.wizard.interaction_check(i)
+
+    async def render(self):
+        from .ui import ReminderSettingsModal
+
+        self.clear_items()
+        e = discord.Embed(
+            title="Общие правила напоминаний",
+            description="Группа наследует эти интервалы, пока в ней нет собственного правила.",
+        )
+        for k in EVENT_REMINDERS:
+            saved = await self.bot.notifier.settings(k)
+            e.add_field(
+                name=REMINDER_TYPES[k], value=format_offsets(saved["offsets"]) or "Выключены"
+            )
+            b = discord.ui.Button(label=REMINDER_TYPES[k], row=0)
+
+            async def open_rule(i, k=k):
+                self.wizard.check(i)
+                rule = await self.bot.notifier.settings(k)
+                await i.response.send_modal(
+                    ReminderSettingsModal(self.bot, self.user_id, k, rule, wizard=self.wizard)
+                )
+
+            b.callback = open_rule
+            self.add_item(b)
+        back = discord.ui.Button(label="К группам", row=1)
+
+        async def go(i):
+            self.wizard.check(i)
+            await replace_view(i, self.wizard)
+
+        back.callback = go
+        self.add_item(back)
+        return e
+
+
 class WizardForm(SearchableModal):
     def __init__(self, wizard):
         super().__init__(timeout=600)
@@ -611,24 +682,272 @@ class RolesForm(WizardForm, title="Роли Julian"):
         await self.update(interaction, updates)
 
 
-class BotFeedbackChannel(WizardForm, title="Отзывы о работе Julian"):
+class PolicyForm(WizardForm, title="Сроки и санкции в днях"):
+    fields = {
+        "undo_days": ("Срок отката", 90),
+        "feedback_days": ("Приём отзывов", 90),
+        "rep_first": ("Первая санкция за неявки", 90),
+        "rep_extra": ("Продление за неявки", 30),
+        "rep_max": ("Предельный срок за неявки", 90),
+    }
+
+    @classmethod
+    async def build(cls, wizard):
+        return cls(wizard, await wizard.bot.db.one("SELECT * FROM instance WHERE id=1"))
+
+    def __init__(self, wizard, values):
+        super().__init__(wizard)
+        self.inputs = {
+            k: self.field(label, discord.ui.TextInput(default=str(values[k]), max_length=2))
+            for k, (label, _) in self.fields.items()
+        }
+
+    async def on_submit(self, i):
+        from .access import require_owner
+
+        w = self.wizard
+        w.check(i)
+        require_owner(w.bot, i)
+        try:
+            values = {k: int(str(field)) for k, field in self.inputs.items()}
+        except ValueError as exc:
+            raise UserError("Введи целое число дней.") from exc
+        for k, value in values.items():
+            label, limit = self.fields[k]
+            if not 1 <= value <= limit:
+                raise UserError(f"{label} · от 1 до {limit} дней.")
+        if values["rep_first"] > values["rep_max"]:
+            raise UserError("Первый срок превышает предельный.")
+        await self.defer_checked(i)
+        async with w.bot.db.transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE instance SET undo_days=?,feedback_days=?,rep_first=?,"
+                "rep_extra=?,rep_max=?,revision=revision+1 WHERE id=1 AND revision=?",
+                (*values.values(), self.revision),
+            )
+            if not cur.rowcount:
+                raise UserError("Настройки изменились. Открой мастер заново.")
+            await record_change(
+                conn, w.user_id, "settings", "retention.edit", "guild", i.guild_id, values
+            )
+        await w.redraw(i)
+
+
+class OwnerRoles(WizardForm, title="Служебные роли"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.mode = self.field(
+            "Действие",
+            discord.ui.Select(
+                options=[
+                    discord.SelectOption(label=label, value=v)
+                    for v, label in (
+                        ("commander", "Назначить или снять командора"),
+                        ("разрешить", "Разрешить выдачу роли"),
+                        ("запретить", "Запретить выдачу роли"),
+                    )
+                ]
+            ),
+        )
+        self.role = self.field(
+            "Роль", role_select(), "Пусто при смене командора — снять назначение."
+        )
+
+    async def on_submit(self, i):
+        from .access import require_owner
+        from .role_admin import ConfirmRole
+        from .role_guard import GuardConfirmation, state
+
+        w = self.wizard
+        w.check(i)
+        require_owner(w.bot, i)
+        role = self.role.values[0].id if self.role.values else None
+        mode = self.mode.values[0]
+        if mode == "commander":
+            current = await state(w.bot)
+            panel = GuardConfirmation(w.bot, w.user_id, mode, current["guard_epoch"], role)
+            text = "Доверить управление правами сервера" if role else "Снять назначение командора"
+        else:
+            if not role:
+                raise UserError("Выбери роль.")
+            panel = ConfirmRole(w.bot, w.user_id, role, mode, None)
+            text = f"{mode.capitalize()} выдачу роли"
+        await i.response.send_message(
+            text + (f" · <@&{role}>?" if role else "?"),
+            view=panel,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class ModerationSettings(WizardForm, title="Доступ и канал модерации"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.roles = self.field(
+            "Роли модерации",
+            discord.ui.RoleSelect(
+                min_values=0,
+                max_values=10,
+                required=False,
+                default_values=[
+                    discord.SelectDefaultValue(id=r, type=discord.SelectDefaultValueType.role)
+                    for r in json.loads(wizard.values["moderation_roles"])
+                ],
+            ),
+            "Пусто — действующая роль организатора.",
+        )
+        self.channel = self.field(
+            "Закрытый канал модерации",
+            channel_select([discord.ChannelType.text], wizard.values["moderation_channel"]),
+        )
+
+    async def on_submit(self, i):
+        from .access import organizer, staff_channel
+
+        w = self.wizard
+        w.check(i)
+        if not w.bot.config.setup_role_id and not (
+            organizer(w.bot, i) or i.guild.owner_id == i.user.id
+        ):
+            raise UserError("Защищённые настройки доступны организатору или куратору.")
+        ids = [r.id for r in self.roles.values]
+        if i.guild_id in ids or any(not i.guild.get_role(r) for r in ids):
+            raise UserError("Выбери роли сервера, кроме @everyone.")
+        ch = i.guild.get_channel(self.channel.values[0].id) if self.channel.values else None
+        if self.channel.values and (
+            not staff_channel(i.guild, ch) or not ch.permissions_for(i.guild.me).send_messages
+        ):
+            raise UserError("Выбери канал, закрытый для @everyone.")
+        await self.defer_checked(i)
+        async with w.bot.db.transaction() as conn:
+            reserved = await conn.execute_fetchall(
+                "SELECT role_id FROM managed_roles UNION SELECT role_id FROM factions "
+                "UNION SELECT restriction_role FROM settings "
+                "UNION SELECT restriction_role_id FROM instance"
+            )
+            if set(ids).intersection({w.bot.config.event_role_id, *[r[0] for r in reserved]}):
+                raise UserError("Julian не должен сам выдавать роль модерации.")
+            cur = await conn.execute(
+                "UPDATE instance SET moderation_roles=?,moderation_channel=?,revision=revision+1 "
+                "WHERE id=1 AND revision=?",
+                (json.dumps(ids), ch.id if ch else None, self.revision),
+            )
+            if not cur.rowcount:
+                raise UserError("Настройки изменились. Открой мастер заново.")
+            await record_change(
+                conn, w.user_id, "settings", "moderation.settings", "instance", 1, {}
+            )
+        from .role_guard import refresh_protection
+
+        await refresh_protection(w.bot)
+        await w.redraw(i)
+
+
+class JournalChannel(WizardForm, title="Журнал действий"):
     def __init__(self, wizard):
         super().__init__(wizard)
         self.channel = self.field(
-            "Канал для отзывов о боте",
-            channel_select(
-                [discord.ChannelType.text, discord.ChannelType.news],
-                wizard.values["bot_feedback_channel"],
+            "Закрытый текстовый канал",
+            channel_select([discord.ChannelType.text], wizard.values["journal_channel"]),
+            "Очисти поле, чтобы отключить доставку.",
+        )
+
+    async def on_submit(self, i):
+        from .access import organizer, staff_channel
+
+        w = self.wizard
+        w.check(i)
+        if not w.bot.config.setup_role_id and not (
+            organizer(w.bot, i) or i.guild.owner_id == i.user.id
+        ):
+            raise UserError("Защищённые настройки доступны организатору или куратору.")
+        ch = i.guild.get_channel(self.channel.values[0].id) if self.channel.values else None
+        if self.channel.values and (
+            not staff_channel(i.guild, ch) or not ch.permissions_for(i.guild.me).send_messages
+        ):
+            raise UserError("Выбери закрытый канал, в который Julian может писать.")
+        await self.defer_checked(i)
+        async with w.bot.db.transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE instance SET journal_channel=?,revision=revision+1 "
+                "WHERE id=1 AND revision=?",
+                (ch.id if ch else None, self.revision),
+            )
+            if not cur.rowcount:
+                raise UserError("Настройки изменились. Открой мастер заново.")
+            await record_change(
+                conn, w.user_id, "settings", "journal.channel", "guild", i.guild_id, {}
+            )
+        await w.redraw(i)
+
+
+class FallbackChannel(WizardForm, title="Подсказки при закрытых ЛС"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.channel = self.field(
+            "Канал подсказок",
+            channel_select([discord.ChannelType.text], wizard.values["denied_channel_id"]),
+        )
+
+    async def on_submit(self, i):
+        channel = selected_channel(self.channel)
+        if channel:
+            destination(i.guild, channel, actor=i.user)
+        await self.update(i, {"denied_channel_id": channel})
+
+
+class SupportForm(WizardForm, title="Переписка с поддержкой"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.channel = self.field(
+            "Закрытый форум поддержки",
+            channel_select([discord.ChannelType.forum], wizard.values["support_forum_id"]),
+            "Отдельное обсуждение для каждого участника. Очисти поле, чтобы отключить приём.",
+        )
+        self.roles = self.field(
+            "Кто может отвечать в ЛС",
+            discord.ui.RoleSelect(
+                required=False,
+                min_values=0,
+                max_values=10,
+                default_values=[
+                    discord.SelectDefaultValue(id=role, type=discord.SelectDefaultValueType.role)
+                    for role in json.loads(wizard.values["support_roles"])
+                ],
             ),
-            "Сюда придут сообщения из /отзыв лс. Очисти выбор, чтобы отключить приём.",
+            "Эти роли должны иметь доступ к форуму. Префикс // оставляет заметку внутри форума.",
         )
 
     async def on_submit(self, interaction):
-        self.wizard.check(interaction)
+        from .access import organizer
+        from .modmail import support_forum
+
+        w = self.wizard
+        w.check(interaction)
+        guild = interaction.guild
+        if not w.bot.config.setup_role_id and not (
+            organizer(w.bot, interaction) or guild.owner_id == interaction.user.id
+        ):
+            raise UserError("Настройка поддержки доступна организатору или куратору.")
         channel_id = selected_channel(self.channel)
-        if channel_id is not None:
-            destination(interaction.guild, channel_id, actor=interaction.user)
-        await self.update(interaction, {"bot_feedback_channel": channel_id})
+        roles = [role.id for role in self.roles.values]
+        if guild.id in roles or any(guild.get_role(role_id) is None for role_id in roles):
+            raise UserError("Выбери роли сервера, кроме @everyone.")
+        if channel_id:
+            if not w.bot.config.modmail_enabled:
+                raise UserError(
+                    "Включи Message Content Intent и MODMAIL_ENABLED=1, перезапусти Julian."
+                )
+            if not roles:
+                raise UserError("Выбери хотя бы одну роль поддержки.")
+            if not support_forum(guild, channel_id):
+                raise UserError(
+                    "Выбери закрытый форум без обязательных тегов. Julian нужны права "
+                    "читать историю, отправлять сообщения и вложения, управлять обсуждениями."
+                )
+        await self.update(
+            interaction, {"support_forum_id": channel_id, "support_roles": json.dumps(roles)}
+        )
 
 
 class VoiceForm(WizardForm, title="Голосовой канал событий"):

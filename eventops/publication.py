@@ -102,10 +102,7 @@ async def link_receipt(db, request):
             bare = await fetch_one(
                 conn,
                 "SELECT 1 FROM events e WHERE id=? AND archived=0 AND owner_id IS NULL "
-                "AND EXISTS(SELECT 1 FROM audit WHERE event_id=e.id AND action='discord.import' "
-                "AND json_extract(detail,'$.id')=?) "
-                "AND NOT EXISTS(SELECT 1 FROM audit WHERE event_id=e.id AND "
-                "(actor_id IS NOT NULL OR action NOT IN ('discord.import','discord.update'))) "
+                "AND native_pristine=1 AND discord_id=? "
                 "AND NOT EXISTS(SELECT 1 FROM tasks WHERE event_id=e.id) "
                 "AND NOT EXISTS(SELECT 1 FROM event_closures WHERE event_id=e.id) "
                 "AND NOT EXISTS(SELECT 1 FROM event_announcements WHERE event_id=e.id)",

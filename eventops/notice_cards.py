@@ -11,7 +11,7 @@ def date(value):
 
 
 def task_notice(task, *, show_context, assigner=None):
-    code = task_code(task) if task["side"] == "ADM" else f"Задача #{task['id']}"
+    code = task_code(task, task["side"])
     embed = discord.Embed(
         title=f"{code} · {task['title']}"[:256],
         description=escaped(task["description"]) or None,
@@ -32,13 +32,15 @@ def task_notice(task, *, show_context, assigner=None):
                 value=f"#{task['depends_on']} · {escaped(task['dependency_title'] or '')}",
                 inline=False,
             )
+    if show_context:
+        embed.set_footer(text=f"/с задача открыть задача:{task['id']}")
     return embed
 
 
 def meeting_notice(event):
     lead = event["lead_id"] or event["creator_id"] or event["owner_id"]
     embed = discord.Embed(
-        title=f"Мит #{event['id']} · {event['title']}"[:256],
+        title=f"Мит {task_code(event)} · {event['title']}"[:256],
         description=escaped(event["description"]) or None,
         color=0xA878FF,
     )

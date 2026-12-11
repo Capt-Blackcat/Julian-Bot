@@ -55,6 +55,9 @@ EVENT_SIDE = (
 
 EVENT_FIELDS = f"""
 e.*, {EVENT_SIDE} AS side,
+(SELECT min(group_id) FROM event_groups WHERE event_id=e.id) AS group_no,
+(SELECT g.name FROM event_groups eg JOIN groups g ON g.id=eg.group_id
+ WHERE eg.event_id=e.id ORDER BY eg.group_id LIMIT 1) AS group_name,
 (SELECT group_concat(user_id) FROM event_assignees WHERE event_id=e.id) AS assignees,
 (SELECT json_group_array(name) FROM (
  SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
@@ -243,7 +246,7 @@ async def audit(conn, event_id, actor, action, detail, *, task_id=None):
     await record_change(
         conn, actor, category, action, "task" if task_id else "event", task_id or event_id, detail
     )
-    return cursor.lastrowid
+    return cursor.lastrowid if action in ("note", "task.block") else uuid4().hex
 
 
 async def fetch_one(conn, sql, args):
@@ -1326,10 +1329,10 @@ class Planner:
                 conn, "SELECT * FROM audit WHERE id=? AND action='note'", (note_id,)
             )
             if not note:
-                raise UserError("Заметка не найдена. Её номер указан в журнале.")
+                raise UserError("Заметка не найдена. Номер указан в карточке.")
             state = json.loads(note["detail"]).get("publication")
             if state != "local":
-                raise UserError("Удалить можно только заметку с пометкой «Только в журнале».")
+                raise UserError("Удалить можно только заметку с пометкой «В карточке».")
             await audit(
                 conn,
                 note["event_id"],

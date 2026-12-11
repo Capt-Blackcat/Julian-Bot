@@ -53,6 +53,7 @@ def select_fields(snapshot, layout):
         key, limit = SECTIONS[section]
         result["layout"].append(key)
         if key == "reputation":
+            result["public_violations"] = snapshot.get("public_violations", "")
             continue
         if key == "counts":
             result[key] = dict(list((k, v) for k, v in snapshot[key].items() if v)[:limit])

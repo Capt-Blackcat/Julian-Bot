@@ -288,7 +288,9 @@ async def test_partial_subscriber_read_never_replaces_snapshot(db):
     event.fail = True
     assert not await sync.reconcile()
     assert member.role_ids == {2}
-    assert await db.rows("SELECT * FROM interests") == [{"event_id": 100, "user_id": 42}]
+    assert await db.rows("SELECT event_id,user_id FROM interests") == [
+        {"event_id": 100, "user_id": 42}
+    ]
 
 
 async def test_failed_member_enumeration_preserves_snapshot(db):
@@ -450,9 +452,9 @@ async def test_publication_claim_survives_concurrent_import_and_confirmation(db)
         assert await db.rows("SELECT event_id,channel_id,role_id FROM event_announcements") == [
             {"event_id": eid, "channel_id": 11, "role_id": None}
         ]
-        assert await db.rows("SELECT event_id FROM audit WHERE action='event.announce'") == [
-            {"event_id": eid}
-        ]
+        assert await db.rows(
+            "SELECT object_id AS event_id FROM journal_outbox WHERE operation='event.announce'"
+        ) == [{"event_id": eid}]
         guild.create_scheduled_event.assert_awaited_once()
     finally:
         await peer_db.close()
@@ -703,7 +705,9 @@ async def test_edit_linked_event_preserves_id_and_uses_current_discord_fields(db
     assert event["discord_id"] == 500 and event["title"] == native.name
     assert event["description"] == "Свежее" and json.loads(event["group_names"]) == ["Ивент"]
     assert len(await sync.bot.planner.tasks(event_id)) == 1
-    audit = await db.one("SELECT * FROM audit ORDER BY id DESC LIMIT 1")
+    audit = await db.one(
+        "SELECT * FROM changes WHERE operation='event.edit' ORDER BY id DESC LIMIT 1"
+    )
     assert audit["actor_id"] == 42
     assert json.loads(audit["detail"])["description"] == {"was": "Старое", "now": "Свежее"}
 
@@ -740,7 +744,7 @@ async def test_missing_native_event_offline_preserves_archive_and_history(db):
     row = await db.one("SELECT * FROM events WHERE discord_id=100")
     assert row["state"] == "done"
     assert not member.role_ids
-    assert await db.rows("SELECT * FROM audit WHERE action='discord.unavailable'")
+    assert await db.rows("SELECT * FROM journal_outbox WHERE operation='discord.unavailable'")
 
 
 async def test_cancel_published_event_stops_upcoming_notifications_and_preserves_card(db):
@@ -761,7 +765,7 @@ async def test_cancel_published_event_stops_upcoming_notifications_and_preserves
     assert row["state"] == "canceled" and row["discord_id"] == 500
     assert (await db.one("SELECT status FROM role_events WHERE id=500"))["status"] == "canceled"
     assert not await db.rows("SELECT * FROM interests WHERE event_id=500")
-    entry = await db.one("SELECT actor_id FROM audit WHERE action='event.cancel'")
+    entry = await db.one("SELECT actor_id FROM journal_outbox WHERE operation='event.cancel'")
     assert entry["actor_id"] == 42
 
 
@@ -783,3 +787,20 @@ async def test_auto_start_once_and_skip_stale_or_cancelled_events(db):
     cancelled.edit.assert_not_awaited()
     ledger = await db.rows("SELECT native_id,outcome FROM native_starts ORDER BY native_id")
     assert [row["outcome"] for row in ledger] == ["started", "late", "canceled"]
+
+
+async def test_subscription_age_survives_reconcile_but_resubscription_starts_new_window(db):
+    event = NativeEvent(700, [42])
+    guild = Guild([event])
+    guild.member(42)
+    await sync_for(db, guild).reconcile()
+    await db.write("UPDATE interests SET joined_at=123 WHERE event_id=700")
+    restarted = sync_for(db, guild)
+    await restarted.reconcile()
+    assert (await db.one("SELECT joined_at FROM interests"))["joined_at"] == 123
+    await restarted.delta(event, 42, False)
+    await restarted.delta(event, 42, True)
+    stamp = (await db.one("SELECT joined_at FROM interests"))["joined_at"]
+    assert stamp > 123
+    await restarted.delta(event, 42, True)
+    assert (await db.one("SELECT joined_at FROM interests"))["joined_at"] == stamp

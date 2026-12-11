@@ -19,7 +19,6 @@ from .reminder_intervals import format_offsets
 from .select_search import SearchableSelect
 from .settings import install_setup
 from .ui import (
-    AuditView,
     EventsView,
     GroupsView,
     PublishConfirmation,
@@ -76,15 +75,9 @@ def install_commands(bot):
         await privileged(bot, interaction)
         await send_month(bot, interaction)
 
-    @event.command(name="список", description="Список событий")
-    async def event_list(interaction: discord.Interaction):
+    async def event_list(interaction: discord.Interaction, поиск: str | None = None):
         await privileged(bot, interaction)
-        await send_event_list(bot, interaction)
-
-    @event.command(name="найти", description="Поиск по названию")
-    async def event_search(interaction: discord.Interaction, название: str):
-        await privileged(bot, interaction)
-        await send_event_list(bot, interaction, название.strip())
+        await send_event_list(bot, interaction, поиск or "")
 
     @group.command(name="показать", description="Карточка или список групп")
     async def show_group(interaction: discord.Interaction, группа: str | None = None):
@@ -139,7 +132,6 @@ def install_commands(bot):
         )
         await saved(interaction, f"Событие #{событие} перенесено в **{escaped(target['name'])}**.")
 
-    @task.command(name="список", description="Список задач")
     async def personal_tasks(
         interaction: discord.Interaction, участник: discord.Member | None = None
     ):
@@ -148,10 +140,52 @@ def install_commands(bot):
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @task.command(name="открыть", description="Карточка задачи")
-    async def open_task(interaction: discord.Interaction, задача: int):
+    async def open_task(interaction: discord.Interaction, задача: str):
         await privileged(bot, interaction)
-        view = TaskSettings(bot, interaction.user.id, задача)
+        from .domain import task_code
+
+        query = str(задача).strip()
+        number = event_number(query)
+        if number is None:
+            rows = await bot.planner.assigned_tasks()
+            matches = [
+                r
+                for r in rows
+                if query.casefold() in (r["title"].casefold(), task_code(r, r["side"]).casefold())
+            ]
+            if len(matches) != 1:
+                raise UserError("Выбери задачу из подсказок по номеру, названию или коду.")
+            number = matches[0]["id"]
+        view = TaskSettings(bot, interaction.user.id, number)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @open_task.autocomplete("задача")
+    async def suggest_task(interaction: discord.Interaction, current: str):
+        from .domain import task_code
+
+        if not organizer(bot, interaction):
+            return []
+        query = current.strip().casefold()
+        number = event_number(query)
+        if number is not None:
+            row = await bot.planner.task(number)
+            if row:
+                return [
+                    app_commands.Choice(
+                        name=f"{task_code(row, row['side'])} · {row['title']}"[:100],
+                        value=str(number),
+                    )
+                ]
+        matches = []
+        for row in await bot.planner.assigned_tasks():
+            code = task_code(row, row["side"])
+            if query in f"{code} {row['title']}".casefold() or event_number(query) == row["id"]:
+                matches.append(
+                    app_commands.Choice(name=f"{code} · {row['title']}"[:100], value=str(row["id"]))
+                )
+                if len(matches) == 25:
+                    break
+        return matches
 
     @event.command(name="добавить", description="Создать событие")
     @app_commands.describe(
@@ -353,8 +387,12 @@ def install_commands(bot):
             if not organizer(bot, interaction):
                 return []
             rows = await matching_events(bot, current, kind=kind)
+            from .domain import task_code
+
             return [
-                app_commands.Choice(name=f"#{r['id']} · {r['title']}"[:100], value=f"#{r['id']}")
+                app_commands.Choice(
+                    name=f"{task_code(r, r['side'])} · {r['title']}"[:100], value=f"#{r['id']}"
+                )
                 for r in rows[:25]
             ]
 
@@ -407,17 +445,6 @@ def install_commands(bot):
         await bot.planner.remove_task(задача, interaction.user.id)
         await saved(interaction, f"Задача #{задача} в архиве.")
 
-    @app_commands.rename(событие="карточка")
-    @app_commands.describe(событие="Номер проекта, мита или события", задача="Номер задачи")
-    async def show_log(interaction: discord.Interaction, событие: int, задача: int | None = None):
-        await privileged(bot, interaction)
-        if задача is not None and not await bot.db.one(
-            "SELECT id FROM tasks WHERE id=? AND event_id=?", (задача, событие)
-        ):
-            raise UserError("Не нашёл эту задачу в указанном событии.")
-        view = AuditView(bot, interaction.user.id, событие, task_id=задача)
-        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
-
     @remind.command(name="настроить", description="Настроить доставку")
     @app_commands.choices(тип=reminder_choices)
     async def configure_reminders(interaction: discord.Interaction, тип: str):
@@ -431,7 +458,7 @@ def install_commands(bot):
     @app_commands.choices(тип=[choice for choice in reminder_choices if choice.value != "discord"])
     async def disable_reminders(interaction: discord.Interaction, тип: str):
         await privileged(bot, interaction)
-        await bot.notifier.disable(тип)
+        await bot.notifier.disable(тип, actor=interaction.user.id)
         await saved(interaction, "Напоминания этого типа отключены.")
 
     @remind.command(name="показать", description="Правила доставки")
@@ -542,9 +569,10 @@ def install_commands(bot):
     for command_group in (event, task, service, group, remind):
         org.add_command(command_group)
 
-    org.command(name="события", description="Список событий")(event_list.callback)
+    catalog_events = org.command(name="события", description="Список событий")(event_list)
+    catalog_events.autocomplete("поиск")(entry_suggestions("event"))
     org.command(name="группы", description="Группы событий")(show_group.callback)
-    org.command(name="задачи", description="Список задач")(personal_tasks.callback)
+    org.command(name="задачи", description="Список задач")(personal_tasks)
 
     @org.command(name="миты", description="Миты ADM")
     async def meets(interaction: discord.Interaction, поиск: str | None = None):
@@ -570,8 +598,6 @@ def install_commands(bot):
         view = DeliveryQueue(bot, interaction.user.id)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
-    service.command(name="журнал", description="История записи")(show_log)
-
     @org.command(name="помощь", description="Справка Julian")
     async def org_help(interaction: discord.Interaction):
         require_organizer(bot, interaction)
@@ -595,10 +621,11 @@ def install_commands(bot):
         from .workspace import MyWorkspace
 
         await interaction.response.defer(ephemeral=True)
-        view = (
-            MyWorkspace(bot, interaction.user.id, admin=True)
-            if admin
-            else MemberCabinet(bot, interaction.user.id)
+        view = MyWorkspace(
+            bot,
+            interaction.user.id,
+            admin=admin,
+            return_to=None if admin else MemberCabinet(bot, interaction.user.id),
         )
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
@@ -634,6 +661,13 @@ def install_commands(bot):
             raise app_commands.CheckFailure("Нужна роль организатора.")
         return True
 
+    async def check_player(interaction):
+        from .moderation import can_manage
+
+        if organizer(bot, interaction) or await can_manage(bot, interaction):
+            return True
+        raise app_commands.CheckFailure("Нужна роль организатора или модерации.")
+
     async def check_setup(interaction):
         try:
             require_setup(bot, interaction)
@@ -644,7 +678,7 @@ def install_commands(bot):
     for command in org.walk_commands():
         if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
-                0, check_setup if command is org.get_command("джул") else check_org
+                0, {"джул": check_setup, "игрок": check_player}.get(command.name, check_org)
             )
     bot.tree.add_command(org)
     from .command_hints import describe_options

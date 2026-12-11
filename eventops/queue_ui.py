@@ -36,6 +36,9 @@ async def queue_rows(db, statuses, page):
             SELECT 'Сообщение' AS source,id,kind AS target_type,target,status,
                    retry_at,created AS ordered,operation AS ticket FROM deliveries
             UNION ALL
+            SELECT 'Журнал Discord',id,'channel',channel_id,status,retry_at,created,NULL
+            FROM journal_outbox
+            UNION ALL
             SELECT 'Сообщество',id,NULL,NULL,status,retry_at,0,NULL FROM jobs
             UNION ALL
             SELECT 'Назначение задачи',id,'dm',user_id,status,0,0,NULL FROM task_assignment_dm

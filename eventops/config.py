@@ -19,6 +19,7 @@ class Config:
     reconcile_seconds: int = 600
     voice_channel_id: int | None = None
     setup_role_id: int | None = None
+    modmail_enabled: bool = False
 
     @classmethod
     def from_env(cls):
@@ -48,4 +49,5 @@ class Config:
             timezone(os.getenv("TIMEZONE", "UTC")),
             Path(os.getenv("DATABASE_PATH", "data/julian-iii.sqlite3")),
             seconds,
+            modmail_enabled=os.getenv("MODMAIL_ENABLED", "0") == "1",
         )

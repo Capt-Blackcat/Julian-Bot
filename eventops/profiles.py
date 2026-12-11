@@ -134,11 +134,8 @@ WITH activity(event_id,kind) AS (
     UNION SELECT event_id,'type:' || type_id FROM contribution_grants WHERE user_id=:user
     UNION SELECT a.event_id,'organizer' FROM event_assignees a JOIN events linked
         ON linked.id=a.event_id LEFT JOIN event_closures c ON c.event_id=a.event_id
-    WHERE a.user_id=:user AND (linked.discord_id IS NULL OR c.closed_at IS NOT NULL OR EXISTS (
-        SELECT 1 FROM audit log WHERE log.event_id=a.event_id
-        AND log.action IN ('discord.import','discord.update')
-        AND json_extract(log.detail,'$.status')='completed'
-    ))
+    WHERE a.user_id=:user AND (linked.discord_id IS NULL
+        OR c.closed_at IS NOT NULL OR linked.native_completed)
 ), entries AS (
     SELECT a.event_id,a.kind FROM activity a
     WHERE EXISTS (
@@ -167,6 +164,8 @@ class Profiles:
         self.db, self.attendance, self.timezone = db, attendance, timezone
 
     async def snapshot(self, user_id):
+        from .moderation import public_history
+
         activities = await self.db.rows(STAT_EVENTS, {"user": user_id})
         preference = await self.db.one(
             "SELECT group_ids FROM preferences WHERE user_id=?", (user_id,)
@@ -206,8 +205,8 @@ class Profiles:
             "WHERE g.user_id=? UNION ALL "
             "SELECT -e.id,e.title,'🎟️',p.happened_at FROM attendance p "
             "JOIN events e ON e.id=p.event_id WHERE p.user_id=? AND p.status='present' "
-            "AND e.archived=0 AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
-            "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM' AND gr.archived=0) "
+            "AND EXISTS (SELECT 1 FROM event_groups m JOIN groups gr "
+            "ON gr.id=m.group_id WHERE m.event_id=e.id AND gr.side='MEM') "
             "ORDER BY granted_at DESC,id DESC",
             (user_id, user_id),
         )
@@ -219,6 +218,7 @@ class Profiles:
         return {
             "user_id": user_id,
             "reputation": await self.attendance.reputation(user_id),
+            "public_violations": (await public_history(self.db, user_id))[:960],
             "counts": counts,
             "labels": labels,
             "events": list(events.values()),
@@ -371,15 +371,25 @@ class Profiles:
             if event["state"] != "done" or not grouped:
                 raise UserError("Нужно завершённое событие в группе.")
             if present:
-                await conn.execute(
+                cur = await conn.execute(
                     "INSERT OR IGNORE INTO event_credits(event_id,user_id,kind,actor_id) "
                     "VALUES(?,?,?,?)",
                     (event_id, user_id, kind, actor),
                 )
             else:
-                await conn.execute(
+                cur = await conn.execute(
                     "DELETE FROM event_credits WHERE event_id=? AND user_id=? AND kind=?",
                     (event_id, user_id, kind),
+                )
+            if cur.rowcount:
+                await record_change(
+                    conn,
+                    actor,
+                    "assign",
+                    "contribution.credit",
+                    "event",
+                    event_id,
+                    {"kind": kind, "present": present},
                 )
 
     async def set_contribution_type(

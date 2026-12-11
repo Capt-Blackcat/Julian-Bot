@@ -288,14 +288,18 @@ async def apply_restore(db, action_id, actor, reason):
 async def prune_audit(db):
     async with db.transaction() as conn:
         await conn.execute(
-            "UPDATE changes SET detail='{}' WHERE id IN (SELECT c.id FROM changes c "
-            "JOIN instance i ON i.guild_id=c.guild_id "
-            "WHERE c.created<unixepoch()-86400*i.undo_days AND c.detail!='{}' LIMIT 200)"
+            "UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',"
+            "correlation='' WHERE id IN (SELECT c.id FROM changes c JOIN instance i "
+            "ON i.guild_id=c.guild_id WHERE c.operation!='revision' AND "
+            "c.created<=unixepoch()-86400*i.undo_days LIMIT 200)"
         )
         await conn.execute(
-            "DELETE FROM changes WHERE id IN (SELECT c.id FROM changes c "
-            "JOIN instance i ON i.guild_id=c.guild_id "
-            "WHERE c.created<unixepoch()-86400*i.audit_days LIMIT 200)"
+            "DELETE FROM changes WHERE operation='revision' AND EXISTS "
+            "(SELECT 1 FROM changes newer WHERE newer.object_type=changes.object_type "
+            "AND newer.object_id=changes.object_id AND newer.id>changes.id)"
+        )
+        await conn.execute(
+            "DELETE FROM journal_outbox WHERE status='uncertain' AND created<unixepoch()-86400*30"
         )
         await conn.execute("DELETE FROM undone WHERE original_id NOT IN (SELECT id FROM changes)")
         await conn.execute(

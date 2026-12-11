@@ -162,9 +162,9 @@ async def test_upgrade_preserves_adm_meeting_tasks(tmp_path, monkeypatch):
 
     db = Database(tmp_path / "upgrade.db")
     with monkeypatch.context() as patch:
-        patch.delitem(MIGRATIONS, 40208)
-        patch.delitem(MIGRATIONS, 40206)
-        patch.delitem(MIGRATIONS, 40205)
+        for version in list(MIGRATIONS):
+            if version >= 40205:
+                patch.delitem(MIGRATIONS, version)
         await db.open()
         planner = Planner(db)
         await planner.add_group("Команда", "ADM", actor=42)

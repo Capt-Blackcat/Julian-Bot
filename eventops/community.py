@@ -199,8 +199,9 @@ class Community:
                 ),
             )
             await conn.execute(
-                "UPDATE instance SET restriction_role_id=?,revision=revision+1 WHERE id=1",
-                (role_id,),
+                "UPDATE instance SET restriction_role_id=?,denied_channel_id=?, "
+                "revision=revision+1 WHERE id=1",
+                (role_id, denied.id if denied else None),
             )
         await self.db.write(
             "UPDATE jobs SET retry_at=0,attempts=0,status='queued' "
@@ -256,7 +257,7 @@ class Community:
                         "UPDATE reputation SET applied_role=? WHERE user_id=?",
                         (wanted, member.id),
                     )
-                    await member.add_roles(role, reason="Julian: ограничение за неявки")
+                    await member.add_roles(role, reason="Julian: ограничение участия")
                 elif assigned != wanted:
                     await self.db.write(
                         "UPDATE reputation SET applied_role=? WHERE user_id=?",
@@ -395,6 +396,9 @@ class Community:
         if not guild or guild.unavailable:
             return
         now = int(time.time())
+        from .moderation import expire
+
+        await expire(self.db, now)
         if await self.attendance.refresh_expired(now):
             self.bot.roles.requested = True
         await self.sync_restriction_roles(guild, now)
@@ -449,6 +453,10 @@ class Community:
     async def deliver(self, guild, job):
         kind, subject = job["kind"], job["subject_id"]
         data = json.loads(job["data"])
+        if kind in ("moderation_dm", "moderation_log", "moderation_legacy"):
+            from .moderation import deliver
+
+            return await deliver(self.bot, guild, job, data)
         if kind == "review_setup":
             return await self.open_discussion(guild, subject)
         if kind in ("review_log", "review_post"):
@@ -721,7 +729,9 @@ class Community:
                 )
 
     async def denied_fallback(self, guild, member):
-        settings = await self.settings()
+        settings = await self.db.one(
+            "SELECT denied_channel_id AS denied_channel FROM instance WHERE id=1"
+        )
         if not settings or not settings["denied_channel"]:
             return
         channel = guild.get_channel(settings["denied_channel"])
@@ -852,7 +862,10 @@ class Community:
                     current, await self.bot.notifier.subscription_offsets(subject, member=member)
                 )
             else:
+                offsets = await self.bot.notifier.subscription_offsets(subject, member=member)
                 blurb = "Твоя запись учтена.\n" + reputation_text(current)
+                if offsets:
+                    blurb += "\nНапоминания · " + reminder_timing(offsets)
             muted = await self.bot.notifier.event_muted((event or {}).get("id"), subject, member.id)
             action = (
                 ("unmute_event", "Включить напоминания")

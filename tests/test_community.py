@@ -261,13 +261,11 @@ async def test_feedback_uses_five_controls_and_buttons_survive_restarts(communit
     form = FeedbackForm(
         bot, eid, 43, criteria=["Общая", "Техника", "Сюжет", "Маппинг", "Организация"]
     )
-    from eventops.select_search import SEARCH
 
     fields = form.to_dict()["components"]
     assert len(fields) == 5
     assert all(
-        [o["value"] for o in field["component"]["options"]] == [*list("12345"), SEARCH]
-        for field in fields
+        [o["value"] for o in field["component"]["options"]] == list("12345") for field in fields
     )
     entry = entry_view(eid, ("feedback", "Отзыв"))
     custom_id = entry.to_components()[0]["components"][0]["custom_id"]
@@ -324,6 +322,61 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     await profiles.correct_stat(eid, member.id, "player", owner.id, False, "Дубль отчёта")
     assert (await profiles.snapshot(member.id))["counts"]["player"] == 0
     assert (await bot.community.attendance.reputation(member.id))["score"] == 1
+
+
+async def test_archiving_group_and_event_preserves_attendance_achievement(community_env, eid):
+    bot, _, owner, member, *_ = community_env
+    (original_group,) = await bot.planner.event_group_ids(eid)
+    extra_group = await bot.planner.add_group("Архивный турнир", "MEM", actor=owner.id)
+    await bot.planner.change_event_groups(eid, owner.id, add=(extra_group["id"],))
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.community.attendance.close(eid, None, owner.id, set(), set(), {member.id})
+    await bot.planner.delete_group(original_group, actor=owner.id)
+    intermediate = await bot.community.profiles.snapshot(member.id)
+    assert [a["id"] for a in intermediate["achievements"]] == [-eid]
+    await bot.planner.archive_event(eid, owner.id)
+    final = await bot.community.profiles.snapshot(member.id)
+    assert not final["events"]
+    assert final["achievements"] == intermediate["achievements"]
+
+
+async def test_support_settings_reject_public_forum_and_save_roles(community_env):
+    from eventops.config import Config
+    from eventops.setup_wizard import CHANNELS, SetupWizard, SupportForm
+
+    bot, guild, owner, _, _, _, forum, *_ = community_env
+    bot.config = Config("fake", guild.id, 0, 0, ZoneInfo("UTC"), bot.db.path, modmail_enabled=True)
+    role = discord.Object(id=30)
+    guild.get_role = {role.id: role}.get
+    wizard = SetupWizard(bot, owner.id)
+    wizard.step = CHANNELS
+    await wizard.render()
+    modal = SupportForm(wizard)
+    click = SimpleNamespace(
+        user=owner,
+        guild=guild,
+        guild_id=guild.id,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    forum.permissions_for.return_value = discord.Permissions.all()
+    with (
+        patch.object(
+            discord.ui.ChannelSelect, "values", new_callable=PropertyMock, return_value=[forum]
+        ),
+        patch.object(
+            discord.ui.RoleSelect, "values", new_callable=PropertyMock, return_value=[role]
+        ),
+    ):
+        with pytest.raises(UserError, match="закрытый форум"):
+            await modal.on_submit(click)
+        forum.permissions_for.side_effect = lambda who: (
+            discord.Permissions.none() if who == guild.default_role else discord.Permissions.all()
+        )
+        await modal.on_submit(click)
+    saved = await bot.db.one("SELECT support_forum_id,support_roles FROM instance")
+    assert saved == {"support_forum_id": forum.id, "support_roles": "[30]"}
+    assert role.id in bot.protected_role_ids
 
 
 async def test_profile_share_requires_owner_and_uses_original_channel(community_env):
@@ -384,7 +437,7 @@ async def test_expired_restriction_is_not_consumed_by_profile_view(db):
     assert await attendance.refresh_expired(int(time.time()))
     assert not await attendance.refresh_expired(int(time.time()))
     messages = await db.rows("SELECT key FROM jobs WHERE kind='reputation_dm' ORDER BY id")
-    assert [row["key"].split(":")[0] for row in messages] == ["rep-reset", "rep-expired"]
+    assert not messages
 
 
 async def test_restriction_marker_is_removed_after_expiry(community_env):
@@ -430,7 +483,7 @@ async def test_interest_dm_reports_actual_event_reminders(community_env):
         {"id": 810, "title": "Вечер", "starts": start, "ends": start + 300, "status": "scheduled"}
     )
     await bot.db.write("INSERT INTO role_events VALUES(810,'scheduled',?)", (start + 300,))
-    await bot.db.write("INSERT INTO interests VALUES(810,?)", (member.id,))
+    await bot.db.write("INSERT INTO interests(event_id,user_id) VALUES(810,?)", (member.id,))
     await bot.planner.set_event_reminders(event_id, owner.id, [45, 2880])
     member.roles = [SimpleNamespace(id=bot.config.event_role_id)]
     job = {"kind": "interest_dm", "subject_id": 810}
@@ -501,7 +554,7 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
     member.send.assert_awaited_once()
     assert member.send.await_args.args[0].splitlines() == [
         "Встречаемся в холле @everyone",
-        "-# О работе Julian — /отзыв лс",
+        "-# Поддержка — напиши мне в ЛС",
     ]
     assert not member.send.await_args.kwargs["allowed_mentions"].everyone
     other.send.assert_not_awaited()
@@ -652,7 +705,7 @@ async def test_batch_achievement_privacy_and_holders(community_env):
     rendered = first.send.await_args.kwargs
     assert "Следопыт" in rendered["embed"].description
     assert (
-        f"<@{admin.id}>" not in rendered["embed"].description and "/отзыв лс" in rendered["content"]
+        f"<@{admin.id}>" not in rendered["embed"].description and "Поддержка" in rendered["content"]
     )
     snapshot = await service.snapshot(first.id)
     assert "actor_id" not in snapshot["achievements"][0]
@@ -675,54 +728,6 @@ async def test_batch_achievement_privacy_and_holders(community_env):
             (second.id,),
         )
     )["n"] == 1
-
-
-async def test_dm_bot_feedback_requires_membership_and_configured_destination(community_env):
-    from eventops.bot_feedback import feedback_command
-    from eventops.config import Config
-    from eventops.setup_wizard import BotFeedbackChannel, SetupWizard
-
-    bot, guild, owner, member, _, _, _, _, channel = community_env
-    command = feedback_command(bot).get_command("лс")
-    dm = SimpleNamespace(
-        id=123, user=member, guild_id=None, response=AsyncMock(), edit_original_response=AsyncMock()
-    )
-    with pytest.raises(UserError, match="не настроен"):
-        await command.callback(dm, "Спасибо")
-    wizard = SetupWizard(bot, owner.id)
-    wizard.step = 2
-    await wizard.render()
-    form = BotFeedbackChannel(wizard)
-    assert "Канал для отзывов о боте" in str(form.to_dict())
-    bot.config = Config("fake", guild.id, 0, 0, ZoneInfo("UTC"), bot.db.path)
-    click = SimpleNamespace(
-        user=owner,
-        guild=guild,
-        guild_id=guild.id,
-        response=AsyncMock(),
-        edit_original_response=AsyncMock(),
-    )
-    with patch.object(
-        discord.ui.ChannelSelect, "values", new_callable=PropertyMock, return_value=[channel]
-    ):
-        await form.on_submit(click)
-    assert (await bot.db.one("SELECT bot_feedback_channel FROM instance"))[
-        "bot_feedback_channel"
-    ] == channel.id
-    await command.callback(dm, "Удобно @everyone")
-    assert "@everyone" in channel.send.await_args.args[0]
-    assert not channel.send.await_args.kwargs["allowed_mentions"].everyone
-    assert "/отзыв лс" in dm.edit_original_response.await_args.kwargs["content"]
-    dm.guild_id = guild.id
-    with pytest.raises(UserError, match="личные сообщения"):
-        await command.callback(dm, "В канале")
-    dm.guild_id = None
-    guild.fetch_member = AsyncMock(
-        side_effect=discord.NotFound(Mock(status=404, reason="gone"), "gone")
-    )
-    with pytest.raises(UserError, match="участникам"):
-        await command.callback(dm, "Ушёл")
-    channel.send.assert_awaited_once()
 
 
 async def test_debug_roll_call_and_private_review_without_event(community_env):
@@ -819,9 +824,9 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     with pytest.raises(UserError, match="уже"):
         await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
     assert not await bot.db.rows("SELECT id FROM events")
-    assert len(await bot.db.rows("SELECT 1 FROM jobs WHERE kind='reputation_dm'")) == 1
+    assert not await bot.db.rows("SELECT 1 FROM jobs WHERE kind='reputation_dm'")
     await bot.community.process()
-    assert "+3" in member.send.await_args.kwargs["embed"].description
+    member.send.assert_not_awaited()
     eid = await bot.planner.create_event(
         "Проверка", None, None, "Ивент", None, actor.id, description="Описание"
     )
@@ -834,7 +839,10 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 3
     result = await attendance.adjust_balance(uid, actor.id, -3, "Вычет", 335)
     assert result.score == 0 and result.blocked_until
-    assert len(await bot.db.rows("SELECT 1 FROM changes WHERE operation='reputation.balance'")) == 3
+    assert (
+        len(await bot.db.rows("SELECT 1 FROM journal_outbox WHERE operation='reputation.balance'"))
+        == 3
+    )
 
 
 async def test_balance_modal_rechecks_staff_and_target(community_env):

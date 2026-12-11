@@ -370,9 +370,7 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
             panel,
         )
         self.delta = discord.ui.TextInput(placeholder="Например, +2 или −1", max_length=5)
-        self.reason = discord.ui.TextInput(
-            placeholder="Участник увидит причину в ЛС", max_length=240
-        )
+        self.reason = discord.ui.TextInput(placeholder="За что меняется баланс?", max_length=240)
         self.add_item(
             discord.ui.Label(
                 text="Сколько прибавить или вычесть?",
@@ -386,6 +384,9 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
         if interaction.guild_id != self.bot.config.guild_id or interaction.user.id != self.actor:
             raise UserError("Открой свою форму на сервере.")
         await require_staff(self.bot, interaction)
+        from .moderation_ui import require_mod
+
+        await require_mod(self.bot, interaction)
         value = str(self.delta).strip().replace("−", "-")
         if not re.fullmatch(r"[+-]?[0-9]{1,4}", value):
             raise UserError("Укажи целое число, например +2 или −1.")
@@ -439,6 +440,9 @@ class ReputationEdit(Form):
                 self.event_id, self.user_id, actor, self.change.values[0], str(self.reason)
             )
         else:
+            from .moderation_ui import require_mod
+
+            await require_mod(self.panel.bot, interaction)
             value = str(self.change).strip()
             if not re.fullmatch(r"[0-9]{1,2}", value):
                 raise UserError("Укажи целое число от 0 до 90.")
@@ -583,6 +587,12 @@ def profile_embed(snapshot):
             embed.add_field(
                 name="Репутация", value=reputation_text(snapshot["reputation"]), inline=False
             )
+            if snapshot.get("public_violations"):
+                embed.add_field(
+                    name="Публичные нарушения",
+                    value=snapshot["public_violations"][:960],
+                    inline=False,
+                )
         elif section == "counts":
             stats = [
                 f"{escaped(labels.get(key, key))} · {value}"
@@ -1054,7 +1064,10 @@ async def card_snapshot(community, card_id):
     if not row:
         raise UserError("Эта карточка уже недоступна.")
     snapshot = json.loads(row["snapshot"])
+    from .moderation import public_history
+
     snapshot["reputation"] = await community.attendance.reputation(snapshot["user_id"])
+    snapshot["public_violations"] = (await public_history(community.db, snapshot["user_id"]))[:960]
     return snapshot
 
 

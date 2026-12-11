@@ -164,12 +164,14 @@ async def test_command_tree_constructs_and_serializes():
         guild_id=1, guild=SimpleNamespace(id=1, owner_id=99), user=member([3])
     )
     documented = []
-    for page, (_, _, entries) in enumerate(HELP_SECTIONS):
+    for page, (_, _, _) in enumerate(HELP_SECTIONS):
         embed = view.render(interaction, page)
         assert len(embed) <= 6000
         documented.extend(field.name.removeprefix("/") for field in embed.fields)
-        assert len(embed.fields) == len(entries)
-    assert set(documented) == registered and len(documented) == len(registered)
+        assert 1 <= len(embed.fields) <= 4
+    assert set(documented) <= registered
+    assert {name for _, _, entries in HELP_SECTIONS for name, _ in entries} == registered
+    assert "с сервис откат" not in documented
     found = view.render(interaction, query="форум")
     assert any(field.name == "/с отзывы" for field in found.fields)
     interaction.user = member([])
