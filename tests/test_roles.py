@@ -288,7 +288,9 @@ async def test_partial_subscriber_read_never_replaces_snapshot(db):
     event.fail = True
     assert not await sync.reconcile()
     assert member.role_ids == {2}
-    assert await db.rows("SELECT * FROM interests") == [{"event_id": 100, "user_id": 42}]
+    assert await db.rows("SELECT event_id,user_id FROM interests") == [
+        {"event_id": 100, "user_id": 42}
+    ]
 
 
 async def test_failed_member_enumeration_preserves_snapshot(db):

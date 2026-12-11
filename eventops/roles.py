@@ -139,8 +139,8 @@ class RoleSync:
                 )
                 if added:
                     cur = await conn.execute(
-                        "INSERT OR IGNORE INTO interests "
-                        "SELECT id,? FROM role_events WHERE id=? "
+                        "INSERT OR IGNORE INTO interests(event_id,user_id,joined_at) "
+                        "SELECT id,?,unixepoch() FROM role_events WHERE id=? "
                         "AND status IN ('scheduled','active') AND (ends IS NULL OR ends>?)",
                         (user_id, event.id, int(time.time())),
                     )
@@ -260,10 +260,19 @@ class RoleSync:
                         "SELECT 1 FROM event_closures WHERE event_id=?", (event_id,)
                     )
                     if not roster:
+                        previous = dict(
+                            await conn.execute_fetchall(
+                                "SELECT user_id,joined_at FROM interests WHERE event_id=?",
+                                (native.id,),
+                            )
+                        )
                         await conn.execute("DELETE FROM interests WHERE event_id=?", (native.id,))
                         await conn.executemany(
-                            "INSERT INTO interests(event_id,user_id) VALUES(?,?)",
-                            [(native.id, user_id) for user_id in candidates],
+                            "INSERT INTO interests VALUES(?,?,?)",
+                            [
+                                (native.id, uid, previous.get(uid, int(time.time())))
+                                for uid in candidates
+                            ],
                         )
                 try:
                     completed = await native.edit(
@@ -350,10 +359,19 @@ class RoleSync:
                             await ask_attendance(conn, item["id"])
                 # No open-role state is replaced until all authoritative REST reads succeed.
                 async with self.db.transaction() as conn:
+                    old = {
+                        (r[0], r[1]): r[2]
+                        for r in await conn.execute_fetchall(
+                            "SELECT event_id,user_id,joined_at FROM interests"
+                        )
+                    }
                     await conn.execute("DELETE FROM interests")
                     await conn.execute("DELETE FROM role_events")
                     await conn.executemany("INSERT INTO role_events VALUES(?,?,?)", snapshots)
-                    await conn.executemany("INSERT OR IGNORE INTO interests VALUES(?,?)", interests)
+                    await conn.executemany(
+                        "INSERT OR IGNORE INTO interests VALUES(?,?,?)",
+                        [(eid, uid, old.get((eid, uid), now)) for eid, uid in interests],
+                    )
                     for item in missing:
                         if item["state"] != "done":
                             await conn.execute(

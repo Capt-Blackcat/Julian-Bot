@@ -211,6 +211,13 @@ def discord_event_url(guild_id, native_id):
     return f"https://discord.com/events/{guild_id}/{native_id}"
 
 
+def subscription_allows(start, minutes, joined):
+    if joined is None:
+        return True
+    scheduled = start - minutes * 60
+    return scheduled > joined and (minutes <= 120 or scheduled >= joined + 86400)
+
+
 def due_offsets(offsets, due, now):
     if now >= due:
         return [0] if 0 in offsets else []
@@ -381,7 +388,20 @@ class Notifier:
             role = rule["role_id"] or self.bot.config.event_role_id
             if rule["send_dm"] and role and (roles is None or role in roles):
                 offsets.update(override if override is not None else rule["offsets"])
-        return sorted(minute for minute in offsets if row["due"] - minute * 60 > now)
+        joined = None
+        if member:
+            interest = await self.db.one(
+                "SELECT joined_at FROM interests WHERE event_id=? AND user_id=?",
+                (native_id, member.id),
+            )
+            if not interest:
+                return []
+            joined = interest["joined_at"]
+        return sorted(
+            m
+            for m in offsets
+            if row["due"] - m * 60 > now and subscription_allows(row["due"], m, joined)
+        )
 
     async def event_muted(self, event_id, native_id, user_id):
         return await self.db.one(
@@ -618,11 +638,18 @@ class Notifier:
         member = await verified_member(guild, uid)
         native = row["native_id"]
         subscribed = not native or await self.db.one(
-            "SELECT 1 FROM interests i JOIN role_events r ON r.id=i.event_id "
+            "SELECT i.joined_at FROM interests i JOIN role_events r ON r.id=i.event_id "
             "WHERE i.event_id=? AND i.user_id=? AND (r.status='scheduled' OR "
             "(? AND r.status='active'))",
             (native, uid, kind == "event_deadline" or key[-1] == 0),
         )
+        if (
+            native
+            and kind == "discord"
+            and subscribed
+            and not subscription_allows(row["due"], key[-1], subscribed["joined_at"])
+        ):
+            return False
         muted = await self.event_muted(row["event_id"], native, uid)
         allowed = member and any(r.id in settings["audience"] for r in member.roles)
         due_field = "deadline" if kind == "event_deadline" else "starts"

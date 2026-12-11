@@ -74,8 +74,9 @@ async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch
     db = Database(tmp_path / "existing.sqlite3")
     planner = Planner(db)
     with monkeypatch.context() as patch:
-        patch.delitem(MIGRATIONS, 40208)
-        patch.delitem(MIGRATIONS, 40206)
+        for version in list(MIGRATIONS):
+            if version >= 40206:
+                patch.delitem(MIGRATIONS, version)
         await db.open()
         try:
             for name, side in (("Штаб", "ADM"), ("Общие", "MEM")):
@@ -113,7 +114,7 @@ async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch
             await db.close()
     await db.open()
     try:
-        assert (await db.one("PRAGMA user_version"))["user_version"] == 40208
+        assert (await db.one("PRAGMA user_version"))["user_version"] == max(MIGRATIONS)
         assert (
             (await planner.event(old))["project"] == (await planner.event(project))["project"] == 1
         )

@@ -232,7 +232,7 @@ async def test_delivery_modes_recheck_role_and_suppress_only_one_event_dm(
         )
         await db.write("INSERT INTO role_events VALUES(991,'scheduled',?)", (due + 300,))
         for uid in (42, 43):
-            await db.write("INSERT INTO interests VALUES(991,?)", (uid,))
+            await db.write("INSERT INTO interests(event_id,user_id) VALUES(991,?)", (uid,))
     else:
         eid = await planner.create_event(
             "Встреча", due, None, "Ивент", 42, 42, description="Подготовка"

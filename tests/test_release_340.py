@@ -131,7 +131,7 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
         {"id": 700, "title": "Событие", "starts": due, "ends": due + 300, "status": "scheduled"}
     )
     await db.write("INSERT INTO role_events VALUES(700,'scheduled',?)", (due + 300,))
-    await db.write("INSERT INTO interests VALUES(700,43)")
+    await db.write("INSERT INTO interests(event_id,user_id) VALUES(700,43)")
     group_id = (await planner.event(event_id))["group_ids"]
     await db.write(
         "INSERT INTO group_event_reminders VALUES(?,'discord',11,'[30, 1440]',NULL,1)",
@@ -269,7 +269,7 @@ async def test_custom_discord_reminders_fall_back_to_current_subscriber_dm(db, p
     )
     await db.write("INSERT INTO role_events VALUES(701,'scheduled',?)", (due + 300,))
     await planner.set_event_reminders(event_id, 42, [20, 10])
-    await db.write("INSERT INTO interests VALUES(701,43)")
+    await db.write("INSERT INTO interests(event_id,user_id) VALUES(701,43)")
     member = Mock(
         spec=discord.Member, bot=False, id=43, roles=[SimpleNamespace(id=6)], send=AsyncMock()
     )

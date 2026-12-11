@@ -430,7 +430,7 @@ async def test_interest_dm_reports_actual_event_reminders(community_env):
         {"id": 810, "title": "Вечер", "starts": start, "ends": start + 300, "status": "scheduled"}
     )
     await bot.db.write("INSERT INTO role_events VALUES(810,'scheduled',?)", (start + 300,))
-    await bot.db.write("INSERT INTO interests VALUES(810,?)", (member.id,))
+    await bot.db.write("INSERT INTO interests(event_id,user_id) VALUES(810,?)", (member.id,))
     await bot.planner.set_event_reminders(event_id, owner.id, [45, 2880])
     member.roles = [SimpleNamespace(id=bot.config.event_role_id)]
     job = {"kind": "interest_dm", "subject_id": 810}

@@ -387,6 +387,7 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40300: ("ALTER TABLE interests ADD COLUMN joined_at INTEGER",),
     40208: (
         "INSERT INTO entity_sequences SELECT 'event',coalesce(max(id),0) FROM events",
         "INSERT INTO entity_sequences SELECT 'task',coalesce(max(id),0) FROM tasks",
