@@ -57,6 +57,7 @@ async def test_modal_search_preserves_text_and_calls_submit_only_after_choice():
         options=[
             discord.SelectOption(label="Завершить", value="done"),
             discord.SelectOption(label="Отменить", value="cancel"),
+            *[discord.SelectOption(label=f"Вариант {i}") for i in range(8)],
         ]
     )
     form.add_item(form.note)

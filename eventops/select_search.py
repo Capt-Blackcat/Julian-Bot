@@ -60,7 +60,7 @@ class SearchableSelect(discord.ui.Select):
 
     def to_component_dict(self):
         data = super().to_component_dict()
-        if not self.options:
+        if len(self.search_options or self.options) <= 8:
             return data
         items = [option.to_dict() for option in self.shown()]
         items.append(

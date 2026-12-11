@@ -148,10 +148,42 @@ def install_commands(bot):
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
     @task.command(name="открыть", description="Карточка задачи")
-    async def open_task(interaction: discord.Interaction, задача: int):
+    async def open_task(interaction: discord.Interaction, задача: str):
         await privileged(bot, interaction)
-        view = TaskSettings(bot, interaction.user.id, задача)
+        from .domain import task_code
+
+        query = str(задача).strip()
+        number = event_number(query)
+        if number is None:
+            rows = await bot.planner.assigned_tasks()
+            matches = [
+                r
+                for r in rows
+                if query.casefold() in (r["title"].casefold(), task_code(r, r["side"]).casefold())
+            ]
+            if len(matches) != 1:
+                raise UserError("Выбери задачу из подсказок по номеру, названию или коду.")
+            number = matches[0]["id"]
+        view = TaskSettings(bot, interaction.user.id, number)
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+
+    @open_task.autocomplete("задача")
+    async def suggest_task(interaction: discord.Interaction, current: str):
+        from .domain import task_code
+
+        if not organizer(bot, interaction):
+            return []
+        query = current.strip().casefold()
+        matches = []
+        for row in await bot.planner.assigned_tasks():
+            code = task_code(row, row["side"])
+            if query in f"{code} {row['title']}".casefold() or event_number(query) == row["id"]:
+                matches.append(
+                    app_commands.Choice(name=f"{code} · {row['title']}"[:100], value=str(row["id"]))
+                )
+                if len(matches) == 25:
+                    break
+        return matches
 
     @event.command(name="добавить", description="Создать событие")
     @app_commands.describe(
@@ -595,10 +627,11 @@ def install_commands(bot):
         from .workspace import MyWorkspace
 
         await interaction.response.defer(ephemeral=True)
-        view = (
-            MyWorkspace(bot, interaction.user.id, admin=True)
-            if admin
-            else MemberCabinet(bot, interaction.user.id)
+        view = MyWorkspace(
+            bot,
+            interaction.user.id,
+            admin=admin,
+            return_to=None if admin else MemberCabinet(bot, interaction.user.id),
         )
         await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 

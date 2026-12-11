@@ -93,6 +93,19 @@ class ListFilter(SearchableModal, title="Фильтры"):
             ]
         )
         self.add_item(discord.ui.Label(text="Сортировка", component=self.sort))
+        self.relation = None
+        if personal and tasks and view.admin:
+            self.relation = discord.ui.Select(
+                options=[
+                    discord.SelectOption(label=label, value=key, default=view.relation == key)
+                    for key, label in (
+                        ("assigned", "Отвечаю я"),
+                        ("created_by_me", "Созданы мной"),
+                        ("delegated", "Назначены мной другим"),
+                    )
+                ]
+            )
+            self.add_item(discord.ui.Label(text="Моё участие", component=self.relation))
         if not personal:
             defaults = []
             if view.assignee_filter:
@@ -142,6 +155,8 @@ class ListFilter(SearchableModal, title="Фильтры"):
         v.group_text = group["name"] if group else ""
         v.state_filter = next(iter(self.state.values), None)
         v.sort = self.sort.values[0]
+        if self.relation:
+            v.relation = self.relation.values[0]
         if not self.personal:
             selected = next(iter(self.assignee.values), None)
             v.assignee_filter = getattr(selected, "id", None)
@@ -177,7 +192,8 @@ class MyWorkspace(ResultsView):
         self.return_to = return_to
         self.group_filter = self.state_filter = None
         self.sort = "due"
-        self.section = "overview" if admin else "task"
+        self.section = "task"
+        self.relation = "assigned"
 
     def check(self, interaction):
         if interaction.guild_id != self.bot.config.guild_id or interaction.user.id != self.user_id:
@@ -252,7 +268,10 @@ class MyWorkspace(ResultsView):
             rows = await self.bot.db.rows(
                 f"""
                 SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,{EVENT_SIDE} AS side,
-                       {TASK_GROUP},
+                       {TASK_GROUP}, e.state AS parent_state, t.creator_id=:uid AS created_by_me,
+                       EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id=t.id
+                           AND a.assigned_by=:uid AND a.user_id!=:uid)
+                       OR (t.creator_id=:uid AND t.role_ids!='[]') AS delegated,
                        CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
@@ -310,6 +329,15 @@ class MyWorkspace(ResultsView):
 
         roles = await member_roles(self.bot, self.user_id)
         tasks = await self.records("task", roles) if self.section != "event" else []
+        tasks = [
+            r
+            for r in tasks
+            if r[self.relation if self.section == "task" else "assigned"]
+            and (
+                self.state_filter in ("done", "canceled")
+                or (r["state"] != "done" and r["parent_state"] not in ("done", "canceled"))
+            )
+        ]
         events = await self.records("event", roles) if self.section != "task" else []
         if self.state_filter != "done":
             events = [r for r in events if r["state"] != "done"]
@@ -391,15 +419,19 @@ class MyWorkspace(ResultsView):
         if not shown:
             embed.description = "Список пуст."
         elif self.admin or self.section == "task":
+            options = [
+                discord.SelectOption(
+                    label=r["short_name"][:100],
+                    description=r["title"][:100],
+                    value=f"{r['kind']}:{r['id']}",
+                )
+                for r in rows
+            ]
             picker = SearchableSelect(
                 placeholder="Открыть карточку",
                 row=0,
-                options=[
-                    discord.SelectOption(
-                        label=r["short_name"][:100], value=f"{r['kind']}:{r['id']}"
-                    )
-                    for r in shown
-                ],
+                options=options[self.page * 8 : (self.page + 1) * 8],
+                search_options=options,
             )
 
             async def open_item(interaction):

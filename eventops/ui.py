@@ -2674,6 +2674,8 @@ def event_number(query):
 
 
 async def matching_events(bot, query, *, kind=None, include_done=False):
+    from .domain import task_code
+
     rows = await bot.planner.all_events()
     value = query.strip().casefold()
     number = event_number(value)
@@ -2682,7 +2684,11 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
         for row in rows
         if (not kind or entry_kind(row) == kind)
         and (include_done or kind == "project" or row["state"] != "done")
-        and (value in row["title"].casefold() or row["id"] == number)
+        and (
+            value in row["title"].casefold()
+            or row["id"] == number
+            or value in task_code(row, row["side"]).casefold()
+        )
     ]
 
 
