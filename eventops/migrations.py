@@ -387,6 +387,20 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40303: (
+        "ALTER TABLE instance ADD COLUMN moderation_roles TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE instance ADD COLUMN moderation_channel INTEGER",
+        """CREATE TABLE moderation_cases(
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('watch','violation','warning','points','ban')),
+            parent INTEGER REFERENCES moderation_cases(id), reason TEXT NOT NULL,
+            public INTEGER NOT NULL DEFAULT 0, amount INTEGER NOT NULL DEFAULT 0,
+            until INTEGER, closed INTEGER, created INTEGER NOT NULL, revision INTEGER NOT NULL)""",
+        "CREATE INDEX cases_member ON moderation_cases(user_id,id)",
+        """CREATE TABLE moderation_history(id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL
+            REFERENCES moderation_cases(id), actor_id INTEGER, action TEXT NOT NULL,
+            detail TEXT NOT NULL, created INTEGER NOT NULL, token INTEGER NOT NULL UNIQUE)""",
+    ),
     40301: ("ALTER TABLE adm_notices ADD COLUMN delay_minutes INTEGER NOT NULL DEFAULT 0",),
     40300: ("ALTER TABLE interests ADD COLUMN joined_at INTEGER",),
     40208: (

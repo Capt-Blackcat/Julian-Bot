@@ -44,6 +44,15 @@ class PlayerView(CommunityView):
         )
         return embed
 
+    @discord.ui.button(label="Модерация", emoji="⚖️")
+    async def moderation(self, interaction, button):
+        from .moderation_ui import CasePanel, require_mod
+        from .ui import replace_view
+
+        await self.check(interaction)
+        await require_mod(self.bot, interaction)
+        await replace_view(interaction, CasePanel(self.bot, self.user_id, self.member.id))
+
     @discord.ui.button(label="Неявки и ограничения")
     async def reputation(self, interaction, button):
         await self.check(interaction)
@@ -72,11 +81,24 @@ class PlayerView(CommunityView):
 
 def install_player_panel(bot, org):
     @org.command(name="игрок", description="Профиль и репутация")
-    async def player(interaction: discord.Interaction, участник: discord.Member):
+    async def player(interaction: discord.Interaction, участник: discord.Member | None = None):
+        from .access import organizer
+        from .moderation_ui import CasePanel, PlayerCatalog, require_mod
+
         require_home(bot, interaction)
-        await require_staff(bot, interaction)
+        if участник and участник.bot:
+            raise UserError("Выбери участника сервера.")
+        if участник and organizer(bot, interaction):
+            view = PlayerView(bot, interaction.user.id, участник)
+        else:
+            await require_mod(bot, interaction)
+            view = (
+                CasePanel(bot, interaction.user.id, участник.id)
+                if участник
+                else PlayerCatalog(bot, interaction.user.id)
+            )
         await interaction.response.defer(ephemeral=True)
-        await PlayerView(bot, interaction.user.id, участник).open(interaction)
+        await view.open(interaction)
 
     @org.command(name="персонаж", description="Персонажи участника")
     async def manage_character(

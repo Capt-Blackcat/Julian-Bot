@@ -449,6 +449,10 @@ class Community:
     async def deliver(self, guild, job):
         kind, subject = job["kind"], job["subject_id"]
         data = json.loads(job["data"])
+        if kind in ("moderation_dm", "moderation_log"):
+            from .moderation import deliver
+
+            return await deliver(self.bot, guild, job, data)
         if kind == "review_setup":
             return await self.open_discussion(guild, subject)
         if kind in ("review_log", "review_post"):

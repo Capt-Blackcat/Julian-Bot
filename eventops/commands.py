@@ -667,6 +667,13 @@ def install_commands(bot):
             raise app_commands.CheckFailure("Нужна роль организатора.")
         return True
 
+    async def check_player(interaction):
+        from .moderation import can_manage
+
+        if organizer(bot, interaction) or await can_manage(bot, interaction):
+            return True
+        raise app_commands.CheckFailure("Нужна роль организатора или модерации.")
+
     async def check_setup(interaction):
         try:
             require_setup(bot, interaction)
@@ -677,7 +684,7 @@ def install_commands(bot):
     for command in org.walk_commands():
         if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
-                0, check_setup if command is org.get_command("джул") else check_org
+                0, {"джул": check_setup, "игрок": check_player}.get(command.name, check_org)
             )
     bot.tree.add_command(org)
     from .command_hints import describe_options

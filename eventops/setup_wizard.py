@@ -143,7 +143,7 @@ class SetupWizard(SafeView):
         self.clear_items()
         self.values = await self.bot.db.one(
             "SELECT i.voice_channel_id,i.bot_feedback_channel,i.revision,"
-            "i.native_group_id,i.setup_role_id, "
+            "i.native_group_id,i.setup_role_id,i.moderation_roles,i.moderation_channel, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -199,6 +199,7 @@ class SetupWizard(SafeView):
                 for label, key in fields
             ]
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
+            self.modal("Доступ к модерации", ModerationSettings, emoji="⚖️")
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
         elif self.step == CHANNELS:
             await self.channels(embed)
@@ -301,6 +302,7 @@ class SetupWizard(SafeView):
             f"Отзывы о Julian · {channel(self.values['bot_feedback_channel'])}",
             inline=False,
         )
+        self.modal("Канал модерации", ModerationSettings, emoji="⚖️")
         self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
         self.modal("Голосовой", VoiceForm, emoji="🔊")
         self.modal("Шаблон отзывов", FeedbackTemplate.build, emoji="💬")
@@ -609,6 +611,57 @@ class RolesForm(WizardForm, title="Роли Julian"):
         if self.wizard.values.get("setup_role_id") and not self.inputs["setup_role_id"].values:
             updates["setup_role_id"] = None
         await self.update(interaction, updates)
+
+
+class ModerationSettings(WizardForm, title="Доступ и канал модерации"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.roles = self.field(
+            "Роли модерации",
+            discord.ui.RoleSelect(
+                min_values=0,
+                max_values=10,
+                required=False,
+                default_values=[
+                    discord.SelectDefaultValue(id=r, type=discord.SelectDefaultValueType.role)
+                    for r in json.loads(wizard.values["moderation_roles"])
+                ],
+            ),
+            "Пусто — действующая роль организатора.",
+        )
+        self.channel = self.field(
+            "Закрытый канал модерации",
+            channel_select([discord.ChannelType.text], wizard.values["moderation_channel"]),
+        )
+
+    async def on_submit(self, i):
+        from .access import organizer, staff_channel
+
+        w = self.wizard
+        w.check(i)
+        if not w.bot.config.setup_role_id and not (
+            organizer(w.bot, i) or i.guild.owner_id == i.user.id
+        ):
+            raise UserError("Защищённые настройки доступны организатору или куратору.")
+        ids = [r.id for r in self.roles.values]
+        if i.guild_id in ids or any(not i.guild.get_role(r) for r in ids):
+            raise UserError("Выбери роли сервера, кроме @everyone.")
+        ch = i.guild.get_channel(self.channel.values[0].id) if self.channel.values else None
+        if self.channel.values and not staff_channel(i.guild, ch):
+            raise UserError("Выбери канал, закрытый для @everyone.")
+        await self.defer_checked(i)
+        async with w.bot.db.transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE instance SET moderation_roles=?,moderation_channel=?,revision=revision+1 "
+                "WHERE id=1 AND revision=?",
+                (json.dumps(ids), ch.id if ch else None, self.revision),
+            )
+            if not cur.rowcount:
+                raise UserError("Настройки изменились. Открой мастер заново.")
+            await record_change(
+                conn, w.user_id, "settings", "moderation.settings", "instance", 1, {}
+            )
+        await w.redraw(i)
 
 
 class BotFeedbackChannel(WizardForm, title="Отзывы о работе Julian"):

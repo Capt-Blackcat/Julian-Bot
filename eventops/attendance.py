@@ -97,7 +97,24 @@ async def replay(conn, user_id, now):
         "WHERE user_id=? AND action='balance'",
         (user_id,),
     )
-    return replace(state, score=state.score + manual["total"])
+    sanctions = await fetch_one(
+        conn,
+        """
+        SELECT coalesce(sum(CASE WHEN kind='points' THEN amount ELSE 0 END),0) AS points,
+               max(CASE WHEN kind='ban' THEN until END) AS blocked,
+               min(until) AS next_check FROM moderation_cases WHERE user_id=?
+               AND kind IN ('ban','points') AND closed IS NULL AND (until IS NULL OR until>?)
+    """,
+        (user_id, now),
+    )
+    blocks = [t for t in (state.blocked_until, sanctions["blocked"]) if t]
+    checks = [t for t in (state.next_check, sanctions["next_check"]) if t]
+    return replace(
+        state,
+        score=state.score + manual["total"] - sanctions["points"],
+        blocked_until=max(blocks, default=None),
+        next_check=min(checks, default=None),
+    )
 
 
 async def recompute(conn, user_id, now):
@@ -518,6 +535,13 @@ class Attendance:
                 state = await recompute(conn, row["user_id"], now)
                 if row["blocked_until"] and not state.blocked_until:
                     released = True
+                    mod = await fetch_one(
+                        conn,
+                        "SELECT 1 FROM moderation_cases WHERE user_id=? AND kind='ban' AND until=?",
+                        (row["user_id"], row["blocked_until"]),
+                    )
+                    if mod:
+                        continue
                     await enqueue(
                         conn,
                         f"rep-expired:{row['user_id']}:{row['blocked_until']}",

@@ -251,9 +251,15 @@ def install_community_commands(bot, org, event, service):
         target = участник or interaction.user
         require_human(target)
         await interaction.response.defer(ephemeral=True)
+        from .moderation import public_history
+
         row = await bot.roles.attendance.reputation(target.id)
+        history = await public_history(bot.db, target.id)
         await interaction.followup.send(
             f"<@{target.id}>\n{reputation_text(row)}",
+            embed=discord.Embed(title="Публичные нарушения", description=history[:4000])
+            if history
+            else None,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -336,6 +342,11 @@ def install_community_commands(bot, org, event, service):
                 ),
                 color=0xA878FF,
             )
+            from .moderation import public_history
+
+            history = await public_history(bot.db, участник.id)
+            if history:
+                embed.description += "\n\n" + history[:3600]
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
         from .dashboard import MemberCabinet
