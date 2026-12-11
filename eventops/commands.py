@@ -324,7 +324,8 @@ def install_commands(bot):
         канал: discord.TextChannel | None = None,
         роль: discord.Role | None = None,
     ):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         channel_id, role_id = await post_preferences(
             bot.db, channel_id=канал.id if канал else None, role_id=роль.id if роль else None
         )
@@ -448,7 +449,7 @@ def install_commands(bot):
     @remind.command(name="настроить", description="Настроить доставку")
     @app_commands.choices(тип=reminder_choices)
     async def configure_reminders(interaction: discord.Interaction, тип: str):
-        require_organizer(bot, interaction)
+        require_setup(bot, interaction)
         settings = await bot.notifier.settings(тип)
         await interaction.response.send_modal(
             ReminderSettingsModal(bot, interaction.user.id, тип, settings)
@@ -457,7 +458,8 @@ def install_commands(bot):
     @remind.command(name="отключить", description="Отключить выбранный тип")
     @app_commands.choices(тип=[choice for choice in reminder_choices if choice.value != "discord"])
     async def disable_reminders(interaction: discord.Interaction, тип: str):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         await bot.notifier.disable(тип, actor=interaction.user.id)
         await saved(interaction, "Напоминания этого типа отключены.")
 
@@ -678,8 +680,14 @@ def install_commands(bot):
         if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
                 0,
-                {"джул": check_setup, "игрок": check_player}.get(
-                    command.name, check_setup if command.parent is service else check_org
+                {"джул": check_setup, "плохие_дети": check_player}.get(
+                    command.name,
+                    check_setup
+                    if command.parent is service
+                    or command.name == "настройки_поста"
+                    or command.parent is remind
+                    and command.name in ("настроить", "отключить")
+                    else check_org,
                 ),
             )
     bot.tree.add_command(org)

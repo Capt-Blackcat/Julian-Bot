@@ -185,7 +185,7 @@ async def mark_finished(conn, event_id, now, *, ask, feedback):
 
 
 async def change_mark(
-    conn, event_id, user_id, status, actor, reason, happened, now, *, additional=False
+    conn, event_id, user_id, status, actor, reason, happened, now, *, additional=False, notify=True
 ):
     old = await fetch_one(
         conn,
@@ -215,18 +215,19 @@ async def change_mark(
         {"event_id": event_id, "before": old, "status": status, "reason": reason},
     )
     state = await recompute(conn, user_id, now)
-    await enqueue(
-        conn,
-        f"attendance:{cur.lastrowid}",
-        "attendance_dm",
-        event_id,
-        user_id,
-        mark=status,
-        correction=old is not None,
-        strikes=state.strikes,
-        blocked_until=state.blocked_until,
-        score=state.score,
-    )
+    if notify:
+        await enqueue(
+            conn,
+            f"attendance:{cur.lastrowid}",
+            "attendance_dm",
+            event_id,
+            user_id,
+            mark=status,
+            correction=old is not None,
+            strikes=state.strikes,
+            blocked_until=state.blocked_until,
+            score=state.score,
+        )
 
 
 class Attendance:
@@ -355,7 +356,7 @@ class Attendance:
                     )
         return len(present), len(absent)
 
-    async def correct(self, event_id, user_id, actor, status, reason, *, now=None):
+    async def correct(self, event_id, user_id, actor, status, reason, *, now=None, notify=True):
         if status not in ATTENDANCE_LABELS:
             raise UserError("Неизвестная отметка явки.")
         reason = clean_entry(reason, 240, "Причина")
@@ -386,15 +387,16 @@ class Attendance:
                 closed["closed_at"],
                 now,
                 additional=not row or bool(row["additional"]),
+                notify=notify,
             )
 
-            if status == "present" and closed["feedback_thread"]:
+            if notify and status == "present" and closed["feedback_thread"]:
                 await enqueue(
                     conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
                 )
 
     async def manual_mark(
-        self, user_id, actor, status, reason, request_id, tz, day=None, *, now=None
+        self, user_id, actor, status, reason, request_id, tz, day=None, *, now=None, notify=True
     ):
         """One external meeting per participant, local date and normalized meeting name."""
         if status not in ATTENDANCE_LABELS:
@@ -446,24 +448,27 @@ class Attendance:
                 {"day": day, "before": old, "status": status, "reason": reason},
             )
             state = await recompute(conn, user_id, now)
-            await enqueue(
-                conn,
-                f"manual-mark:{request_id}",
-                "reputation_dm",
-                0,
-                user_id,
-                mark=status,
-                day=day,
-                reason=reason,
-            )
+            if notify:
+                await enqueue(
+                    conn,
+                    f"manual-mark:{request_id}",
+                    "reputation_dm",
+                    0,
+                    user_id,
+                    mark=status,
+                    day=day,
+                    reason=reason,
+                )
         return state
 
-    async def adjust_balance(self, user_id, actor, delta, reason, request_id):
+    async def adjust_balance(self, user_id, actor, delta, reason, request_id, *, expected=None):
         if type(delta) is not int or not 1 <= abs(delta) <= 9999:
             raise UserError("Укажи изменение от −9999 до +9999, кроме нуля.")
         reason = clean_entry(reason, 240, "Причина")
         now = int(time.time())
         async with self.db.transaction() as conn:
+            if expected is not None and await replay(conn, user_id, now) != expected:
+                raise UserError("Репутация изменилась. Открой новый предпросмотр.")
             cur = await conn.execute(
                 "INSERT INTO reputation_actions"
                 "(user_id,actor_id,action,reason,created,delta,request_id) "

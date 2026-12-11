@@ -5,7 +5,7 @@ import discord
 from .access import can_setup, require_setup
 from .attendance import reputation_name
 from .community import postable_channel
-from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed
+from .community_ui import CommunityView, ProfileView, profile_embed
 from .domain import UserError
 from .profile_layout import SECTIONS, select_fields
 from .profiles import checked_emoji
@@ -100,7 +100,6 @@ class OrganizerDashboard(SafeView):
             ),
             ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, return_to=self)),
             ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
-            ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),
             ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),
             ("Вклады", "🏅", 1, lambda: ContributionCatalog(self)),
         ):
@@ -115,7 +114,7 @@ class OrganizerDashboard(SafeView):
         guild = bot.get_guild(bot.config.guild_id)
         if guild and can_setup(bot, getattr(guild, "get_member", lambda _: None)(uid)):
             follow(self, "Настройки", "⚙️", 2, lambda: SettingsDashboard(self))
-        action(self, "Участники", "👥", 1, catalog)
+        action(self, "Список плохих детей", "⚖️", 1, catalog)
         return embed
 
 
@@ -180,6 +179,7 @@ class OrganizerCatalog(ResultsView):
             async def select(interaction):
                 require_organizer(self.bot, interaction, user_id=self.user_id)
                 self.selected = int(picker.values[0])
+                self.focus = True
                 await replace_view(interaction, self)
 
             picker.callback = select
@@ -279,132 +279,229 @@ class AchievementForm(discord.ui.Modal, title="Новая ачивка"):
 
 
 class ContributionCatalog(OrganizerCatalog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.grants_page = 0
+
     async def render(self):
+        from .profiles import CONTRIBUTIONS
+
         rows = await self.bot.db.rows(
-            "SELECT t.id,t.name,t.emoji,(SELECT count(*) FROM contribution_grants g "
-            "WHERE g.type_id=t.id) AS grants FROM contribution_types t "
-            "WHERE t.archived=0 ORDER BY t.name_key,t.id"
+            "SELECT id,name,emoji,archived FROM contribution_types ORDER BY archived,name_key,id"
         )
-        self.clear_items()
-        # Keep the new or edited item visible, even after its name changes.
-        if getattr(self, "focus", False):
-            index = next((i for i, row in enumerate(rows) if row["id"] == self.selected), None)
-            if index is not None:
-                self.page = index // 8
-            self.focus = False
-        shown = self.choose(rows, placeholder="Выбрать вид вклада")
-        embed = discord.Embed(
-            title="🏅 Виды вклада",
-            description="\n".join(
-                f"#{r['id']} · {r['emoji']} **{escaped(r['name'])}** · назначений {r['grants']}"
-                for r in shown
+        historical = {
+            r["kind"]
+            for r in await self.bot.db.rows(
+                "SELECT kind FROM event_credits "
+                "UNION SELECT legacy_kind FROM standalone_contributions"
             )
-            or "Вкладов пока нет. Создай первый.",
+        }
+        rows += [
+            dict(id=-idx, name=f"{name} · прежний вид", legacy=key, archived=False)
+            for idx, (key, name) in enumerate(CONTRIBUTIONS.items(), 1)
+            if key != "player" and (key in historical or key in ("organizer", "other"))
+        ]
+        self.clear_items()
+        if not any(row["id"] == self.selected for row in rows):
+            self.selected = rows[0]["id"] if rows else None
+        index = next((i for i, row in enumerate(rows) if row["id"] == self.selected), None)
+        if index is not None and getattr(self, "focus", False):
+            self.page = index // 8
+            self.focus = False
+        self.page = min(self.page, max(0, (len(rows) - 1) // 8))
+        page = rows[self.page * 8 : (self.page + 1) * 8]
+        selected = next((r for r in page if r["id"] == self.selected), page[0] if page else None)
+        self.selected = selected["id"] if selected else None
+        self.choose(rows, placeholder="Выбрать вид вклада")
+        embed = discord.Embed(title="🏅 Вклад", color=ADM_COLOR)
+
+        async def make(i):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            await i.response.send_modal(ContributionEditForm(self))
+
+        action(self, "Создать вид", "✨", 2, make)
+        if not selected:
+            embed.description = "Создай вид вклада, чтобы назначать его участникам."
+            return embed
+        cursor = getattr(self, "seen_type", None)
+        if cursor != selected["id"]:
+            self.grants_page = 0
+            self.seen_type = selected["id"]
+        legacy = selected.get("legacy")
+        grants = (
+            await self.bot.db.rows(
+                "SELECT c.user_id,c.event_id,e.title FROM event_credits c JOIN events e "
+                "ON e.id=c.event_id WHERE c.kind=? UNION ALL "
+                "SELECT user_id,NULL,NULL FROM standalone_contributions WHERE legacy_kind=? "
+                "ORDER BY 2 DESC,1",
+                (legacy, legacy),
+            )
+            if legacy
+            else await self.bot.db.rows(
+                """SELECT g.user_id,g.event_id,e.title
+               FROM contribution_grants g JOIN events e ON e.id=g.event_id WHERE g.type_id=?
+               UNION ALL SELECT user_id,NULL,NULL FROM standalone_contributions WHERE type_id=?
+               UNION ALL SELECT c.user_id,c.event_id,e.title FROM event_credits c
+               JOIN contribution_types t ON t.legacy_key=c.kind
+               JOIN events e ON e.id=c.event_id WHERE t.id=?
+               ORDER BY 2 DESC,1""",
+                (selected["id"],) * 3,
+            )
+        )
+        embed.title = f"🏅 {selected['name']}"
+        embed.description = (
+            f"Получатели **{len({r['user_id'] for r in grants})}** · Назначения **{len(grants)}**"
+            + (" · В архиве" if selected["archived"] else "")
+        )
+        self.grants_page = min(self.grants_page, max(0, (len(grants) - 1) // 10))
+        embed.add_field(
+            name="Получатель · событие",
+            value="\n".join(
+                f"<@{r['user_id']}> · "
+                + (
+                    f"#{r['event_id']} {escaped(r['title'])[:55]}"
+                    if r["event_id"]
+                    else "Без события"
+                )
+                for r in grants[self.grants_page * 10 : (self.grants_page + 1) * 10]
+            )[:1024]
+            or "Пока нет назначений.",
+            inline=False,
+        )
+        for label, emoji, step in (("Раньше", "⬅️", -1), ("Дальше", "➡️", 1)):
+            if 0 <= (self.grants_page + step) * 10 < len(grants):
+
+                async def flip(i, delta=step):
+                    self.grants_page += delta
+                    await replace_view(i, self)
+
+                action(self, label, emoji, 3, flip)
+
+        async def grant(i, present):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            await replace_view(i, ContributionRecipients(self, selected, present))
+
+        async def edit(i):
+            await i.response.send_modal(ContributionEditForm(self, selected))
+
+        async def archive(i):
+            await replace_view(i, ContributionArchive(self, selected))
+
+        if not selected["archived"]:
+            action(self, "Назначить", "➕", 2, lambda i: grant(i, True), primary=True)
+            if not legacy:
+                action(self, "Изменить вид", "✏️", 2, edit)
+                action(self, "Архивировать", "🗄️", 2, archive)
+        action(self, "Снять", "➖", 2, lambda i: grant(i, False))
+        return embed
+
+
+class ContributionRecipients(ResultsView):
+    def __init__(self, parent, selected, present):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent, self.selected, self.present = parent, selected, present
+        self.event_id = None
+        self.users = []
+
+    async def render(self):
+        from .domain import EVENT_SIDE, task_code
+
+        self.clear_items()
+        legacy = self.selected.get("legacy")
+        if self.present:
+            rows = await self.bot.planner.all_events()
+            rows = [r for r in rows if (legacy or r["side"] == "MEM") and r["state"] == "done"]
+        else:
+            rows = await self.bot.db.rows(
+                f"""SELECT e.id,e.title,{EVENT_SIDE} AS side,
+                    (SELECT min(group_id) FROM event_groups WHERE event_id=e.id) AS group_no,
+                    (SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
+                     WHERE m.event_id=e.id ORDER BY m.group_id LIMIT 1) AS group_name
+                    FROM events e WHERE e.id IN (
+                      SELECT event_id FROM contribution_grants WHERE type_id=?
+                      UNION SELECT event_id FROM event_credits WHERE kind=?
+                    ) ORDER BY e.id DESC""",
+                (self.selected["id"], legacy),
+            )
+        options = [
+            discord.SelectOption(label="Без события", value="none", default=self.event_id is None)
+        ]
+        for row in rows:
+            code = task_code(row, row["side"] or "MEM") if row["group_no"] else f"#{row['id']}"
+            options.append(
+                discord.SelectOption(
+                    label=f"{code} · {row['title']}"[:100],
+                    value=str(row["id"]),
+                    default=row["id"] == self.event_id,
+                )
+            )
+        picker = SearchableSelect(
+            placeholder="Найти завершённое событие или выбрать «Без события»",
+            always_search=True,
+            options=options,
+            row=0,
+        )
+
+        async def select(i):
+            self.event_id = None if picker.values[0] == "none" else int(picker.values[0])
+            await replace_view(i, self)
+
+        picker.callback = select
+        if options:
+            self.add_item(picker)
+
+        from .ui import default_users
+
+        members = discord.ui.UserSelect(
+            placeholder="Выбери одного или нескольких участников",
+            min_values=1,
+            max_values=25,
+            row=1,
+            default_values=default_users(self.users),
+        )
+
+        async def pick(i):
+            if any(user.bot for user in members.values):
+                raise UserError("Выбери участников сервера.")
+            self.users = [user.id for user in members.values]
+            await replace_view(i, self)
+
+        members.callback = pick
+        self.add_item(members)
+
+        async def confirm(i):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            if not self.users:
+                raise UserError("Выбери хотя бы одного участника.")
+            if not await consume_confirmation(self, i):
+                return
+            profiles = self.bot.community.profiles
+            if legacy:
+                await profiles.event_credits_batch(
+                    self.event_id, self.users, legacy, self.user_id, present=self.present
+                )
+            else:
+                await profiles.set_contributions(
+                    self.event_id,
+                    self.users,
+                    self.selected["id"],
+                    self.user_id,
+                    present=self.present,
+                )
+            await i.edit_original_response(embed=await self.parent.render(), view=self.parent)
+
+        verb = "Назначить" if self.present else "Снять"
+        action(self, verb, "➕" if self.present else "➖", 2, confirm, primary=self.present)
+        add_back_button(self, self.parent, label="К виду вклада", row=2)
+        return discord.Embed(
+            title=f"{verb} · {self.selected['name']}",
+            description=(
+                (f"Событие #{self.event_id}" if self.event_id else "Без события")
+                + "\nПолучатели · "
+                + (", ".join(f"<@{uid}>" for uid in self.users) or "выбери участников")
+            ),
             color=ADM_COLOR,
         )
-        selected = next((r for r in shown if r["id"] == self.selected), None)
-
-        async def make(interaction):
-            require_organizer(self.bot, interaction, user_id=self.user_id)
-            await interaction.response.send_modal(ContributionEditForm(self))
-
-        action(self, "Создать", "➕", 2, make, primary=True)
-
-        async def grants(i):
-            require_organizer(self.bot, i, user_id=self.user_id)
-            await replace_view(i, ContributionGrants(self, self.selected))
-
-        action(self, "Назначения", "📋", 3, grants)
-        if selected:
-            embed.set_footer(text=f"Выбран: {selected['name']}")
-
-            async def edit(interaction):
-                require_organizer(self.bot, interaction, user_id=self.user_id)
-                await interaction.response.send_modal(ContributionEditForm(self, selected))
-
-            async def archive(interaction):
-                require_organizer(self.bot, interaction, user_id=self.user_id)
-                await replace_view(interaction, ContributionArchive(self, selected))
-
-            action(self, "Изменить", "✏️", 2, edit)
-            button = action(self, "Удалить", "🗑️", 2, archive)
-            button.style = discord.ButtonStyle.danger
-        return embed
-
-
-class ContributionGrants(ResultsView):
-    def __init__(self, parent, type_id):
-        super().__init__(parent.bot, parent.user_id)
-        self.parent, self.type_id = parent, type_id
-
-    async def render(self):
-        self.clear_items()
-        rows = await self.bot.db.rows(
-            """
-            SELECT g.event_id,g.user_id,g.actor_id,e.title,t.name
-            FROM contribution_grants g JOIN events e ON e.id=g.event_id
-            JOIN contribution_types t ON t.id=g.type_id WHERE (? IS NULL OR g.type_id=?)
-            UNION ALL
-            SELECT c.event_id,c.user_id,c.actor_id,e.title,
-              coalesce(t.name,CASE c.kind WHEN 'organizer' THEN 'Организатор'
-              WHEN 'mapper' THEN 'Маппер' WHEN 'actor' THEN 'Актёр' ELSE 'Другой вклад' END)
-            FROM event_credits c JOIN events e ON e.id=c.event_id
-            LEFT JOIN contribution_types t ON t.legacy_key=c.kind
-            WHERE (? IS NULL OR t.id=?) ORDER BY 1 DESC,5,2 LIMIT 9 OFFSET ?
-        """,
-            (self.type_id, self.type_id, self.type_id, self.type_id, self.page * 8),
-        )
-        embed = discord.Embed(title="Назначения вклада", color=ADM_COLOR)
-        for r in rows[:8]:
-            embed.add_field(
-                name=f"#{r['event_id']} · {escaped(r['title'])}",
-                value=f"{escaped(r['name'])} · <@{r['user_id']}> · назначил <@{r['actor_id']}>",
-                inline=False,
-            )
-        if not rows:
-            embed.description = "Назначений пока нет."
-        self.page_controls(self.page + 1 + int(len(rows) > 8))
-        if self.type_id:
-
-            async def assign(i):
-                require_organizer(self.bot, i, user_id=self.user_id)
-                await i.response.send_modal(GrantForm(self))
-
-            action(self, "Изменить назначение", "🏅", 2, assign)
-        add_back_button(self, self.parent, row=1)
-        return embed
-
-
-class GrantForm(discord.ui.Modal, title="Вклад в событие"):
-    def __init__(self, view):
-        super().__init__(timeout=300)
-        self.view = view
-        self.event = discord.ui.TextInput(label="Номер завершённого события MEM", max_length=18)
-        self.member = discord.ui.UserSelect()
-        self.mode = discord.ui.Select(
-            options=[
-                discord.SelectOption(label="Назначить", value="add"),
-                discord.SelectOption(label="Снять", value="remove"),
-            ]
-        )
-        self.add_item(self.event)
-        self.add_item(discord.ui.Label(text="Участник", component=self.member))
-        self.add_item(discord.ui.Label(text="Действие", component=self.mode))
-
-    async def on_submit(self, i):
-        v = self.view
-        require_organizer(v.bot, i, user_id=v.user_id)
-        uid = self.member.values[0]
-        if uid.bot or not str(self.event).isascii() or not str(self.event).isdigit():
-            raise UserError("Выбери участника и введи номер события.")
-        await i.response.defer()
-        await v.bot.community.profiles.set_contribution(
-            int(str(self.event)), uid.id, v.type_id, v.user_id, present=self.mode.values[0] == "add"
-        )
-        await i.edit_original_response(embed=await v.render(), view=v)
-
-    async def on_error(self, i, error):
-        await error_reply(i, error)
 
 
 class ContributionEditForm(discord.ui.Modal):
@@ -452,7 +549,7 @@ class ContributionArchive(SafeView):
     async def render(self):
         self.clear_items()
         embed = discord.Embed(
-            title="Удалить вид вклада?",
+            title="Архивировать вид вклада?",
             description=(
                 f"**{escaped(self.chosen['name'])}** будет скрыт из доступных видов вклада. "
                 "История уже начисленного вклада сохранится."
@@ -477,7 +574,7 @@ class ContributionArchive(SafeView):
                 embed=await self.parent.render(), view=self.parent
             )
 
-        button = action(self, "Подтвердить удаление", "🗑️", 0, confirm)
+        button = action(self, "Подтвердить архивирование", "🗄️", 0, confirm)
         button.style = discord.ButtonStyle.danger
         add_back_button(self, self.parent, label="Отмена", row=0, close=True)
         return embed

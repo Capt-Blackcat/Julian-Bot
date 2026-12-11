@@ -1364,7 +1364,7 @@ class Planner:
 
     async def task_neighbors(self, task):
         return await self.db.rows(
-            f"""SELECT t.id,{TASK_GROUP},
+            f"""SELECT t.id,t.title,{EVENT_SIDE} AS side,{TASK_GROUP},
             CASE WHEN t.id=:parent THEN 'Родительская' WHEN t.parent_id=:id THEN 'Подзадача'
             WHEN t.id=:dep THEN 'Блокирует эту' WHEN t.depends_on=:id THEN 'Зависит от этой'
             ELSE 'Относится к' END AS relation FROM tasks t JOIN events e ON e.id=t.event_id

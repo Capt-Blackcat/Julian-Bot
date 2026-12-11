@@ -91,11 +91,17 @@ async def load_settings(bot):
 def format_settings(values):
     return "\n".join(
         (
-            "Куратор бота · "
+            "Куратор Julian · "
             + (
-                f"<@&{values['setup_role_id']}>"
-                if values.get("setup_role_id")
-                else "мастер доступен всем участникам"
+                " · ".join(
+                    mention
+                    for mention in (
+                        f"<@&{values['setup_role_id']}>" if values.get("setup_role_id") else "",
+                        f"<@{values['curator_user_id']}>" if values.get("curator_user_id") else "",
+                    )
+                    if mention
+                )
+                or "владелец сервера"
             ),
             "Администратор сервера (ADM) · "
             + (
@@ -106,7 +112,7 @@ def format_settings(values):
             "Роль участника события · "
             + (f"<@&{values['event_role_id']}>" if values["event_role_id"] else "не выбрана"),
             f"Часовой пояс · {values['timezone']}",
-            "Голосовой канал · "
+            "Голосовой канал или трибуна · "
             + (f"<#{values['voice_channel_id']}>" if values["voice_channel_id"] else "не выбран"),
         )
     )

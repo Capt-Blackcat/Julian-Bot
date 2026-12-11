@@ -602,6 +602,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     channel.send.assert_awaited_once()
     changed_role = Mock(spec=discord.Role, id=56, mention="<@&56>", mentionable=True)
     interaction.guild.get_role = {55: role, 56: changed_role}.get
+    interaction.guild.owner_id = interaction.user.id
     await group.get_command("настройки_поста").callback(interaction, роль=changed_role)
     assert (await bot.db.one("SELECT role_id FROM announcement_defaults"))["role_id"] == 56
     assert (await bot.db.one("SELECT status FROM event_announcements"))["status"] == "sent"
@@ -926,6 +927,7 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
     interaction.guild.get_role = {role.id: role}.get
     reminder = bot.tree.get_command("с").get_command("напоминания")
+    interaction.guild.owner_id = interaction.user.id
     await reminder.get_command("настроить").callback(interaction, тип="internal")
     form = interaction.response.send_modal.await_args.args[0]
     await submit_fields(

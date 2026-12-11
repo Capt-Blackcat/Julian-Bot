@@ -1573,7 +1573,11 @@ class ReminderSettingsModal(SearchableModal):
         if self.wizard:
             self.wizard.check(interaction)
         else:
-            require_organizer(self.bot, interaction, user_id=self.user_id)
+            from .access import require_setup
+
+            require_setup(self.bot, interaction)
+            if interaction.user.id != self.user_id:
+                raise UserError("Открой собственную настройку.")
 
     async def on_submit(self, interaction):
         await self.search_access(interaction)
@@ -2121,7 +2125,10 @@ class TaskSettings(SafeView):
         if task["depends_on"] is not None:
             links.append(f"Зависит от #{task['depends_on']} · {escaped(task['dependency_title'])}")
         if task["side"] == "ADM":
-            links = [f"{r['relation']} · {task_code(r)}" for r in neighbors[:10]]
+            links = [
+                f"{r['relation']} · {task_code(r, r['side'])} · {escaped(r['title'])}"
+                for r in neighbors[:10]
+            ]
         embed.add_field(name="Связи", value="\n".join(links) or "Нет связей.", inline=False)
         if task["problem"]:
             problem = escaped(task["problem"])

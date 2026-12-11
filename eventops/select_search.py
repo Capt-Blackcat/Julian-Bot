@@ -16,9 +16,10 @@ def search_key(text):
 
 
 class SearchableSelect(discord.ui.Select):
-    def __init__(self, *, search_options=None, **options):
+    def __init__(self, *, search_options=None, always_search=False, **options):
         super().__init__(**options)
         self.search_options = list(search_options) if search_options is not None else None
+        self.always_search = always_search
         self.query = ""
         self.page = 0
 
@@ -60,7 +61,7 @@ class SearchableSelect(discord.ui.Select):
 
     def to_component_dict(self):
         data = super().to_component_dict()
-        if len(self.search_options or self.options) <= 8:
+        if not self.always_search and len(self.search_options or self.options) <= 8:
             return data
         items = [option.to_dict() for option in self.shown()]
         items.append(

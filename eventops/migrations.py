@@ -387,6 +387,19 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40308: (
+        "ALTER TABLE moderation_cases ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE moderation_cases ADD COLUMN category_key TEXT NOT NULL DEFAULT ''",
+        """CREATE TABLE standalone_contributions (
+            user_id INTEGER NOT NULL,
+            type_id INTEGER REFERENCES contribution_types(id),
+            legacy_kind TEXT,
+            actor_id INTEGER NOT NULL,
+            CHECK ((type_id IS NULL) != (legacy_kind IS NULL)),
+            UNIQUE (user_id,type_id),
+            UNIQUE (user_id,legacy_kind)
+        )""",
+    ),
     40307: (
         "ALTER TABLE instance ADD COLUMN curator_user_id INTEGER",
         "ALTER TABLE instance ADD COLUMN legacy_setup_role_id INTEGER",

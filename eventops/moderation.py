@@ -6,7 +6,7 @@ import time
 import discord
 
 from .access import staff_channel, verified_member
-from .attendance import recompute
+from .attendance import recompute, replay
 from .bot_feedback import dm_text
 from .community_db import enqueue
 from .domain import UserError, fetch_one
@@ -84,10 +84,15 @@ async def change(
     amount=None,
     public=False,
     note="",
+    category="",
+    expected_reputation=None,
     now=None,
 ):
     now = int(time.time()) if now is None else now
     reason, note = reason.strip(), note.strip()
+    category = " ".join(category.split())
+    if len(category) > 60:
+        raise UserError("Укажи тип нарушения до 60 символов.")
     if not reason or len(reason) > 400 or len(note) > 1200:
         raise UserError("Укажи причину до 400 символов и заметку до 1200.")
     if days is not None and not 1 <= days <= 3650:
@@ -99,6 +104,8 @@ async def change(
         )
         if old:
             return old["case_id"]
+        if expected_reputation is not None and await replay(conn, user, now) != expected_reputation:
+            raise UserError("Репутация изменилась. Открой новый предпросмотр.")
         case = (
             await fetch_one(
                 conn, "SELECT * FROM moderation_cases WHERE id=? AND user_id=?", (case_id, user)
@@ -132,8 +139,8 @@ async def change(
                 raise UserError("Укажи от 1 до 10000 баллов.")
             cur = await conn.execute(
                 """INSERT INTO moderation_cases
-                (user_id,actor_id,kind,parent,reason,public,amount,until,created,revision)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (user_id,actor_id,kind,parent,reason,public,amount,until,created,revision,category,category_key)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     user,
                     actor,
@@ -145,6 +152,8 @@ async def change(
                     until if kind != "violation" else None,
                     now,
                     token,
+                    category if kind == "violation" else "",
+                    category.casefold() if kind == "violation" else "",
                 ),
             )
             case_id = cur.lastrowid
@@ -250,7 +259,7 @@ async def deliver(bot, guild, job, data):
             return "skipped"
         row = await bot.db.one(
             "SELECT * FROM reputation_actions WHERE id=? AND user_id=? "
-            "AND action IN ('reset','balance')",
+            "AND action IN ('reset','balance','present','absent','excused')",
             (job["subject_id"], job["user_id"]),
         )
         member = await verified_member(guild, job["user_id"])
@@ -260,7 +269,13 @@ async def deliver(bot, guild, job, data):
             f"Изменение баланса · {row['delta']:+d}"
             if row["action"] == "balance"
             else "Изменение ограничения"
+            if row["action"] == "reset"
+            else "Уточнение явки"
         )
+        if row["action"] in ("present", "absent", "excused"):
+            from .attendance import ATTENDANCE_LABELS
+
+            title += f" · {ATTENDANCE_LABELS[row['action']]}"
         await member.send(
             dm_text(f"{title}\nПричина · {row['reason']}"),
             allowed_mentions=discord.AllowedMentions.none(),

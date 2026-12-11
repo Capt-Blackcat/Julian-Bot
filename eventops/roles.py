@@ -213,7 +213,7 @@ class RoleSync:
             (event_id,),
         )
         if closure and closure["recorded_at"] is not None:
-            raise UserError("Явка уже записана. Для правок открой /с репутация список.")
+            raise UserError("Явка уже записана. Для правок открой /с плохие_дети.")
         if not event["discord_id"] or event["state"] == "done":
             event["unconfirmed_finish"] = bool(
                 event["discord_id"] and (not closure or closure["closed_at"] is None)
