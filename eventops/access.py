@@ -74,16 +74,33 @@ def staff_channel(guild, channel, organizer_role_id=None):
     )
 
 
-def can_setup(bot, member):
-    role_id = getattr(bot.config, "setup_role_id", None)
-    return (
-        isinstance(member, discord.Member)
+def curator(guild, member, role_id, user_id):
+    return bool(
+        guild
+        and member
         and member.bot is not True
-        and (not role_id or any(role.id == role_id for role in member.roles))
+        and (
+            member.id in (guild.owner_id, user_id)
+            or role_id not in (None, guild.id)
+            and any(r.id == role_id for r in member.roles)
+        )
+    )
+
+
+def can_setup(bot, member, guild=None):
+    if not isinstance(member, discord.Member):
+        return False
+    if guild is None:
+        guild = bot.get_guild(bot.config.guild_id)
+    return curator(
+        guild,
+        member,
+        getattr(bot.config, "setup_role_id", None),
+        getattr(bot.config, "curator_user_id", None),
     )
 
 
 def require_setup(bot, interaction):
     require_home(bot, interaction)
-    if not can_setup(bot, interaction.user):
-        raise UserError("Для настройки Julian нужна роль «Куратор бота».")
+    if not can_setup(bot, interaction.user, interaction.guild):
+        raise UserError("Нужны полномочия «Куратор Julian».")

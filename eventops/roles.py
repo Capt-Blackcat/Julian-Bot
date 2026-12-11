@@ -513,9 +513,14 @@ class RoleSync:
         guild = self.announcement_guild()
         if channel_id is not None:
             channel = guild.get_channel(channel_id)
-            if not isinstance(channel, discord.VoiceChannel):
+            if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
                 raise UserError("Голосовой канал недоступен. Выбери другой канал для публикации.")
-            venue = {"channel": channel, "entity_type": discord.EntityType.voice}
+            venue = {
+                "channel": channel,
+                "entity_type": discord.EntityType.stage_instance
+                if isinstance(channel, discord.StageChannel)
+                else discord.EntityType.voice,
+            }
         else:
             venue = {"location": location, "entity_type": discord.EntityType.external}
         options = dict(

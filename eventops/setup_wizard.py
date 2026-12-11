@@ -131,7 +131,7 @@ class SetupWizard(SafeView):
         return True
 
     async def redraw(self, interaction):
-        if not can_setup(self.bot, interaction.user):
+        if not can_setup(self.bot, interaction.user, interaction.guild):
             self.stop()
             await interaction.edit_original_response(
                 content="Настройки сохранены. Мастер закрыт.", embed=None, view=None
@@ -143,7 +143,8 @@ class SetupWizard(SafeView):
         self.clear_items()
         self.values = await self.bot.db.one(
             "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
-            "i.native_group_id,i.setup_role_id,i.moderation_roles,i.moderation_channel, "
+            "i.native_group_id,i.setup_role_id,i.curator_user_id,"
+            "i.moderation_roles,i.moderation_channel, "
             "i.journal_channel,i.denied_channel_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
@@ -180,7 +181,7 @@ class SetupWizard(SafeView):
             await self.groups(embed)
         elif self.step == ROLES:
             embed.description = (
-                "**Куратор бота** открывает мастер. Без выбранной роли мастер доступен всем.\n"
+                "**Куратор Julian** управляет настройками и аварийными правами.\n"
                 "**Администратор сервера (ADM)** открывает все рабочие команды Julian. "
                 "Нужна выбранная роль, даже владельцу; право Administrator её не заменяет. "
                 "В интеграциях Discord разреши /с этой роли.\n"
@@ -190,7 +191,6 @@ class SetupWizard(SafeView):
                 "а после её истечения снимает. Пока действует санкция, роль участия не выдаётся."
             )
             fields = (
-                ("Куратор бота", "setup_role_id"),
                 ("Администратор сервера (ADM)", "organizer_role_id"),
                 ("Участие", "event_role_id"),
                 ("Ограничение", "restriction"),
@@ -199,12 +199,22 @@ class SetupWizard(SafeView):
                 f"{label} · " + (f"<@&{self.values[key]}>" if self.values[key] else "не выбрана")
                 for label, key in fields
             ]
+            curator_role = self.values["setup_role_id"]
+            curator_user = self.values["curator_user_id"]
+            assignments = [
+                f"<@&{curator_role}>" if curator_role else "",
+                f"<@{curator_user}>" if curator_user else "",
+            ]
+            configured.insert(
+                0,
+                "Куратор Julian · " + (" · ".join(filter(None, assignments)) or "владелец сервера"),
+            )
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
             self.modal("Доступ к модерации", ModerationSettings, emoji="⚖️")
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
             guild = self.bot.get_guild(self.bot.config.guild_id)
+            self.modal("Сроки и санкции", PolicyForm.build, emoji="⏳")
             if guild and guild.owner_id == self.user_id:
-                self.modal("Сроки и санкции", PolicyForm.build, emoji="⏳")
                 self.modal("Служебные роли", OwnerRoles, emoji="🛡️")
         elif self.step == CHANNELS:
             await self.channels(embed)
@@ -669,7 +679,6 @@ class RolesForm(WizardForm, title="Роли Julian"):
                     "organizer_role_id",
                     "Администратор сервера (ADM)",
                 ),
-                ("setup_role_id", "setup_role_id", "Куратор бота"),
                 ("event_role_id", "event_role_id", "Участие по «Интересно»"),
                 ("restriction_role_id", "restriction", "Временное ограничение за неявки"),
             )
@@ -677,8 +686,6 @@ class RolesForm(WizardForm, title="Роли Julian"):
 
     async def on_submit(self, interaction):
         updates = {key: field.values[0].id for key, field in self.inputs.items() if field.values}
-        if self.wizard.values.get("setup_role_id") and not self.inputs["setup_role_id"].values:
-            updates["setup_role_id"] = None
         await self.update(interaction, updates)
 
 
@@ -703,11 +710,9 @@ class PolicyForm(WizardForm, title="Сроки и санкции в днях"):
         }
 
     async def on_submit(self, i):
-        from .access import require_owner
 
         w = self.wizard
         w.check(i)
-        require_owner(w.bot, i)
         try:
             values = {k: int(str(field)) for k, field in self.inputs.items()}
         except ValueError as exc:
@@ -742,36 +747,27 @@ class OwnerRoles(WizardForm, title="Служебные роли"):
                 options=[
                     discord.SelectOption(label=label, value=v)
                     for v, label in (
-                        ("commander", "Назначить или снять командора"),
                         ("разрешить", "Разрешить выдачу роли"),
                         ("запретить", "Запретить выдачу роли"),
                     )
                 ]
             ),
         )
-        self.role = self.field(
-            "Роль", role_select(), "Пусто при смене командора — снять назначение."
-        )
+        self.role = self.field("Роль", role_select(required=True))
 
     async def on_submit(self, i):
         from .access import require_owner
         from .role_admin import ConfirmRole
-        from .role_guard import GuardConfirmation, state
 
         w = self.wizard
         w.check(i)
         require_owner(w.bot, i)
         role = self.role.values[0].id if self.role.values else None
         mode = self.mode.values[0]
-        if mode == "commander":
-            current = await state(w.bot)
-            panel = GuardConfirmation(w.bot, w.user_id, mode, current["guard_epoch"], role)
-            text = "Доверить управление правами сервера" if role else "Снять назначение командора"
-        else:
-            if not role:
-                raise UserError("Выбери роль.")
-            panel = ConfirmRole(w.bot, w.user_id, role, mode, None)
-            text = f"{mode.capitalize()} выдачу роли"
+        if not role:
+            raise UserError("Выбери роль.")
+        panel = ConfirmRole(w.bot, w.user_id, role, mode, None)
+        text = f"{mode.capitalize()} выдачу роли"
         await i.response.send_message(
             text + (f" · <@&{role}>?" if role else "?"),
             view=panel,
@@ -802,14 +798,10 @@ class ModerationSettings(WizardForm, title="Доступ и канал моде�
         )
 
     async def on_submit(self, i):
-        from .access import organizer, staff_channel
+        from .access import staff_channel
 
         w = self.wizard
         w.check(i)
-        if not w.bot.config.setup_role_id and not (
-            organizer(w.bot, i) or i.guild.owner_id == i.user.id
-        ):
-            raise UserError("Защищённые настройки доступны организатору или куратору.")
         ids = [r.id for r in self.roles.values]
         if i.guild_id in ids or any(not i.guild.get_role(r) for r in ids):
             raise UserError("Выбери роли сервера, кроме @everyone.")
@@ -853,14 +845,10 @@ class JournalChannel(WizardForm, title="Журнал действий"):
         )
 
     async def on_submit(self, i):
-        from .access import organizer, staff_channel
+        from .access import staff_channel
 
         w = self.wizard
         w.check(i)
-        if not w.bot.config.setup_role_id and not (
-            organizer(w.bot, i) or i.guild.owner_id == i.user.id
-        ):
-            raise UserError("Защищённые настройки доступны организатору или куратору.")
         ch = i.guild.get_channel(self.channel.values[0].id) if self.channel.values else None
         if self.channel.values and (
             not staff_channel(i.guild, ch) or not ch.permissions_for(i.guild.me).send_messages
@@ -919,16 +907,11 @@ class SupportForm(WizardForm, title="Переписка с поддержкой"
         )
 
     async def on_submit(self, interaction):
-        from .access import organizer
         from .modmail import support_forum
 
         w = self.wizard
         w.check(interaction)
         guild = interaction.guild
-        if not w.bot.config.setup_role_id and not (
-            organizer(w.bot, interaction) or guild.owner_id == interaction.user.id
-        ):
-            raise UserError("Настройка поддержки доступна организатору или куратору.")
         channel_id = selected_channel(self.channel)
         roles = [role.id for role in self.roles.values]
         if guild.id in roles or any(guild.get_role(role_id) is None for role_id in roles):
@@ -954,9 +937,11 @@ class VoiceForm(WizardForm, title="Голосовой канал событий"
     def __init__(self, wizard):
         super().__init__(wizard)
         self.channel = self.field(
-            "Голосовой канал",
+            "Голосовой канал или трибуна",
             channel_select(
-                [discord.ChannelType.voice], wizard.values["voice_channel_id"], required=True
+                [discord.ChannelType.voice, discord.ChannelType.stage_voice],
+                wizard.values["voice_channel_id"],
+                required=True,
             ),
         )
 

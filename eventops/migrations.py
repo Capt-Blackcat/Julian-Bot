@@ -387,6 +387,13 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40307: (
+        "ALTER TABLE instance ADD COLUMN curator_user_id INTEGER",
+        "ALTER TABLE instance ADD COLUMN legacy_setup_role_id INTEGER",
+        "UPDATE instance SET legacy_setup_role_id=setup_role_id, "
+        "setup_role_id=CASE WHEN setup_role_id IS NULL OR setup_role_id=commander_role_id "
+        "THEN commander_role_id END",
+    ),
     40306: (
         "ALTER TABLE instance ADD COLUMN support_forum_id INTEGER",
         "ALTER TABLE instance ADD COLUMN support_roles TEXT NOT NULL DEFAULT '[]'",

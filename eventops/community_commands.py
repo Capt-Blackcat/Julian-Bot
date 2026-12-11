@@ -134,10 +134,11 @@ def install_community_commands(bot, org, event, service):
             if current.casefold() in label.casefold()
         ][:25]
 
-    @event.command(name="тест", description="Тест явки и отзывов без события")
+    @service.command(name="тест_явки", description="Тест явки и отзывов без события")
     async def debug_attendance(interaction: discord.Interaction):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
+        from .access import require_setup
+
+        require_setup(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await DebugAttendance(bot, interaction.user.id, interaction.id).open(interaction)
 
@@ -146,30 +147,6 @@ def install_community_commands(bot, org, event, service):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await open_attendance(bot, interaction, событие)
-
-    @event.command(name="отзывы", description="Отзывы о событии")
-    async def review_status(interaction: discord.Interaction, событие: int):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        await interaction.response.defer(ephemeral=True)
-        info = await bot.community.review_info(событие)
-        if not info:
-            raise UserError("Событие ещё не завершено через Julian или Discord.")
-        thread = f"<#{info['feedback_thread']}>" if info["feedback_thread"] else "ещё не создано"
-        labels = {
-            "queued": "в очереди",
-            "sending": "обрабатывается",
-            "sent": "готово",
-            "uncertain": "Discord не подтвердил создание",
-            "skipped": "пропущено",
-        }
-        text = (
-            f"Явка · {'записана' if info['recorded_at'] is not None else 'ждёт сверки'}\n"
-            f"Обсуждение · {thread}\nСтатус · {labels.get(info['status'], 'не запланировано')}\n"
-            f"Принято отзывов · {info['count']} · в обсуждении {info['posted']}\n"
-            f"Приглашения в ЛС · отправлено {info['invited']} · закрыты ЛС {info['closed_dm']}"
-        )
-        await interaction.followup.send(text, ephemeral=True)
 
     @event.command(name="вклад", description="Учесть вклад в событие")
     async def credit(

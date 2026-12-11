@@ -751,7 +751,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await choose_values(group_events, interaction, eid)
     card = interaction.edit_original_response.await_args.kwargs["view"]
     assert card.return_to is group_events
-    assert [r.name.split(" · ")[-1] for r in (await card.render()).fields] == ["Основная задача"]
+    assert [r.value.splitlines()[0] for r in (await card.render()).fields] == ["Основная задача"]
     await click_button(card, interaction, "Раскрыть")
     assert "Первая подзадача" in str(
         interaction.edit_original_response.await_args.kwargs["embed"].to_dict()
@@ -763,7 +763,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await set_task_stage(card, interaction, "completed")
     refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert any(
-        "Следующий уровень" in field.name and "Завершено" in field.value
+        "Следующий уровень" in field.value and "Завершено" in field.value
         for field in refreshed.fields
     )
     assert (await planner.task(grandchild))["state"] == "done"

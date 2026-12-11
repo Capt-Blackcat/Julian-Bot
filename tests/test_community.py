@@ -734,7 +734,7 @@ async def test_debug_roll_call_and_private_review_without_event(community_env):
     bot, guild, actor, member, absent, log, forum, *_ = community_env
     bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     install_commands(bot)
-    command = bot.tree.get_command("с").get_command("событие").get_command("тест")
+    command = bot.tree.get_command("с").get_command("сервис").get_command("тест_явки")
     i = SimpleNamespace(
         client=bot,
         guild=guild,

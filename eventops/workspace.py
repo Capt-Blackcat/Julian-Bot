@@ -1,15 +1,18 @@
 """Фильтры списков событий и личная панель /я."""
 
 import json
+import time
 
 import discord
 
 from .domain import (
+    ENTRY_NAMES,
     EVENT_SIDE,
     EVENT_STATES,
     TASK_GROUP,
     TASK_STATE_LABELS,
     UserError,
+    entry_kind,
     event_stage,
     task_code,
     task_filter_stage,
@@ -231,19 +234,23 @@ class MyWorkspace(ResultsView):
             rows = await self.bot.db.rows(
                 f"""
                 WITH personal AS (
-                    SELECT e.id,e.title,e.state,e.deadline,e.starts,{membership} AS groups,
+                    SELECT e.id,e.title,e.state,e.deadline,e.starts,e.project,{EVENT_SIDE} AS side,
+                        {TASK_GROUP.replace("t.event_id", "e.id")}, {membership} AS groups,
                         (e.creator_id=:uid AND :admin) AS created,
                         EXISTS (SELECT 1 FROM event_assignees
                             WHERE event_id=e.id AND user_id=:uid) OR {event_role}
                             OR e.lead_id=:uid AS assigned,
-                        (EXISTS (SELECT 1 FROM interests
+                        (EXISTS (SELECT 1 FROM meeting_invitees m
+                                 WHERE m.event_id=e.id AND m.revision=e.meeting_revision
+                                 AND m.user_id=:uid)
+                         OR EXISTS (SELECT 1 FROM interests
                                  WHERE event_id=e.discord_id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM event_credits
                                     WHERE event_id=e.id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM contribution_grants
                                     WHERE event_id=e.id AND user_id=:uid)) AS participating
-                    FROM events e WHERE e.archived=0 AND e.project=0
+                    FROM events e WHERE e.archived=0 AND (:admin OR e.project=0)
                     AND (:admin OR ({EVENT_SIDE}='MEM' AND
                         (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
                             WHERE event_id=e.id AND user_id=:uid AND status='present'))))
@@ -291,31 +298,98 @@ class MyWorkspace(ResultsView):
                 row["display_state"] = task_filter_stage(row)
                 row["label"] = TASK_STATE_LABELS[stage]
                 row["relation"] = "мне назначено" if row["assigned"] else "в моей работе"
+                if self.admin:
+                    if row["created_by_me"]:
+                        row["relation"] += " · создано мной"
+                    if row["delegated"]:
+                        row["relation"] += " · назначено мной другим"
                 if row["assigner"]:
                     row["relation"] += f" · назначил <@{row['assigner']}>"
         for row in rows:
             row["group_ids"] = json.loads(row["groups"]) if self.admin else []
             row["kind"] = kind
-            row["short_name"] = (
-                task_code(row)
-                if self.admin and kind == "task" and row["side"] == "ADM" and row["group_ids"]
-                else row["title"]
-            )
+            row["short_name"] = f"{task_code(row, row['side'])} · {row['title']}"
         return rows
 
     def summary(self, embed, tasks, events, deadlines):
-        for label, rows in (
-            ("📋 Мои задачи", tasks),
-            ("⏳ Ближайшие дедлайны", deadlines),
-            ("🧭 Я веду или создал", [r for r in events if r["assigned"] or r["created"]]),
-            ("🎟 Я участвую", [r for r in events if r["participating"]]),
-        ):
+        now = int(time.time())
+        active = sorted(
+            (
+                r
+                for r in tasks
+                if r["assigned"]
+                and r["display_state"] not in ("done", "canceled")
+                and r["parent_state"] not in ("done", "canceled")
+            ),
+            key=lambda r: (r["deadline"] is None, r["deadline"] or 0, r["id"]),
+        )
+        upcoming = sorted(
+            (
+                r
+                for r in events
+                if r["starts"]
+                and r["starts"] >= now
+                and r["state"] not in ("done", "canceled")
+                and not r["project"]
+            ),
+            key=lambda r: (r["starts"], r["id"]),
+        )
+        groups = [
+            ("⏳ Активное с дедлайном", deadlines),
+            ("📋 Мои активные задачи без срока", active),
+            ("🗓 Предстоящие миты и события" if self.admin else "🗓 Предстоящие события", upcoming),
+            ("🎟 Остальное участие", [r for r in events if r["participating"]]),
+        ]
+        if self.admin:
+            groups.extend(
+                (
+                    ("📨 Задачи, назначенные другим", [r for r in tasks if r["delegated"]]),
+                    (
+                        "🛠 Создано мной",
+                        [r for r in tasks if r["created_by_me"]]
+                        + [r for r in events if r["created"]],
+                    ),
+                    ("👥 Другие назначения", [r for r in events if r["assigned"]]),
+                )
+            )
+        seen = set()
+        sections = []
+        # Show upcoming events together, including those with a deadline.
+        upcoming_ids = {r["id"] for r in upcoming}
+        for label, rows in groups:
+            unique = []
+            for row in rows:
+                if rows is deadlines and row["kind"] == "event" and row["id"] in upcoming_ids:
+                    continue
+                key = (row["kind"], row["id"])
+                if key not in seen:
+                    unique.append(row)
+                    seen.add(key)
+            sections.append((label, unique))
+        page_size = 2
+        total = max(1, max((len(rows) + page_size - 1) // page_size for _, rows in sections))
+        self.page = min(self.page, total - 1)
+        for label, rows in sections:
             lines = []
-            for row in rows[:3]:
-                due = row["deadline"] or row["starts"]
-                when = f" · <t:{due}:d>" if due else ""
-                lines.append(f"**{escaped(row['short_name'])[:135]}**{when}")
-            embed.add_field(name=label, value="\n".join(lines) or "Пока нет", inline=False)
+            for row in rows[self.page * page_size : (self.page + 1) * page_size]:
+                due = f" · срок <t:{row['deadline']}:d>" if row["deadline"] else ""
+                start = (
+                    f" · <t:{row['starts']}:f>" if row["kind"] == "event" and row["starts"] else ""
+                )
+                kind = (
+                    ENTRY_NAMES[entry_kind(row)].capitalize() + " · "
+                    if row["kind"] == "event"
+                    else ""
+                )
+                lines.append(
+                    f"**{kind}{escaped(row['short_name'])[:220]}**{start}{due}\n"
+                    f"{row['label']} · {row['relation']}"
+                )
+            embed.add_field(
+                name=f"{label} · {len(rows)}", value="\n".join(lines) or "—", inline=False
+            )
+        self.page_controls(total, row=3)
+        embed.set_footer(text=f"Сводка · {self.page + 1}/{total}")
 
     async def render(self):
         from .dashboard import OrganizerDashboard, action
@@ -329,6 +403,7 @@ class MyWorkspace(ResultsView):
 
         roles = await member_roles(self.bot, self.user_id)
         tasks = await self.records("task", roles) if self.section != "event" else []
+        all_tasks = tasks
         tasks = [
             r
             for r in tasks
@@ -339,7 +414,7 @@ class MyWorkspace(ResultsView):
             )
         ]
         events = await self.records("event", roles) if self.section != "task" else []
-        if self.state_filter != "done":
+        if self.section != "overview" and self.state_filter != "done":
             events = [r for r in events if r["state"] != "done"]
         deadlines = sorted(
             (
@@ -350,15 +425,7 @@ class MyWorkspace(ResultsView):
             key=lambda row: row["deadline"],
         )
         if self.section == "overview":
-            active = sorted(
-                (r for r in tasks if r["display_state"] not in ("done", "canceled")),
-                key=lambda r: (r["deadline"] is None, r["deadline"] or 0, r["id"]),
-            )
-            current_events = sorted(
-                events,
-                key=lambda r: (r["state"] in ("done", "canceled"), (r["starts"] or 2**62), r["id"]),
-            )
-            self.summary(embed, active, current_events, deadlines)
+            self.summary(embed, all_tasks, events, deadlines)
         else:
             rows = filter_rows(
                 {"task": tasks, "event": events, "due": deadlines}[self.section], self
@@ -369,8 +436,9 @@ class MyWorkspace(ResultsView):
             ("Задачи", "📋", "task"),
             ("Миты и события" if self.admin else "События", "🗓", "event"),
         ]
+        sections = [("Сводка", "🧭", "overview"), *sections]
         if self.admin:
-            sections = [("Сводка", "🧭", "overview"), *sections, ("Дедлайны", "⏳", "due")]
+            sections.append(("Дедлайны", "⏳", "due"))
         for label, emoji, section in sections:
 
             async def flip(interaction, target=section):
@@ -410,9 +478,7 @@ class MyWorkspace(ResultsView):
             due = row["deadline"] or row["starts"]
             when = f" · <t:{due}:f>" if due else ""
             embed.add_field(
-                name=escaped(row["short_name"])
-                if row["short_name"] != row["title"]
-                else f"#{row['id']} · {escaped(row['title'])}"[:256],
+                name=escaped(row["short_name"])[:256],
                 value=f"{row['label']}{when} · {row['relation']}",
                 inline=False,
             )

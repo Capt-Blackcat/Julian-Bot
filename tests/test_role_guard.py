@@ -104,7 +104,7 @@ async def test_owner_delegation_and_recheck(server):
     bot, i, roles, _ = server
     service = bot.tree.get_command("с").get_command("сервис")
     lock = service.get_command("заблокировать")
-    for cmd in [lock, service.get_command("командор"), service.get_command("восстановить")]:
+    for cmd in [lock, service.get_command("куратор"), service.get_command("восстановить")]:
         with pytest.raises(discord.app_commands.CheckFailure):
             await cmd._check_can_run(i)
     for rid in [7, 8, 11]:
@@ -117,7 +117,7 @@ async def test_owner_delegation_and_recheck(server):
         safe_role(bot, i.guild, 9)
     assert await lock._check_can_run(i)
     with pytest.raises(discord.app_commands.CheckFailure):
-        await service.get_command("командор")._check_can_run(i)
+        await service.get_command("куратор")._check_can_run(i)
     await lock.callback(i)
     view = i.response.send_message.await_args.kwargs["view"]
     i.user.roles = []

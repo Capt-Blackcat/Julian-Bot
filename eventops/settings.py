@@ -15,7 +15,6 @@ SETTING_KEYS = {
     "support_forum_id",
     "support_roles",
     "denied_channel_id",
-    "setup_role_id",
     "organizer_role_id",
     "event_role_id",
     "timezone",
@@ -65,7 +64,7 @@ def validate_settings(guild, values):
     if values["voice_channel_id"]:
         channel = guild.get_channel(values["voice_channel_id"])
         if (
-            not isinstance(channel, discord.VoiceChannel)
+            not isinstance(channel, (discord.VoiceChannel, discord.StageChannel))
             or not channel.permissions_for(guild.me).view_channel
         ):
             raise UserError("Выбери голосовой канал, доступный Julian.")
@@ -74,7 +73,7 @@ def validate_settings(guild, values):
 async def load_settings(bot):
     values = await bot.db.one(
         "SELECT organizer_role_id,event_role_id,timezone,voice_channel_id,revision,"
-        "restriction_role_id,setup_role_id FROM instance WHERE id=1"
+        "restriction_role_id,setup_role_id,curator_user_id FROM instance WHERE id=1"
     )
     bot.config = replace(
         bot.config,
@@ -83,6 +82,7 @@ async def load_settings(bot):
         timezone=timezone(values["timezone"]) if values["timezone"] else bot.config.timezone,
         voice_channel_id=values["voice_channel_id"],
         setup_role_id=values["setup_role_id"],
+        curator_user_id=values["curator_user_id"],
     )
     bot.community.profiles.timezone = bot.config.timezone
     return values
@@ -138,7 +138,7 @@ async def save_settings(bot, guild, actor, revision, updates):
             if updates.get(key) and (
                 updates[key] in json.loads(current["moderation_roles"])
                 or updates[key] in json.loads(current["support_roles"])
-                or updates[key] == current["commander_role_id"]
+                or updates[key] == current["setup_role_id"]
                 or await conn.execute_fetchall(
                     "SELECT 1 FROM role_guard WHERE role_id=?", (updates[key],)
                 )
@@ -185,7 +185,6 @@ async def save_settings(bot, guild, actor, revision, updates):
             guild.id,
             detail,
         )
-    bot.config = replace(bot.config, setup_role_id=effective["setup_role_id"])
     await load_settings(bot)
     if "support_roles" in updates:
         from .role_guard import refresh_protection
@@ -218,17 +217,15 @@ def install_setup(bot, org):
     async def setup(
         interaction: discord.Interaction,
         организаторы: discord.Role | None = None,
-        куратор: discord.Role | None = None,
         ивентовая_роль: discord.Role | None = None,
         часовой_пояс: str | None = None,
-        голосовой: discord.VoiceChannel | None = None,
+        голосовой: discord.VoiceChannel | discord.StageChannel | None = None,
     ):
         require_setup(bot, interaction)
         updates = {
             k: v
             for k, v in (
                 ("organizer_role_id", организаторы.id if организаторы else None),
-                ("setup_role_id", куратор.id if куратор else None),
                 ("event_role_id", ивентовая_роль.id if ивентовая_роль else None),
                 ("timezone", часовой_пояс),
                 ("voice_channel_id", голосовой.id if голосовой else None),

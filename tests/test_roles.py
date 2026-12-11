@@ -570,9 +570,18 @@ def test_second_local_instance_blocked_until_first_closes(tmp_path):
     acquire_instance(10, 20, tmp_path).close()
 
 
-async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(db):
+@pytest.mark.parametrize(
+    ("channel_type", "entity_type"),
+    [
+        (discord.VoiceChannel, discord.EntityType.voice),
+        (discord.StageChannel, discord.EntityType.stage_instance),
+    ],
+)
+async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(
+    db, channel_type, entity_type
+):
     guild = Guild([])
-    channel = Mock(spec=discord.VoiceChannel, id=77)
+    channel = Mock(spec=channel_type, id=77)
     guild.get_channel = {77: channel}.get
     start = int(time.time()) + 7_200
     native = NativeEvent(500, end=start + 5_400)
@@ -602,7 +611,7 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
     assert results[0] == 500 and isinstance(results[1], UserError)
     guild.create_scheduled_event.assert_awaited_once()
     options = guild.create_scheduled_event.await_args.kwargs
-    assert options["channel"] is channel and options["entity_type"] == discord.EntityType.voice
+    assert options["channel"] is channel and options["entity_type"] == entity_type
     assert "location" not in options
     assert options["description"] == native.description and options["image"] == image
     assert options["end_time"] == native.end_time

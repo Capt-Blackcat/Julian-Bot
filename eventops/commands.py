@@ -6,7 +6,7 @@ from discord import app_commands
 from .access import require_home, require_setup
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
-from .domain import TASK_STATE_LABELS, TASK_STATES, UserError, group_key, task_stage
+from .domain import TASK_STATE_LABELS, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
 from .notifications import (
     REMINDER_TYPES,
@@ -263,7 +263,7 @@ def install_commands(bot):
         interaction: discord.Interaction,
         событие: int,
         начало: str | None = None,
-        канал: discord.VoiceChannel | None = None,
+        канал: discord.VoiceChannel | discord.StageChannel | None = None,
         обложка: discord.Attachment | None = None,
         пост_канал: discord.TextChannel | None = None,
         пост_роль: discord.Role | None = None,
@@ -496,7 +496,8 @@ def install_commands(bot):
 
     @service.command(name="статус", description="Права и сверка подписок")
     async def status(interaction: discord.Interaction):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         issue = "Права роли в порядке"
         try:
             bot.roles.role(interaction.guild)
@@ -536,7 +537,8 @@ def install_commands(bot):
     @service.command(name="сверить", description="Сверить роли по подпискам")
     @app_commands.checks.cooldown(1, 60, key=lambda i: i.guild_id)
     async def reconcile(interaction: discord.Interaction):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         success = await bot.roles.reconcile()
         await interaction.followup.send(
             "Сверка завершена."
@@ -646,9 +648,6 @@ def install_commands(bot):
     from .manage import install_management
 
     install_management(bot, service)
-    from .feedback_setup import install_feedback_setup
-
-    install_feedback_setup(bot, org)
     from .role_admin import install_roles
 
     install_roles(bot, org)
@@ -678,7 +677,10 @@ def install_commands(bot):
     for command in org.walk_commands():
         if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
-                0, {"джул": check_setup, "игрок": check_player}.get(command.name, check_org)
+                0,
+                {"джул": check_setup, "игрок": check_player}.get(
+                    command.name, check_setup if command.parent is service else check_org
+                ),
             )
     bot.tree.add_command(org)
     from .command_hints import describe_options
@@ -742,11 +744,7 @@ class AssignedView(ResultsView):
                 f"<@{task['assigned_by']}>" if task["assigned_by"] is not None else "Нет записи"
             )
             embed.add_field(
-                name=(
-                    task_code(task)
-                    if task["side"] == "ADM"
-                    else f"{TASK_STATES[task_stage(task)]} {task['title']}"
-                ),
+                name=f"{task_code(task, task['side'])} · {escaped(task['title'])}"[:256],
                 value=(
                     f"{TASK_STATE_LABELS[task_stage(task)]} · "
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"

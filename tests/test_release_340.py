@@ -54,6 +54,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         client=bot,
         guild=guild,
         guild_id=7,
+        created_at=discord.utils.utcnow(),
         user=user,
         response=SimpleNamespace(
             defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: False
@@ -83,12 +84,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         user.roles = []
         for command in adm.walk_commands():
             if isinstance(command, discord.app_commands.Command):
-                if command is adm.get_command("джул") or command.qualified_name in {
-                    "с сервис командор",
-                    "с сервис заблокировать",
-                    "с сервис восстановить",
-                    "с сервис стереть",
-                }:
+                if command.name == "джул" or command.qualified_name.startswith("с сервис "):
                     assert await command._check_can_run(interaction)
                 else:
                     with pytest.raises(discord.app_commands.CheckFailure):

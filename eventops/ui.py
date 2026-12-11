@@ -277,7 +277,7 @@ def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
                 dates += f" · срок до {stamp(row['deadline'], tz)}"
             kind = "Проект " if row.get("project") else "Мит " if row.get("side") == "ADM" else ""
             lines.append(
-                f"**{kind}#{row['id']} · {escaped(row['title'])[:185]}**\n"
+                f"**{kind}{task_code(row, row['side'])} · {escaped(row['title'])[:185]}**\n"
                 f"{dates}\n{display_groups(row, 85)} · {EVENT_STATES[row['state']]}"
                 f" · {owner}"
             )
@@ -718,7 +718,8 @@ class TaskView(SafeView):
         if self.selected not in {r["id"] for r, _ in page_rows}:
             self.selected = page_rows[0][0]["id"] if page_rows else None
         embed = discord.Embed(
-            title=f"Событие #{event['id']} · {event['title']}"[:256], color=0xA878FF
+            title=f"Событие {task_code(event, event['side'])} · {event['title']}"[:256],
+            color=0xA878FF,
         )
         done = sum(r["state"] == "done" for r in self.rows)
         blocked = sum(bool(r["problem"]) for r in self.rows)
@@ -734,7 +735,7 @@ class TaskView(SafeView):
         )
         if event["side"] == "ADM":
             heading = "Проект" if event["project"] else "Задачи мита"
-            embed.title = f"{heading} #{event['id']} · {event['title']}"[:256]
+            embed.title = f"{heading} {task_code(event, event['side'])} · {event['title']}"[:256]
             embed.description = (
                 f"**ADM · {display_groups(event)}** · выполнено {done}/{len(self.rows)}"
             )
@@ -757,13 +758,9 @@ class TaskView(SafeView):
             stage = task_stage(row)
             status = TASK_STATE_LABELS[stage]
             indent = " " * depth
-            project_title = f"{indent}{escaped(row['title'])}\n" if event["project"] else ""
+            project_title = f"{indent}{escaped(row['title'])}\n"
             embed.add_field(
-                name=(
-                    f"{indent}{branch}{TASK_STATES[stage]} {task_code(row)}"
-                    if event["side"] == "ADM"
-                    else f"{indent}{branch}{TASK_STATES[stage]} #{row['id']} · {row['title']}"
-                ),
+                name=(f"{indent}{branch}{TASK_STATES[stage]} {task_code(row, event['side'])}"),
                 value=(
                     f"{project_title}{indent}**{status}** · {parent}{owner}{deadline}{dependency}"
                     f"{assignment_line(row)}{problem}"
@@ -940,6 +937,16 @@ class TaskView(SafeView):
 
         actions.callback = open_actions
         self.add_item(actions)
+        if event["state"] == "done":
+            from .feedback_setup import EventFeedbackView
+
+            async def open_feedback(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await replace_view(interaction, EventFeedbackView(self))
+
+            button = discord.ui.Button(label="Отзывы", emoji="💬", row=2)
+            button.callback = open_feedback
+            self.add_item(button)
         if event["discord_id"] and event["state"] != "canceled":
             self.add_item(
                 discord.ui.Button(
@@ -1106,7 +1113,7 @@ class EventActions(SafeView):
         name = ENTRY_NAMES[kind].capitalize()
         team = "Приглашённые" if meet else "Ответственные"
         embed = discord.Embed(
-            title=f"{name} #{self.event_id} · {event['title']}"[:256],
+            title=f"{name} {task_code(event, event['side'])} · {event['title']}"[:256],
             description=f"**{event['side']} · {EVENT_STATES[event['state']]}**\n"
             f"{team} · {display_people(event, limit=8)}",
             color=0xA878FF,
@@ -1164,6 +1171,16 @@ class EventActions(SafeView):
                 continue
             button = discord.ui.Button(label=label, emoji=emoji, row=1)
             button.callback = callback
+            self.add_item(button)
+        if kind == "event":
+            from .feedback_setup import EventFeedbackView
+
+            async def feedback(interaction):
+                require_organizer(self.bot, interaction, user_id=self.user_id)
+                await replace_view(interaction, EventFeedbackView(self))
+
+            button = discord.ui.Button(label="Отзывы", emoji="💬", row=1)
+            button.callback = feedback
             self.add_item(button)
         edit_event = discord.ui.Button(label=f"Редактировать {ENTRY_NAMES[kind]}", emoji="✏️", row=3)
 
@@ -1350,7 +1367,8 @@ class CardAnnouncement(discord.ui.Modal, title="1 из 2 · Подтвердит
 
         self.card, self.event, self.role = card, event, post[1]
         self.voice = channel_select(
-            [discord.ChannelType.voice], getattr(card.bot.config, "voice_channel_id", None)
+            [discord.ChannelType.voice, discord.ChannelType.stage_voice],
+            getattr(card.bot.config, "voice_channel_id", None),
         )
         self.post = channel_select(list(TEXT_CHANNEL_TYPES), post[0])
         for selector, label in (

@@ -265,6 +265,13 @@ class DebugAttendance(AttendanceView):
         super().__init__(bot, actor, None, [actor])
         self.request_id = request_id
 
+    async def check(self, interaction):
+        from .access import require_setup
+
+        require_setup(self.bot, interaction)
+        if interaction.user.id != self.user_id:
+            raise UserError("Открой свой тест явки.")
+
     def debug_controls(self, embed):
         from .ui import default_users
 

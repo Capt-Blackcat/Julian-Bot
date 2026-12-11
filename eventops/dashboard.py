@@ -4,10 +4,9 @@ import discord
 
 from .access import can_setup, require_setup
 from .attendance import reputation_name
-from .community import postable_channel, review_scores
+from .community import postable_channel
 from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed
 from .domain import UserError
-from .feedback_setup import FeedbackTemplate
 from .profile_layout import SECTIONS, select_fields
 from .profiles import checked_emoji
 from .select_search import SearchableSelect
@@ -103,9 +102,7 @@ class OrganizerDashboard(SafeView):
             ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
             ("Репутация", "⚖️", 1, lambda: ReputationView(bot, uid)),
             ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),
-            ("Отзывы", "💬", 1, lambda: ReviewDashboard(self)),
             ("Вклады", "🏅", 1, lambda: ContributionCatalog(self)),
-            ("Настройки", "⚙️", 2, lambda: SettingsDashboard(self)),
         ):
             follow(self, label, emoji, row, factory)
         from .moderation import can_manage
@@ -115,6 +112,9 @@ class OrganizerDashboard(SafeView):
             require_organizer(bot, i, user_id=uid)
             await replace_view(i, PlayerCatalog(bot, uid, moderation=await can_manage(bot, i)))
 
+        guild = bot.get_guild(bot.config.guild_id)
+        if guild and can_setup(bot, getattr(guild, "get_member", lambda _: None)(uid)):
+            follow(self, "Настройки", "⚙️", 2, lambda: SettingsDashboard(self))
         action(self, "Участники", "👥", 1, catalog)
         return embed
 
@@ -480,54 +480,6 @@ class ContributionArchive(SafeView):
         button = action(self, "Подтвердить удаление", "🗑️", 0, confirm)
         button.style = discord.ButtonStyle.danger
         add_back_button(self, self.parent, label="Отмена", row=0, close=True)
-        return embed
-
-
-class ReviewDashboard(OrganizerCatalog):
-    async def render(self):
-        rows = await self.bot.db.rows(
-            "SELECT e.id,e.title AS name,count(f.id) AS reviews FROM event_closures c "
-            "JOIN events e ON e.id=c.event_id LEFT JOIN feedback f ON f.event_id=e.id "
-            "WHERE e.archived=0 GROUP BY e.id "
-            "ORDER BY coalesce(e.starts,c.closed_at) DESC,e.id DESC"
-        )
-        self.clear_items()
-        shown = self.choose(rows, placeholder="Сводка по событию")
-        embed = discord.Embed(
-            title="💬 Отзывы",
-            color=ADM_COLOR,
-            description="\n".join(
-                f"**{escaped(r['name'])}** · {r['reviews']} отзывов" for r in shown
-            )
-            or "Сводка появится после закрытия первого события.",
-        )
-        selected = next((r for r in shown if r["id"] == self.selected), None)
-        if selected and selected["reviews"]:
-            ratings = await self.bot.db.rows(
-                "SELECT ratings FROM feedback WHERE event_id=?", (self.selected,)
-            )
-            scores = {}
-            for row in ratings:
-                for label, rating in review_scores(row["ratings"]).items():
-                    scores.setdefault(label, []).append(rating)
-            embed.add_field(
-                name=escaped(selected["name"])[:256],
-                value=" · ".join(
-                    f"{label} **{sum(values) / len(values):.1f}/5**"
-                    for label, values in scores.items()
-                )
-                if scores
-                else "Собраны текстовые комментарии.",
-                inline=False,
-            )
-        guild = self.bot.get_guild(self.bot.config.guild_id)
-        if guild and can_setup(self.bot, guild.get_member(self.user_id)):
-
-            async def template(interaction):
-                require_setup(self.bot, interaction)
-                await interaction.response.send_modal(await FeedbackTemplate.build(self))
-
-            action(self, "Шаблон", "⚙️", 1, template)
         return embed
 
 

@@ -42,7 +42,7 @@ async def test_calendar_pagination_does_not_drop_events(planner):
         embed, actual, total = calendar_embed(rows, ZoneInfo("UTC"), private=True, page=page)
         assert actual == page and total == 3
         assert len(embed) <= 6000
-        count += embed.description.count("**#")
+        count += embed.description.count("**MEM-")
     assert count == 19
 
 
@@ -173,7 +173,7 @@ async def test_command_tree_constructs_and_serializes():
     assert {name for _, _, entries in HELP_SECTIONS for name, _ in entries} == registered
     assert "с сервис откат" not in documented
     found = view.render(interaction, query="форум")
-    assert any(field.name == "/с отзывы" for field in found.fields)
+    assert any(field.name == "/с события" for field in found.fields)
     interaction.user = member([])
     assert not view.render(interaction, query="форум").fields
     assert bot.tree.get_command("помощь").callback is bot.tree.get_command("help").callback

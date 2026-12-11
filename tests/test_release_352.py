@@ -190,32 +190,34 @@ async def test_setup_command_and_help_follow_curator_role_after_restart(tmp_path
     try:
         group = bot.tree.get_command("с")
         setup = group.get_command("джул")
-        assert await setup._check_can_run(it)
-        await bot.tree.get_command("помощь").callback(it)
-        help_view = it.response.send_message.await_args.kwargs["view"]
-        entry = next(
-            c for c in help_view.children if getattr(c, "label", None) == "Настройка Julian"
-        )
-        await entry.callback(it)
-        stale = it.response.edit_message.await_args.kwargs["view"]
-        assert isinstance(stale, SetupWizard)
-        await setup.callback(it, куратор=role)
-        confirm = it.followup.send.await_args.kwargs["view"]
-        await confirm.confirm.callback(it)
+        from eventops.role_guard import appoint
+
+        with pytest.raises(discord.app_commands.CheckFailure):
+            await setup._check_can_run(it)
+        assigned = Mock(spec=discord.Member, id=23, roles=[], bot=False)
+        guild.fetch_member = AsyncMock(return_value=assigned)
+        bot.get_guild = lambda _: guild
+        await appoint(bot, guild, guild.owner_id, role.id, assigned.id)
         assert bot.config.setup_role_id == 17
-        with pytest.raises(UserError, match="Куратор"):
-            stale.check(it)
         with pytest.raises(discord.app_commands.CheckFailure):
             await setup._check_can_run(it)
         user.roles = [role]
         assert await setup._check_can_run(it)
+        service = group.get_command("сервис")
+        assert await service.get_command("заблокировать")._check_can_run(it)
+        await setup.callback(it)
+        stale = it.followup.send.await_args.kwargs["view"]
+        assert isinstance(stale, SetupWizard)
+        user.roles = []
+        with pytest.raises(UserError, match="Куратор"):
+            stale.check(it)
+        it.user = assigned
+        assert await setup._check_can_run(it)
+        assert await service.get_command("заблокировать")._check_can_run(it)
         with pytest.raises(discord.app_commands.CheckFailure):
             await group.get_command("панель")._check_can_run(it)
-        user.id = guild.owner_id
-        user.roles = [org]
-        assert await group.get_command("панель")._check_can_run(it)
-        with pytest.raises(discord.app_commands.CheckFailure):
-            await setup._check_can_run(it)
+        it.user = Mock(spec=discord.Member, id=guild.owner_id, roles=[], bot=False)
+        assert await setup._check_can_run(it)
     finally:
         await bot.close()
     restarted = EventBot(cfg)
@@ -223,6 +225,7 @@ async def test_setup_command_and_help_follow_curator_role_after_restart(tmp_path
     try:
         await load_settings(restarted)
         assert restarted.config.setup_role_id == 17
+        assert restarted.config.curator_user_id == 23
     finally:
         await restarted.close()
 
