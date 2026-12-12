@@ -160,13 +160,18 @@ async def save_group_reminder(
         )
 
 
-def destination(guild, channel_id, role_id=None, *, actor=None):
+def destination(guild, channel_id, role_id=None, *, actor=None, publication_role_id=None):
     channel = guild.get_channel(channel_id)
     if not isinstance(channel, discord.TextChannel) or channel.type not in TEXT_CHANNEL_TYPES:
         raise UserError("Выбери текстовый канал.")
     if actor is not None:
         access = channel.permissions_for(actor)
-        if not access.view_channel or not access.send_messages:
+        delegated = (
+            channel.type == discord.ChannelType.news
+            and publication_role_id not in (None, guild.id)
+            and any(r.id == publication_role_id for r in getattr(actor, "roles", ()))
+        )
+        if not access.view_channel or not (access.send_messages or delegated):
             raise UserError("У тебя нет доступа к отправке в этот канал.")
     permissions = channel.permissions_for(guild.me)
     if not permissions.view_channel or not permissions.send_messages:
@@ -181,6 +186,17 @@ def destination(guild, channel_id, role_id=None, *, actor=None):
                 "Проверь её настройки или права в канале."
             )
     return channel, role
+
+
+async def publication_destination(bot, guild, channel_id, role_id=None, *, actor):
+    settings = await bot.db.one("SELECT publication_role_id FROM instance WHERE id=1")
+    return destination(
+        guild,
+        channel_id,
+        role_id,
+        actor=actor,
+        publication_role_id=(settings or {}).get("publication_role_id"),
+    )
 
 
 def event_destination(guild, channel_id, role_id=None, *, actor=None):
