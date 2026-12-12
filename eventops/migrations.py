@@ -2,6 +2,7 @@
 
 # Each numbered block is committed together with user_version under BEGIN IMMEDIATE.
 MIGRATIONS = {
+    40504: ("ALTER TABLE instance ADD COLUMN publication_role_id INTEGER",),
     30102: (
         "ALTER TABLE tasks ADD COLUMN conclusion TEXT "
         "CHECK(conclusion IS NULL OR conclusion IN ('completed','canceled'))",
