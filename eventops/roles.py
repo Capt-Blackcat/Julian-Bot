@@ -20,6 +20,7 @@ from .domain import (
     require_event,
 )
 from .publication import UnconfirmedPublication, link_receipt, reason, recover_receipt
+from .reputation import admission_mode, decline, policy
 
 log = logging.getLogger(__name__)
 DISCORD_EVENT_TITLE_LIMIT = 100
@@ -87,20 +88,44 @@ class RoleSync:
             raise RuntimeError("Выберите отдельную роль участника без административных разрешений.")
         return role
 
+    async def entitled(self, now, uid=None):
+        async with self.db.lock:
+            cfg, _ = await policy(self.db.conn)
+            rows = await self.db.conn.execute_fetchall(
+                """SELECT i.user_id,e.id AS event_id,0 AS hold FROM interests i
+                   JOIN role_events n ON n.id=i.event_id
+                   LEFT JOIN events e ON e.discord_id=n.id AND e.archived=0
+                   WHERE n.status IN ('scheduled','active') AND (n.ends IS NULL OR n.ends>?)
+                   AND (? IS NULL OR i.user_id=?)
+                   UNION ALL
+                   SELECT r.user_id,c.event_id,1 FROM roster r
+                   JOIN event_closures c ON c.event_id=r.event_id
+                   JOIN events e ON e.id=c.event_id AND e.discord_id IS NOT NULL
+                   WHERE c.hold_until>? AND c.recorded_at IS NULL
+                   AND (? IS NULL OR r.user_id=?)
+                   UNION ALL
+                   SELECT a.user_id,c.event_id,1 FROM attendance a
+                   JOIN event_closures c ON c.event_id=a.event_id
+                   JOIN events e ON e.id=c.event_id AND e.discord_id IS NOT NULL
+                   WHERE c.hold_until>? AND a.status='present'
+                   AND (? IS NULL OR a.user_id=?)""",
+                (now, uid, uid, now, uid, uid, now, uid, uid),
+            )
+            eligible = set()
+            for row in rows:
+                user_id = row["user_id"]
+                if user_id in eligible:
+                    continue
+                mode = await admission_mode(self.db.conn, user_id, row["event_id"], now, cfg)
+                if mode in ("open", "warn") or row["hold"] and mode != "sanction":
+                    eligible.add(user_id)
+            return eligible
+
     async def apply_user(self, guild, user_id):
         if not self.bot.config.event_role_id:
             return
         role = self.role(guild)
-        now = int(time.time())
-        wanted = await self.db.one(
-            """SELECT 1 FROM interests i JOIN role_events e ON i.event_id=e.id
-             WHERE i.user_id=? AND e.status IN ('scheduled','active')
-             AND (e.ends IS NULL OR e.ends>?) AND NOT EXISTS (
-                SELECT 1 FROM reputation r WHERE r.user_id=i.user_id
-                AND r.blocked_until>?
-             ) LIMIT 1""",
-            (user_id, now, now),
-        )
+        wanted = user_id in await self.entitled(int(time.time()), user_id)
         try:
             # A fresh member avoids stale role caches on rapid add/remove interactions.
             member = await guild.fetch_member(user_id)
@@ -146,9 +171,28 @@ class RoleSync:
                     )
                     new_subscription = bool(cur.rowcount)
                 else:
-                    await conn.execute(
+                    removed = await conn.execute(
                         "DELETE FROM interests WHERE event_id=? AND user_id=?", (event.id, user_id)
                     )
+                    if removed.rowcount:
+                        linked = await fetch_one(
+                            conn,
+                            "SELECT id,starts FROM events WHERE discord_id=? AND archived=0",
+                            (event.id,),
+                        )
+                        now = int(time.time())
+                        if (
+                            linked
+                            and linked["starts"]
+                            and await admission_mode(
+                                conn,
+                                user_id,
+                                linked["id"],
+                                now,
+                            )
+                            in ("open", "warn")
+                        ):
+                            await decline(conn, linked["id"], user_id, linked["starts"], now)
             try:
                 granted = await self.apply_user(guild, user_id)
             except (discord.HTTPException, RuntimeError) as exc:
@@ -232,10 +276,15 @@ class RoleSync:
             people = {user.id async for user in native.users(limit=None) if not user.bot}
         except discord.HTTPException as exc:
             raise event_request_error(exc) from exc
-        blocked = await self.db.rows(
-            "SELECT user_id FROM reputation WHERE blocked_until>?", (int(time.time()),)
-        )
-        return event, people.difference(row["user_id"] for row in blocked), native
+        async with self.db.lock:
+            cfg, _ = await policy(self.db.conn)
+            people = {
+                uid
+                for uid in people
+                if await admission_mode(self.db.conn, uid, event_id, int(time.time()), cfg)
+                in ("open", "warn")
+            }
+        return event, people, native
 
     async def preview_attendance(self, event_id):
         async with self.lock:
@@ -243,7 +292,7 @@ class RoleSync:
             return event, candidates
 
     async def complete_with_attendance(
-        self, event_id, actor, expected, absent, additional, *, excused=()
+        self, event_id, actor, expected, absent, additional, *, excused=(), bonuses=None
     ):
         async with self.lock:
             event, candidates, native = await self.completion_plan(event_id)
@@ -252,6 +301,13 @@ class RoleSync:
             absent = set(absent)
             if not absent <= candidates or not set(excused) <= candidates or set(excused) & absent:
                 raise UserError("В списке отсутствующих есть участник вне списка записи.")
+            if bonuses:
+                from .reputation import rules
+
+                async with self.db.lock:
+                    enabled = {r["key"] for r in await rules(self.db.conn, "distinction")}
+                if any(rule not in enabled for rule, _ in bonuses.values()):
+                    raise UserError("Одно из правил награды изменилось. Открой ведомость заново.")
             if native:
                 # Save the last complete Discord snapshot before changing its status.
                 # If the API response is lost, the gateway/recovery path can still freeze this list.
@@ -293,8 +349,15 @@ class RoleSync:
                 absent,
                 additional,
                 excused=excused,
+                bonuses=bonuses,
             )
             self.requested = True
+            if native and self.initialized:
+                for uid in absent | set(excused):
+                    try:
+                        await self.apply_user(self.announcement_guild(), uid)
+                    except (discord.HTTPException, RuntimeError) as exc:
+                        self.failed(exc)
             return result
 
     async def reconcile(self):
@@ -384,17 +447,10 @@ class RoleSync:
                                 "discord.unavailable",
                                 {"reason": "Завершено или удалено, пока бот был офлайн"},
                             )
-                blocked = await self.db.rows(
-                    "SELECT user_id FROM reputation WHERE blocked_until>?", (now,)
-                )
                 self.initialized = True
                 self.requested = False
                 failed = False
-                desired = (
-                    {user for _, user in interests} - {row["user_id"] for row in blocked}
-                    if role
-                    else set()
-                )
+                desired = await self.entitled(now) if role else set()
                 for user_id in holders ^ desired:
                     try:
                         granted = await self.apply_user(guild, user_id)

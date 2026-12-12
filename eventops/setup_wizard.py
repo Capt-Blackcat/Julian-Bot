@@ -61,8 +61,14 @@ SECTIONS = (
         "Критерии оценки, комментарии и анонимность",
         "отзывы о событии фидбек оценки вопросы анонимно анонимность форма критерии",
     ),
+    (
+        "Репутация",
+        "⚖️",
+        "Баллы, допуск, восстановление и уведомления",
+        "баланс штраф награда вклад нарушение доступ допуск неявка",
+    ),
 )
-GROUPS, ROLES, CHANNELS, TIMEZONE, REMINDERS, REVIEWS = range(len(SECTIONS))
+GROUPS, ROLES, CHANNELS, TIMEZONE, REMINDERS, REVIEWS, REPUTATION = range(len(SECTIONS))
 PAGE_SIZE = 25
 
 
@@ -213,7 +219,7 @@ class SetupWizard(SafeView):
             self.modal("Доступ к модерации", ModerationSettings, emoji="⚖️")
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
             guild = self.bot.get_guild(self.bot.config.guild_id)
-            self.modal("Сроки и санкции", PolicyForm.build, emoji="⏳")
+            self.modal("Сроки хранения", PolicyForm.build, emoji="⏳")
             if guild and guild.owner_id == self.user_id:
                 self.modal("Служебные роли", OwnerRoles, emoji="🛡️")
         elif self.step == CHANNELS:
@@ -224,6 +230,16 @@ class SetupWizard(SafeView):
                 f"Так Julian читает даты и время. Примеры: {EXAMPLES}."
             )
             self.modal("Изменить пояс", TimezoneForm, emoji="🌍")
+        elif self.step == REPUTATION:
+            from .reputation_ui import PolicyPanel
+
+            embed.description = "Общий баланс сервера влияет на доступ к событиям MEM."
+
+            async def reputation(i):
+                self.check(i)
+                await replace_view(i, PolicyPanel(self))
+
+            self.action("Настройки репутации", reputation, row=2, emoji="⚖️")
         else:
             embed.description = (
                 "После сверки явки Julian предложит участникам эту форму. "
@@ -689,13 +705,10 @@ class RolesForm(WizardForm, title="Роли Julian"):
         await self.update(interaction, updates)
 
 
-class PolicyForm(WizardForm, title="Сроки и санкции в днях"):
+class PolicyForm(WizardForm, title="Сроки хранения в днях"):
     fields = {
         "undo_days": ("Срок отката", 90),
         "feedback_days": ("Приём отзывов", 90),
-        "rep_first": ("Первая санкция за неявки", 90),
-        "rep_extra": ("Продление за неявки", 30),
-        "rep_max": ("Предельный срок за неявки", 90),
     }
 
     @classmethod
@@ -721,13 +734,11 @@ class PolicyForm(WizardForm, title="Сроки и санкции в днях"):
             label, limit = self.fields[k]
             if not 1 <= value <= limit:
                 raise UserError(f"{label} · от 1 до {limit} дней.")
-        if values["rep_first"] > values["rep_max"]:
-            raise UserError("Первый срок превышает предельный.")
         await self.defer_checked(i)
         async with w.bot.db.transaction() as conn:
             cur = await conn.execute(
-                "UPDATE instance SET undo_days=?,feedback_days=?,rep_first=?,"
-                "rep_extra=?,rep_max=?,revision=revision+1 WHERE id=1 AND revision=?",
+                "UPDATE instance SET undo_days=?,feedback_days=?,revision=revision+1 "
+                "WHERE id=1 AND revision=?",
                 (*values.values(), self.revision),
             )
             if not cur.rowcount:

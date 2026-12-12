@@ -402,6 +402,7 @@ class ContributionRecipients(ResultsView):
         self.parent, self.selected, self.present = parent, selected, present
         self.event_id = None
         self.users = []
+        self.reputation_rule = None
 
     async def render(self):
         from .domain import EVENT_SIDE, task_code
@@ -469,6 +470,22 @@ class ContributionRecipients(ResultsView):
         members.callback = pick
         self.add_item(members)
 
+        if self.present:
+            from .reputation_ui import load_rules, rule_picker
+
+            entries = await load_rules(self.bot.db, "community")
+            if entries:
+                selected = rule_picker(entries, optional=True, selected=self.reputation_rule, row=3)
+
+                async def award(i):
+                    require_organizer(self.bot, i, user_id=self.user_id)
+                    self.reputation_rule = next(iter(selected.values), None)
+                    await replace_view(i, self)
+
+                selected.placeholder = "Добавить баллы за вклад"
+                selected.callback = award
+                self.add_item(selected)
+
         async def confirm(i):
             require_organizer(self.bot, i, user_id=self.user_id)
             if not self.users:
@@ -478,7 +495,12 @@ class ContributionRecipients(ResultsView):
             profiles = self.bot.community.profiles
             if legacy:
                 await profiles.event_credits_batch(
-                    self.event_id, self.users, legacy, self.user_id, present=self.present
+                    self.event_id,
+                    self.users,
+                    legacy,
+                    self.user_id,
+                    present=self.present,
+                    reputation_rule=self.reputation_rule,
                 )
             else:
                 await profiles.set_contributions(
@@ -487,7 +509,9 @@ class ContributionRecipients(ResultsView):
                     self.selected["id"],
                     self.user_id,
                     present=self.present,
+                    reputation_rule=self.reputation_rule,
                 )
+            self.bot.roles.requested = True
             await i.edit_original_response(embed=await self.parent.render(), view=self.parent)
 
         verb = "Назначить" if self.present else "Снять"

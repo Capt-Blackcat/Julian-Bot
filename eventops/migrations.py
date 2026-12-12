@@ -387,6 +387,48 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40400: (
+        "ALTER TABLE event_closures ADD COLUMN hold_until INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN rule_key TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN rule_name TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN source_key TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN occurred_at INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN voided_at INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN voided_by INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN void_reason TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN resets_clock INTEGER NOT NULL DEFAULT 0",
+        "CREATE UNIQUE INDEX rep_active_source ON reputation_actions(user_id,source_key) "
+        "WHERE rule_key IS NOT NULL AND source_key IS NOT NULL AND voided_at IS NULL",
+        "CREATE INDEX rep_effective_entries ON reputation_actions(user_id,occurred_at) "
+        "WHERE rule_key IS NOT NULL",
+        """CREATE TABLE reputation_policy (
+            id INTEGER PRIMARY KEY CHECK(id=1), values_json TEXT NOT NULL DEFAULT '{}',
+            revision INTEGER NOT NULL DEFAULT 0, migrated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        )""",
+        "INSERT INTO reputation_policy(id) VALUES(1)",
+        """CREATE TABLE reputation_baseline (
+            user_id INTEGER PRIMARY KEY, adjustment INTEGER NOT NULL, blocked_until INTEGER,
+            start_score INTEGER NOT NULL DEFAULT 70
+        )""",
+        "INSERT INTO reputation_baseline(user_id,adjustment,blocked_until) "
+        "SELECT user_id,score+coalesce((SELECT sum(amount) FROM moderation_cases c "
+        "WHERE c.user_id=r.user_id AND c.kind='points' AND c.closed IS NULL "
+        "AND (c.until IS NULL OR c.until>unixepoch())),0),"
+        "CASE WHEN blocked_until>unixepoch() AND NOT EXISTS (SELECT 1 FROM moderation_cases c "
+        "WHERE c.user_id=r.user_id AND c.kind='ban' AND c.closed IS NULL "
+        "AND c.until=r.blocked_until) THEN blocked_until END FROM reputation r",
+        "UPDATE reputation SET score=max(0,min(100,70+score)),next_check=unixepoch()",
+        """CREATE TABLE reputation_rules (
+            key TEXT PRIMARY KEY, name TEXT NOT NULL, trigger TEXT NOT NULL,
+            delta INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            revision INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE event_admissions (
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, created INTEGER NOT NULL,
+            PRIMARY KEY(event_id,user_id)
+        )""",
+    ),
     40308: (
         "ALTER TABLE moderation_cases ADD COLUMN category TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE moderation_cases ADD COLUMN category_key TEXT NOT NULL DEFAULT ''",
@@ -544,4 +586,8 @@ async def migrate(db):
             if version < target:
                 for sql in statements:
                     await conn.execute(sql)
+                if target == 40400:
+                    from .reputation import migrate_baselines
+
+                    await migrate_baselines(conn)
                 await conn.execute(f"PRAGMA user_version={target}")

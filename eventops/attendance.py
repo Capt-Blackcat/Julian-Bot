@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime
 
 from .community_db import enqueue
@@ -12,6 +12,19 @@ from .domain import (
     parse_time,
     record_change,
     require_event,
+)
+from .reputation import (
+    ACCESS,
+    DEFAULT,
+    admission_mode,
+    clamp,
+    ledger_entry,
+    mark_award,
+    policy,
+    queue_digest,
+    recover,
+    snapshot,
+    tier,
 )
 
 DAY = 86_400
@@ -68,57 +81,26 @@ def calculate_reputation(history, now, *, reset=None, first=14, extra=7, maximum
 
 
 async def replay(conn, user_id, now):
-    history = await conn.execute_fetchall(
-        "SELECT status,happened_at,0 AS source,event_id AS seq FROM attendance WHERE user_id=? "
-        "UNION ALL SELECT status,happened_at,1,id FROM manual_marks WHERE user_id=? "
-        "ORDER BY happened_at,source,seq",
-        (user_id, user_id),
-    )
-    reset = await fetch_one(
-        conn,
-        "SELECT created,manual_until FROM reputation_actions "
-        "WHERE user_id=? AND action='reset' ORDER BY id DESC LIMIT 1",
-        (user_id,),
-    )
-    limits = await fetch_one(
-        conn, "SELECT rep_first,rep_extra,rep_max FROM instance WHERE id=1", ()
-    )
-    state = calculate_reputation(
-        history,
-        now,
-        reset=reset,
-        first=limits["rep_first"],
-        extra=limits["rep_extra"],
-        maximum=limits["rep_max"],
-    )
-    manual = await fetch_one(
-        conn,
-        "SELECT coalesce(sum(delta),0) AS total FROM reputation_actions "
-        "WHERE user_id=? AND action='balance'",
-        (user_id,),
-    )
-    sanctions = await fetch_one(
-        conn,
-        """
-        SELECT coalesce(sum(CASE WHEN kind='points' THEN amount ELSE 0 END),0) AS points,
-               max(CASE WHEN kind='ban' THEN until END) AS blocked,
-               min(until) AS next_check FROM moderation_cases WHERE user_id=?
-               AND kind IN ('ban','points') AND closed IS NULL AND (until IS NULL OR until>?)
-    """,
-        (user_id, now),
-    )
-    blocks = [t for t in (state.blocked_until, sanctions["blocked"]) if t]
-    checks = [t for t in (state.next_check, sanctions["next_check"]) if t]
-    return replace(
-        state,
-        score=state.score + manual["total"] - sanctions["points"],
-        blocked_until=max(blocks, default=None),
-        next_check=min(checks, default=None),
-    )
+    state, _, _ = await snapshot(conn, user_id, now)
+    return state
 
 
-async def recompute(conn, user_id, now):
-    state = await replay(conn, user_id, now)
+async def recompute(conn, user_id, now, *, notify_status=True):
+    previous = await fetch_one(
+        conn, "SELECT score,blocked_until FROM reputation WHERE user_id=?", (user_id,)
+    )
+    state = await recover(conn, user_id, now)
+    cfg, _ = await policy(conn)
+    old_score = clamp(cfg, previous["score"]) if previous else cfg["start"]
+    if (
+        notify_status
+        and cfg["notify_status"]
+        and (
+            tier(cfg, old_score)[0] != state.name
+            or (previous["blocked_until"] if previous else None) != state.blocked_until
+        )
+    ):
+        await queue_digest(conn, user_id, now, cfg)
     await conn.execute(
         "INSERT INTO reputation(user_id,score,strikes,blocked_until,next_check) "
         "VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET score=excluded.score,"
@@ -130,19 +112,19 @@ async def recompute(conn, user_id, now):
 
 
 def reputation_name(row):
-    if row["blocked_until"] or row["strikes"] >= 3:
-        return "🔴 Плохая"
-    if row["strikes"]:
-        return "🟡 Спорная"
-    return "🟢 Хорошая"
+    return row.get("name") or tier(DEFAULT, max(0, min(100, row["score"])))[0]
 
 
 def reputation_text(row):
     end = row["blocked_until"]
-    restriction = f"\nРоль за «Интересует» недоступна до <t:{end}:f>." if end else ""
+    mode = row.get("access")
+    restriction = f"\nОграничение до <t:{end}:f>." if end else ""
+    recovery = row.get("recovery_at")
     return (
-        f"{reputation_name(row)} · баланс {row['score']:+d} · "
-        f"непогашенных неявок {row['strikes']}{restriction}"
+        f"{reputation_name(row)} · баланс {row['score']} · неявок {row['strikes']}"
+        + (f"\nДоступ к событиям · {ACCESS[mode]}" if mode else "")
+        + restriction
+        + (f"\nВосстановление <t:{recovery}:R>." if recovery else "")
     )
 
 
@@ -154,18 +136,22 @@ async def freeze_roster(conn, event_id, native_id, now, *, candidates=None):
     if cur.rowcount == 0:
         return
     if candidates is None:
-        await conn.execute(
-            "INSERT INTO roster(event_id,user_id) "
-            "SELECT ?,i.user_id FROM interests i "
-            "LEFT JOIN reputation r ON r.user_id=i.user_id "
-            "WHERE i.event_id=? AND (r.blocked_until IS NULL OR r.blocked_until<=?)",
-            (event_id, native_id, now),
-        )
-    else:
-        await conn.executemany(
-            "INSERT INTO roster(event_id,user_id) VALUES(?,?)",
-            [(event_id, user_id) for user_id in sorted(set(candidates))],
-        )
+        candidates = [
+            r["user_id"]
+            for r in await conn.execute_fetchall(
+                "SELECT user_id FROM interests WHERE event_id=?", (native_id,)
+            )
+        ]
+    cfg, _ = await policy(conn)
+    eligible = [
+        uid
+        for uid in sorted(set(candidates))
+        if await admission_mode(conn, uid, event_id, now, cfg) in ("open", "warn")
+    ]
+    await conn.executemany(
+        "INSERT INTO roster(event_id,user_id) VALUES(?,?)",
+        [(event_id, uid) for uid in eligible],
+    )
 
 
 async def ask_attendance(conn, event_id):
@@ -173,9 +159,10 @@ async def ask_attendance(conn, event_id):
 
 
 async def mark_finished(conn, event_id, now, *, ask, feedback):
+    cfg, _ = await policy(conn)
     cur = await conn.execute(
-        "UPDATE event_closures SET closed_at=? WHERE event_id=? AND closed_at IS NULL",
-        (now, event_id),
+        "UPDATE event_closures SET closed_at=?,hold_until=? WHERE event_id=? AND closed_at IS NULL",
+        (now, now + cfg["hold_hours"] * 3600, event_id),
     )
     if cur.rowcount:
         if ask:
@@ -214,7 +201,18 @@ async def change_mark(
         user_id,
         {"event_id": event_id, "before": old, "status": status, "reason": reason},
     )
-    state = await recompute(conn, user_id, now)
+    await mark_award(
+        conn,
+        user_id,
+        actor,
+        f"attendance:{event_id}",
+        status,
+        old["status"] if old else None,
+        happened,
+        now,
+        event_id=event_id,
+    )
+    state = await recompute(conn, user_id, now, notify_status=notify)
     if notify:
         await enqueue(
             conn,
@@ -227,6 +225,8 @@ async def change_mark(
             strikes=state.strikes,
             blocked_until=state.blocked_until,
             score=state.score,
+            name=state.name,
+            access=state.access,
         )
 
 
@@ -236,11 +236,14 @@ class Attendance:
 
     async def reputation(self, user_id, *, now=None):
         now = int(time.time()) if now is None else now
-        row = await self.db.one("SELECT * FROM reputation WHERE user_id=?", (user_id,))
-        if row and row["next_check"] is not None and row["next_check"] <= now:
-            async with self.db.lock:
-                return asdict(await replay(self.db.conn, user_id, now))
-        return row or {"score": 0, "strikes": 0, "blocked_until": None}
+        async with self.db.lock:
+            result = asdict(await replay(self.db.conn, user_id, now))
+            row = await fetch_one(
+                self.db.conn, "SELECT applied_role FROM reputation WHERE user_id=?", (user_id,)
+            )
+            if row:
+                result["applied_role"] = row["applied_role"]
+            return result
 
     async def debug_roll_call(self, request_id, actor, roster, absent, excused):
         roster, absent, excused = set(roster), set(absent), set(excused)
@@ -293,7 +296,17 @@ class Attendance:
         return {row["user_id"] for row in rows}
 
     async def close(
-        self, event_id, native_id, actor, candidates, absent, additional=(), *, excused=(), now=None
+        self,
+        event_id,
+        native_id,
+        actor,
+        candidates,
+        absent,
+        additional=(),
+        *,
+        excused=(),
+        bonuses=None,
+        now=None,
     ):
         now = int(time.time()) if now is None else now
         absent, candidates, excused = set(absent), set(candidates), set(excused)
@@ -338,6 +351,17 @@ class Attendance:
                     now,
                     additional=user_id in present - stored,
                 )
+            if bonuses:
+                from .reputation import apply_rule_in
+
+                grouped = {}
+                for uid, (key, reason) in bonuses.items():
+                    if uid in present:
+                        grouped.setdefault((key, reason), []).append(uid)
+                for (key, reason), users in grouped.items():
+                    await apply_rule_in(
+                        conn, users, actor, key, "distinction", reason, now, event_id=event_id
+                    )
             await conn.execute(
                 "UPDATE event_closures SET recorded_at=?,recorded_by=? WHERE event_id=?",
                 (now, actor, event_id),
@@ -447,7 +471,17 @@ class Attendance:
                 user_id,
                 {"day": day, "before": old, "status": status, "reason": reason},
             )
-            state = await recompute(conn, user_id, now)
+            await mark_award(
+                conn,
+                user_id,
+                actor,
+                f"manual:{day}:{key[2]}",
+                status,
+                old["status"] if old else None,
+                happened,
+                now,
+            )
+            state = await recompute(conn, user_id, now, notify_status=notify)
             if notify:
                 await enqueue(
                     conn,
@@ -461,7 +495,9 @@ class Attendance:
                 )
         return state
 
-    async def adjust_balance(self, user_id, actor, delta, reason, request_id, *, expected=None):
+    async def adjust_balance(
+        self, user_id, actor, delta, reason, request_id, *, expected=None, notify=False
+    ):
         if type(delta) is not int or not 1 <= abs(delta) <= 9999:
             raise UserError("Укажи изменение от −9999 до +9999, кроме нуля.")
         reason = clean_entry(reason, 240, "Причина")
@@ -469,24 +505,22 @@ class Attendance:
         async with self.db.transaction() as conn:
             if expected is not None and await replay(conn, user_id, now) != expected:
                 raise UserError("Репутация изменилась. Открой новый предпросмотр.")
-            cur = await conn.execute(
-                "INSERT INTO reputation_actions"
-                "(user_id,actor_id,action,reason,created,delta,request_id) "
-                "VALUES(?,?,'balance',?,?,?,?) ON CONFLICT DO NOTHING",
-                (user_id, actor, reason, now, delta, request_id),
-            )
-            if not cur.rowcount:
-                raise UserError("Эта корректировка уже применена.")
-            state = await recompute(conn, user_id, now)
-            await record_change(
+            entry = await ledger_entry(
                 conn,
-                actor,
-                "reputation",
-                "reputation.balance",
-                "member",
                 user_id,
-                {"delta": delta, "score": state.score, "reason": reason},
+                actor,
+                {"key": "balance", "name": "Ручная корректировка", "delta": delta},
+                reason,
+                now,
+                request_id=request_id,
             )
+            if entry is None:
+                raise UserError("Эта корректировка уже применена.")
+            state = await recompute(conn, user_id, now, notify_status=False)
+            if notify:
+                await enqueue(
+                    conn, f"rep-manual:{entry}", "reputation_manual_dm", entry, user_id, actor=actor
+                )
         return state
 
     async def reset(self, user_id, actor, days, reason, *, now=None):
@@ -497,7 +531,8 @@ class Attendance:
         async with self.db.transaction() as conn:
             await conn.execute(
                 "INSERT INTO reputation_actions"
-                "(user_id,actor_id,action,reason,created,manual_until) VALUES(?,?,'reset',?,?,?)",
+                "(user_id,actor_id,action,reason,created,manual_until,source_key) "
+                "VALUES(?,?,'reset',?,?,?,'live-reset')",
                 (user_id, actor, reason, now, now + days * DAY if days else None),
             )
             await record_change(
@@ -517,12 +552,12 @@ class Attendance:
             due = await conn.execute_fetchall(
                 "SELECT user_id,blocked_until FROM reputation WHERE next_check<=?", (now,)
             )
-            released = False
             for row in due:
-                state = await recompute(conn, row["user_id"], now)
-                if row["blocked_until"] and not state.blocked_until:
-                    released = True
-        return released
+                await recompute(conn, row["user_id"], now)
+            holds = await conn.execute(
+                "UPDATE event_closures SET hold_until=NULL WHERE hold_until<=?", (now,)
+            )
+        return bool(due or holds.rowcount)
 
     async def interested_notice(self, native_id, user_id, granted):
         now = int(time.time())

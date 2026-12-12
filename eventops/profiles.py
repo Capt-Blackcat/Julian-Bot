@@ -159,6 +159,34 @@ ORDER BY e.starts DESC,e.id DESC,en.kind
 """
 
 
+async def contribution_reputation(conn, uid, actor, kind, event_id, present, key):
+    from .attendance import recompute
+    from .reputation import apply_rule_in
+
+    now = int(time.time())
+    source = f"contribution:{kind}:{event_id or 0}"
+    if present and key:
+        await apply_rule_in(
+            conn,
+            (uid,),
+            actor,
+            key,
+            "community",
+            "Назначение вклада",
+            now,
+            event_id=event_id,
+            source=source,
+        )
+    elif not present:
+        changed = await conn.execute(
+            "UPDATE reputation_actions SET voided_at=?,voided_by=?,void_reason=? "
+            "WHERE user_id=? AND source_key=? AND voided_at IS NULL",
+            (now, actor, "Назначение вклада снято", uid, source),
+        )
+        if changed.rowcount:
+            await recompute(conn, uid, now)
+
+
 class Profiles:
     def __init__(self, db, attendance, timezone):
         self.db, self.attendance, self.timezone = db, attendance, timezone
@@ -368,7 +396,9 @@ class Profiles:
     async def event_credit(self, event_id, user_id, kind, actor, *, present):
         await self.event_credits_batch(event_id, (user_id,), kind, actor, present=present)
 
-    async def event_credits_batch(self, event_id, users, kind, actor, *, present):
+    async def event_credits_batch(
+        self, event_id, users, kind, actor, *, present, reputation_rule=None
+    ):
         if kind not in CONTRIBUTIONS or kind == "player":
             raise UserError("Выбери роль в команде события.")
         async with self.db.transaction() as conn:
@@ -378,7 +408,19 @@ class Profiles:
                     raise UserError("Нужно завершённое событие в группе.")
             for user_id in dict.fromkeys(users):
                 if event_id is None:
-                    await self.standalone_contribution(conn, user_id, None, kind, actor, present)
+                    changed = await self.standalone_contribution(
+                        conn, user_id, None, kind, actor, present
+                    )
+                    if changed:
+                        await contribution_reputation(
+                            conn,
+                            user_id,
+                            actor,
+                            kind,
+                            None,
+                            present,
+                            reputation_rule,
+                        )
                     continue
                 if present:
                     cur = await conn.execute(
@@ -392,6 +434,15 @@ class Profiles:
                         (event_id, user_id, kind),
                     )
                 if cur.rowcount:
+                    await contribution_reputation(
+                        conn,
+                        user_id,
+                        actor,
+                        kind,
+                        event_id,
+                        present,
+                        reputation_rule,
+                    )
                     await record_change(
                         conn,
                         actor,
@@ -472,10 +523,14 @@ class Profiles:
                 {"type_id": type_id, "legacy_kind": legacy, "present": present},
             )
 
+        return bool(cursor.rowcount)
+
     async def set_contribution(self, event_id, user_id, type_id, actor, *, present):
         await self.set_contributions(event_id, (user_id,), type_id, actor, present=present)
 
-    async def set_contributions(self, event_id, users, type_id, actor, *, present):
+    async def set_contributions(
+        self, event_id, users, type_id, actor, *, present, reputation_rule=None
+    ):
         async with self.db.transaction() as conn:
             if event_id is not None and present:
                 event = await require_event(conn, event_id)
@@ -488,7 +543,19 @@ class Profiles:
                 raise UserError("Тип вклада недоступен.")
             for user_id in dict.fromkeys(users):
                 if event_id is None:
-                    await self.standalone_contribution(conn, user_id, type_id, None, actor, present)
+                    changed = await self.standalone_contribution(
+                        conn, user_id, type_id, None, actor, present
+                    )
+                    if changed:
+                        await contribution_reputation(
+                            conn,
+                            user_id,
+                            actor,
+                            type_id,
+                            None,
+                            present,
+                            reputation_rule,
+                        )
                     continue
                 if present:
                     cursor = await conn.execute(
@@ -502,6 +569,15 @@ class Profiles:
                         (event_id, user_id, type_id),
                     )
                 if cursor.rowcount:
+                    await contribution_reputation(
+                        conn,
+                        user_id,
+                        actor,
+                        type_id,
+                        event_id,
+                        present,
+                        reputation_rule,
+                    )
                     await record_change(
                         conn,
                         actor,

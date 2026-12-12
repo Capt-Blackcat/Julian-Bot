@@ -697,6 +697,12 @@ class Notifier:
         )
         if not (subscribed and allowed and active) or muted:
             return False
+        if native:
+            from .reputation import event_access
+
+            mode = await event_access(self.db, uid, row["event_id"])
+            if mode not in ("open", "warn"):
+                return False
         from .community_ui import entry_view
 
         private = row.get("side") == "ADM" and not staff(

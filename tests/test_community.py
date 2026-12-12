@@ -56,14 +56,14 @@ async def test_close_once_and_correct_an_excused_absence(db, planner):
         await planner.edit_event(event_id, 1, state="done")
         await attendance.close(event_id, None, 1, {42, 43}, {42}, now=(i + 1) * DAY)
     state = await attendance.reputation(42, now=3 * DAY)
-    assert state["blocked_until"] == 17 * DAY
-    assert state["strikes"] == 3
-    assert (await attendance.reputation(43, now=3 * DAY))["score"] == 3
+    assert state["blocked_until"] is None and state["access"] == "approval"
+    assert state["strikes"] == 3 and state["score"] == 25
+    assert (await attendance.reputation(43, now=3 * DAY))["score"] == 79
     with pytest.raises(UserError, match="уже записана"):
         await attendance.close(event_id, None, 1, {42, 43}, {42}, now=3 * DAY)
     await attendance.correct(event_id, 42, 1, "excused", "Болезнь", now=4 * DAY)
     current = await attendance.reputation(42, now=4 * DAY)
-    assert (current["score"], current["strikes"], current["blocked_until"]) == (-2, 2, None)
+    assert (current["score"], current["strikes"], current["blocked_until"]) == (45, 2, None)
     rows = await db.rows("SELECT user_id,data FROM jobs WHERE kind='attendance_dm' AND user_id=42")
     assert [json.loads(row["data"])["mark"] for row in rows] == [
         "absent",
@@ -321,7 +321,7 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert not hidden["events"] and hidden["counts"]["mapper"] == 1
     await profiles.correct_stat(eid, member.id, "player", owner.id, False, "Дубль отчёта")
     assert (await profiles.snapshot(member.id))["counts"]["player"] == 0
-    assert (await bot.community.attendance.reputation(member.id))["score"] == 1
+    assert (await bot.community.attendance.reputation(member.id))["score"] == 73
 
 
 async def test_archiving_group_and_event_preserves_attendance_achievement(community_env, eid):
@@ -822,7 +822,7 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
         with pytest.raises(UserError):
             await attendance.adjust_balance(uid, actor.id, delta, reason, 333)
     result = await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
-    assert (result.score, result.strikes, result.blocked_until) == (3, 0, None)
+    assert (result.score, result.strikes, result.blocked_until) == (73, 0, None)
     with pytest.raises(UserError, match="уже"):
         await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
     assert not await bot.db.rows("SELECT id FROM events")
@@ -835,12 +835,12 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     await bot.planner.edit_event(eid, actor.id, state="done")
     await attendance.close(eid, None, actor.id, {uid}, {uid})
     result = await attendance.adjust_balance(uid, actor.id, -1, "Уточнение", 334)
-    assert (result.score, result.strikes) == (1, 1)
+    assert (result.score, result.strikes) == (62, 1)
     await attendance.correct(eid, uid, actor.id, "present", "Исправление")
-    assert (await attendance.reputation(uid))["score"] == 3
-    assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 3
+    assert (await attendance.reputation(uid))["score"] == 75
+    assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 75
     result = await attendance.adjust_balance(uid, actor.id, -3, "Вычет", 335)
-    assert result.score == 0 and result.blocked_until
+    assert result.score == 72 and result.blocked_until
     assert (
         len(await bot.db.rows("SELECT 1 FROM journal_outbox WHERE operation='reputation.balance'"))
         == 3
@@ -872,11 +872,11 @@ async def test_balance_modal_rechecks_staff_and_target(community_env):
         await form.on_submit(i)
     member.bot = False
     await form.on_submit(i)
-    assert (await bot.roles.attendance.reputation(member.id))["score"] == 0
+    assert (await bot.roles.attendance.reputation(member.id))["score"] == 70
     preview = i.followup.send.await_args.kwargs["view"]
-    assert "+0 → **-2**" in i.followup.send.await_args.kwargs["embed"].description
+    assert "70 → **68**" in i.followup.send.await_args.kwargs["embed"].description
     await preview.confirm.callback(i)
-    assert (await bot.roles.attendance.reputation(member.id))["score"] == -2
+    assert (await bot.roles.attendance.reputation(member.id))["score"] == 68
     assert not await bot.db.rows("SELECT id FROM jobs")
 
 
@@ -918,13 +918,13 @@ async def test_external_meeting_reputation_and_corrections(community_env):
     await form.on_submit(i)
     attendance = bot.roles.attendance
     state = await attendance.reputation(member.id)
-    assert state["score"] == -3 and state["strikes"] == 3 and state["blocked_until"]
+    assert state["score"] == 25 and state["strikes"] == 3 and state["access"] == "approval"
     i.id += 1
     form.mark._values = ["excused"]
     form.reason._value = " ИГРА "
     await form.on_submit(i)
     state = await attendance.reputation(member.id)
-    assert state["score"] == -2 and state["strikes"] == 2 and not state["blocked_until"]
+    assert state["score"] == 35 and state["strikes"] == 2 and not state["blocked_until"]
     assert not await bot.db.rows("SELECT id FROM events")
     assert not await bot.db.rows("SELECT * FROM attendance")
     assert len(await bot.db.rows("SELECT id FROM manual_marks")) == 3
@@ -947,17 +947,17 @@ async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(co
     state = await attendance.manual_mark(
         member.id, actor.id, "absent", "Игра", 42, tz, "1970-01-01", now=now
     )
-    assert state.score == -1 and state.strikes == 0
+    assert state.score == 60 and state.strikes == 0
     await bot.planner.edit_event(eid, actor.id, state="done")
     await attendance.close(eid, None, actor.id, set(), set(), now=now)
     await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
     await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
     state = await attendance.reputation(member.id, now=now)
-    assert state["score"] == -2 and state["strikes"] == 1
+    assert state["score"] == 50 and state["strikes"] == 1
     state = await attendance.manual_mark(
         member.id, actor.id, "present", "Игра", 43, tz, "1970-04-10", now=now
     )
-    assert state.score == -1 and state.strikes == 1
+    assert state.score == 53 and state.strikes == 1
     assert len(await bot.db.rows("SELECT * FROM attendance")) == 1
 
 

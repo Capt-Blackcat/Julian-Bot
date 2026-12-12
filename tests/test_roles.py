@@ -176,6 +176,13 @@ async def test_end_or_cancel_removes_only_final_subscription(db, status):
     await sync.reconcile()
     event.status = discord.EventStatus[status]
     await sync.event_changed(event)
+    if status == "completed":
+        assert member.role_ids == {2}
+        closure = await db.one("SELECT closed_at,hold_until FROM event_closures")
+        assert closure["hold_until"] == closure["closed_at"] + 12 * 3600
+        await db.write("UPDATE event_closures SET hold_until=unixepoch()-1")
+        assert await sync.attendance.refresh_expired(int(time.time()))
+        await sync.apply_user(guild, member.id)
     assert not member.role_ids
     assert not await db.rows("SELECT * FROM interests")
 
@@ -223,7 +230,7 @@ async def test_external_completion_freezes_roll_call_before_role_removal(db):
     await sync.reconcile()
     live.status = discord.EventStatus.completed
     await sync.event_changed(live)
-    assert not member.role_ids and not await db.rows("SELECT 1 FROM interests")
+    assert member.role_ids == {2} and not await db.rows("SELECT 1 FROM interests")
     assert await sync.attendance.roster(1) == {42}
     assert not await db.rows("SELECT 1 FROM attendance")
     assert await db.one("SELECT 1 FROM jobs WHERE kind='roll_call'")

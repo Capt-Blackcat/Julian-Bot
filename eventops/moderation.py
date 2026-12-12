@@ -85,6 +85,8 @@ async def change(
     public=False,
     note="",
     category="",
+    reputation_rule=None,
+    reputation_delta=None,
     expected_reputation=None,
     now=None,
 ):
@@ -157,6 +159,34 @@ async def change(
                 ),
             )
             case_id = cur.lastrowid
+            if kind == "violation":
+                from .reputation import ledger_entry, rules
+
+                choices = await rules(conn, "violation")
+                chosen = next((r for r in choices if r["key"] == reputation_rule), None)
+                if reputation_rule is not None and reputation_rule != "none" and chosen is None:
+                    raise UserError("Правило нарушения изменилось. Открой форму заново.")
+                if reputation_rule is None:
+                    chosen = next(iter(choices), None)
+                if (
+                    chosen is not None
+                    and reputation_delta is not None
+                    and chosen["delta"] != reputation_delta
+                ):
+                    raise UserError("Баллы правила изменились. Открой новый предпросмотр.")
+                await ledger_entry(conn, user, actor, chosen, reason, now, source=f"case:{case_id}")
+            elif kind == "points":
+                from .reputation import ledger_entry
+
+                await ledger_entry(
+                    conn,
+                    user,
+                    actor,
+                    {"key": "case_points", "name": "Снятие баллов", "delta": -amount},
+                    reason,
+                    now,
+                    source=f"case-points:{case_id}",
+                )
         else:
             if not case:
                 raise UserError("Выбери запись.")
@@ -167,6 +197,11 @@ async def change(
                     (max(now, case["until"] or now) + days * 86400, token, case_id),
                 )
             elif action in ("close", "void"):
+                await conn.execute(
+                    "UPDATE reputation_actions SET voided_at=?,voided_by=?,void_reason=? "
+                    "WHERE user_id=? AND source_key IN (?,?) AND voided_at IS NULL",
+                    (now, actor, reason, user, f"case:{case_id}", f"case-points:{case_id}"),
+                )
                 await conn.execute(
                     "UPDATE moderation_cases SET closed=?,revision=? "
                     "WHERE (id=? OR parent=?) AND closed IS NULL",

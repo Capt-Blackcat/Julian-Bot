@@ -172,8 +172,8 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
     await db.write("INSERT INTO muted_event_reminders VALUES(700,43)")
     await notifier.process(now=due - 20 * 60)
     guild.fetch_member.return_value.send.assert_awaited_once()
-    content = grant_notice({"score": 0, "strikes": 0, "blocked_until": None}, [20, 10080])
-    assert content.startswith("Роль участника выдана. 🟢 Репутация: хорошая · баланс +0")
+    content = grant_notice({"score": 70, "strikes": 0, "blocked_until": None}, [20, 10080])
+    assert content.startswith("Роль участника выдана. 🟢 Репутация: хорошая · баланс 70")
     assert "За 1 неделю, 20 минут вас уведомят" in content
     await planner.set_event_reminders(event_id, 42, None)
     assert await notifier.subscription_offsets(700, now=now) == [30, 1440]

@@ -1213,6 +1213,16 @@ class EventActions(SafeView):
         groups.callback = edit_groups
         self.add_item(groups)
 
+        if kind == "event" and event["state"] not in ("done", "canceled"):
+            from .reputation_ui import AdmissionForm
+
+            async def admission(i):
+                require_organizer(self.bot, i, user_id=self.user_id)
+                await i.response.send_modal(AdmissionForm(self))
+
+            button = discord.ui.Button(label="Допуск", emoji="🎟️", row=3)
+            button.callback = admission
+            self.add_item(button)
         if kind in ("meet", "project"):
             archive = discord.ui.Button(label="В архив", row=3)
 

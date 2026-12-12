@@ -114,6 +114,7 @@ class AttendanceView(CommunityView):
         self.event, self.candidates = event, sorted(candidates)
         self.return_to = return_to
         self.absent, self.additional, self.excused = set(), set(), set()
+        self.bonuses = {}
 
     async def render(self):
         self.clear_items()
@@ -224,6 +225,19 @@ class AttendanceView(CommunityView):
             self.add_item(additional)
         if self.return_to:
             add_back_button(self, self.return_to, label="К событию", row=2)
+        if not self.allow_dm and self.event.get("side") == "MEM":
+            from .reputation_ui import FinishAwards, load_rules
+
+            entries = await load_rules(self.bot.db, "distinction")
+            if entries:
+                award = discord.ui.Button(label=f"Награды · {len(self.bonuses)}", emoji="🏅", row=2)
+
+                async def mark_awards(i):
+                    await self.check(i)
+                    await i.response.send_modal(FinishAwards(self, entries))
+
+                award.callback = mark_awards
+                self.add_item(award)
         for label, all_present in (("Все пришли", True), ("Записать отметки", False)):
             control = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=2)
 
@@ -238,6 +252,7 @@ class AttendanceView(CommunityView):
                     () if everyone else self.absent,
                     self.additional,
                     excused=() if everyone else self.excused,
+                    bonuses=self.bonuses,
                 )
                 if self.return_to:
                     await interaction.edit_original_response(
@@ -401,12 +416,20 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
             raise UserError("Выбери участника сервера.")
         reason = str(self.reason)
 
-        async def apply(expected):
+        async def apply(expected, notify=False):
             if not await self.bot.community.member(interaction.guild, self.target):
                 raise UserError("Участник покинул сервер.")
             await self.bot.roles.attendance.adjust_balance(
-                self.target, self.actor, int(value), reason, self.request_id, expected=expected
+                self.target,
+                self.actor,
+                int(value),
+                reason,
+                self.request_id,
+                expected=expected,
+                notify=notify,
             )
+
+            self.bot.roles.requested = True
 
         await show_reputation_preview(
             interaction,
@@ -417,6 +440,7 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
             reason,
             apply,
             self.panel,
+            allow_dm=True,
         )
 
 

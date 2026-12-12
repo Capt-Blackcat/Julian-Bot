@@ -458,6 +458,13 @@ class MyWorkspace(ResultsView):
                 await open_filters(interaction, self, personal=True)
 
             action(self, "Фильтры", "🔎", 1, open_filter)
+        from .reputation_ui import PersonalReputation
+
+        async def reputation(i):
+            self.check(i)
+            await replace_view(i, PersonalReputation(self.bot, self.user_id, parent=self))
+
+        action(self, "Репутация", "⚖️", 2, reputation)
         if self.admin:
 
             async def dashboard(interaction):
