@@ -34,10 +34,10 @@ from .notifications import (
     REMINDER_TYPES,
     TEXT_CHANNEL_TYPES,
     delivery_select,
-    destination,
     discord_event_url,
     event_destination,
     event_offsets,
+    publication_destination,
 )
 from .reminder_intervals import EXAMPLE, reminder_timing
 from .select_search import SearchableModal, SearchableSelect
@@ -1426,7 +1426,7 @@ class CardAnnouncement(discord.ui.Modal, title="1 из 2 · Подтвердит
         voice = selected_channel(self.voice)
         post = (selected_channel(self.post), self.role)
         card.bot.roles.publication_options(entry, None, voice)
-        destination(interaction.guild, *post, actor=interaction.user)
+        await publication_destination(card.bot, interaction.guild, *post, actor=interaction.user)
         view = PublishConfirmation(
             card.bot, card.user_id, entry, voice_id=voice, location=None, cover=None, post=post
         )
@@ -1472,7 +1472,9 @@ class PublishConfirmation(SafeView):
         require_organizer(self.bot, interaction, user_id=self.user_id)
         if not await consume_confirmation(self, interaction, replay_ok=True):
             return
-        channel, _ = destination(interaction.guild, *self.post, actor=interaction.user)
+        channel, _ = await publication_destination(
+            self.bot, interaction.guild, *self.post, actor=interaction.user
+        )
         from .settings import read_cover
 
         image = await read_cover(self.cover) if self.cover is not None else None
