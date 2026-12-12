@@ -88,6 +88,7 @@ async def change(
     reputation_rule=None,
     reputation_delta=None,
     expected_reputation=None,
+    notify=None,
     now=None,
 ):
     now = int(time.time()) if now is None else now
@@ -174,7 +175,16 @@ async def change(
                     and chosen["delta"] != reputation_delta
                 ):
                     raise UserError("Баллы правила изменились. Открой новый предпросмотр.")
-                await ledger_entry(conn, user, actor, chosen, reason, now, source=f"case:{case_id}")
+                await ledger_entry(
+                    conn,
+                    user,
+                    actor,
+                    chosen,
+                    reason,
+                    now,
+                    source=f"case:{case_id}",
+                    notify=notify is None,
+                )
             elif kind == "points":
                 from .reputation import ledger_entry
 
@@ -219,7 +229,19 @@ async def change(
             (case_id, actor, action, reason + ("\n" + note if note else ""), now, token),
         )
         if kind in ("points", "ban", "violation"):
-            await recompute(conn, user, now)
+            await recompute(conn, user, now, notify_status=notify is None)
+        if notify and kind == "violation" and action in ("create", "convert", "void"):
+            await enqueue(
+                conn,
+                f"moderation-dm:{case_id}:{token}",
+                "moderation_dm",
+                case_id,
+                user,
+                revision=token,
+                actor=actor,
+                change=action,
+                reason=reason,
+            )
         if kind != "watch":
             await conn.execute(
                 "INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id) "
@@ -337,5 +359,16 @@ async def deliver(bot, guild, job, data):
         member = await verified_member(guild, case["user_id"])
         if not member:
             return "skipped"
-        await member.send(dm_text(summary(case)), allowed_mentions=discord.AllowedMentions.none())
+        text = summary(case)
+        if data.get("change"):
+            from .attendance import reputation_text
+
+            action = "Нарушение снято" if data["change"] == "void" else "Нарушение внесено"
+            reason = discord.utils.escape_markdown(data["reason"])
+            state = await bot.roles.attendance.reputation(member.id)
+            text = f"{action}\nПричина · {reason}\n{reputation_text(state)}"
+        try:
+            await member.send(dm_text(text), allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden:
+            return "closed_dm"
     return "sent"
