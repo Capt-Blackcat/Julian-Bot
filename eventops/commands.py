@@ -6,7 +6,7 @@ from discord import app_commands
 from .access import require_home, require_setup
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
-from .domain import TASK_STATE_LABELS, TASK_STATES, UserError, group_key, task_stage
+from .domain import TASK_STATE_LABELS, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
 from .notifications import (
     REMINDER_TYPES,
@@ -263,7 +263,7 @@ def install_commands(bot):
         interaction: discord.Interaction,
         событие: int,
         начало: str | None = None,
-        канал: discord.VoiceChannel | None = None,
+        канал: discord.VoiceChannel | discord.StageChannel | None = None,
         обложка: discord.Attachment | None = None,
         пост_канал: discord.TextChannel | None = None,
         пост_роль: discord.Role | None = None,
@@ -324,7 +324,8 @@ def install_commands(bot):
         канал: discord.TextChannel | None = None,
         роль: discord.Role | None = None,
     ):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         channel_id, role_id = await post_preferences(
             bot.db, channel_id=канал.id if канал else None, role_id=роль.id if роль else None
         )
@@ -448,7 +449,7 @@ def install_commands(bot):
     @remind.command(name="настроить", description="Настроить доставку")
     @app_commands.choices(тип=reminder_choices)
     async def configure_reminders(interaction: discord.Interaction, тип: str):
-        require_organizer(bot, interaction)
+        require_setup(bot, interaction)
         settings = await bot.notifier.settings(тип)
         await interaction.response.send_modal(
             ReminderSettingsModal(bot, interaction.user.id, тип, settings)
@@ -457,7 +458,8 @@ def install_commands(bot):
     @remind.command(name="отключить", description="Отключить выбранный тип")
     @app_commands.choices(тип=[choice for choice in reminder_choices if choice.value != "discord"])
     async def disable_reminders(interaction: discord.Interaction, тип: str):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         await bot.notifier.disable(тип, actor=interaction.user.id)
         await saved(interaction, "Напоминания этого типа отключены.")
 
@@ -496,7 +498,8 @@ def install_commands(bot):
 
     @service.command(name="статус", description="Права и сверка подписок")
     async def status(interaction: discord.Interaction):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         issue = "Права роли в порядке"
         try:
             bot.roles.role(interaction.guild)
@@ -522,9 +525,11 @@ def install_commands(bot):
             if community
             else "владелец сервера может подключить через /с сервис сообщество"
         )
+        voice_issue = getattr(bot.community, "voice_access_issue", "")[:350]
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
-            f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:900]}\n"
+            f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:650]}\n"
+            f"Голосовые каналы · {voice_issue or 'без ошибок'}\n"
             f"Посты в очереди · {pending['total']}. Без подтверждения · {unconfirmed['total']}\n"
             f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}\n"
             f"Сообщество · {setup}\n"
@@ -536,7 +541,8 @@ def install_commands(bot):
     @service.command(name="сверить", description="Сверить роли по подпискам")
     @app_commands.checks.cooldown(1, 60, key=lambda i: i.guild_id)
     async def reconcile(interaction: discord.Interaction):
-        await privileged(bot, interaction)
+        require_setup(bot, interaction)
+        await interaction.response.defer(ephemeral=True)
         success = await bot.roles.reconcile()
         await interaction.followup.send(
             "Сверка завершена."
@@ -646,9 +652,6 @@ def install_commands(bot):
     from .manage import install_management
 
     install_management(bot, service)
-    from .feedback_setup import install_feedback_setup
-
-    install_feedback_setup(bot, org)
     from .role_admin import install_roles
 
     install_roles(bot, org)
@@ -678,7 +681,16 @@ def install_commands(bot):
     for command in org.walk_commands():
         if isinstance(command, app_commands.Command) and command not in guard_commands:
             command.checks.insert(
-                0, {"джул": check_setup, "игрок": check_player}.get(command.name, check_org)
+                0,
+                {"джул": check_setup, "плохие_дети": check_player}.get(
+                    command.name,
+                    check_setup
+                    if command.parent is service
+                    or command.name == "настройки_поста"
+                    or command.parent is remind
+                    and command.name in ("настроить", "отключить")
+                    else check_org,
+                ),
             )
     bot.tree.add_command(org)
     from .command_hints import describe_options
@@ -742,11 +754,7 @@ class AssignedView(ResultsView):
                 f"<@{task['assigned_by']}>" if task["assigned_by"] is not None else "Нет записи"
             )
             embed.add_field(
-                name=(
-                    task_code(task)
-                    if task["side"] == "ADM"
-                    else f"{TASK_STATES[task_stage(task)]} {task['title']}"
-                ),
+                name=f"{task_code(task, task['side'])} · {escaped(task['title'])}"[:256],
                 value=(
                     f"{TASK_STATE_LABELS[task_stage(task)]} · "
                     f"{escaped(task['event_title'])} · дедлайн {deadline}\n"

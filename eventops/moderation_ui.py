@@ -44,132 +44,468 @@ class ModerationPanel(CommunityView):
 class PlayerCatalog(ModerationPanel):
     def __init__(self, bot, owner, *, moderation=True):
         super().__init__(bot, owner)
-        self.filter = "all"
         self.moderation = moderation
+        self.member = None
+        self.category = self.penalty = self.watch = ""
+        self.minimum = self.maximum = None
 
     async def check(self, i):
         if self.moderation:
             await super().check(i)
         else:
-            from .ui import require_organizer
+            from .community_ui import require_staff
 
-            require_organizer(self.bot, i, user_id=self.user_id)
+            await CommunityView.check(self, i)
+            await require_staff(self.bot, i)
 
     async def render(self):
         guild = self.bot.get_guild(self.bot.config.guild_id)
         now = int(time.time())
+        if await self.bot.roles.attendance.refresh_expired(now):
+            self.bot.roles.requested = True
         rows = await self.bot.db.rows(
-            """SELECT user_id,score,strikes,blocked_until FROM reputation"""
+            """WITH ledger AS (
+                 SELECT user_id,created,action='absent' OR coalesce(delta,0)<0
+                    OR (action='reset' AND manual_until IS NOT NULL) AS listed
+                 FROM reputation_actions WHERE :mod OR action IN ('present','absent','excused')
+               UNION ALL
+                 SELECT c.user_id,coalesce(max(h.created),c.created),
+                    c.kind!='watch' OR (c.closed IS NULL AND (c.until IS NULL OR c.until>:now))
+                 FROM moderation_cases c LEFT JOIN moderation_history h ON h.case_id=c.id
+                 WHERE :mod GROUP BY c.id
+               UNION ALL
+                 SELECT user_id,0,strikes>0 OR (:mod AND score<0) FROM reputation
+               ), listed AS (
+                 SELECT user_id,max(created) AS latest FROM ledger GROUP BY user_id
+                 HAVING max(listed)
+               )
+               SELECT u.user_id,u.latest,coalesce(r.score,0) AS score,
+                      coalesce(r.strikes,0) AS strikes,r.blocked_until,
+                      EXISTS(SELECT 1 FROM moderation_cases c
+                        WHERE :mod AND c.user_id=u.user_id AND c.kind='watch'
+                        AND c.closed IS NULL AND (c.until IS NULL OR c.until>:now)) AS watching,
+                      (SELECT count(*) FROM moderation_cases c WHERE :mod AND c.user_id=u.user_id
+                        AND c.kind='violation' AND c.closed IS NULL) AS violations,
+                      (SELECT count(*) FROM moderation_cases c WHERE :mod AND c.user_id=u.user_id
+                        AND c.kind IN ('warning','points','ban') AND c.closed IS NULL
+                        AND (c.until IS NULL OR c.until>:now)) AS penalties
+               FROM listed u LEFT JOIN reputation r ON r.user_id=u.user_id
+               WHERE (:uid IS NULL OR u.user_id=:uid)
+                 AND (:minimum IS NULL OR coalesce(r.score,0)>=:minimum)
+                 AND (:maximum IS NULL OR coalesce(r.score,0)<=:maximum)
+                 AND (:category='' OR EXISTS (SELECT 1 FROM moderation_cases c
+                     WHERE c.user_id=u.user_id AND c.kind='violation'
+                     AND (c.category_key=:category
+                          OR :category='*' OR (:category='-' AND c.category=''))))
+                 AND (:penalty='' OR EXISTS (SELECT 1 FROM moderation_cases c
+                     WHERE c.user_id=u.user_id AND c.kind=:penalty))
+                 AND (:watch='' OR watching=(:watch='active'))
+               ORDER BY u.latest DESC,u.user_id""",
+            dict(
+                mod=self.moderation,
+                now=now,
+                uid=self.member,
+                minimum=self.minimum,
+                maximum=self.maximum,
+                category=self.category.casefold(),
+                penalty=self.penalty,
+                watch=self.watch,
+            ),
         )
-        rep = {r["user_id"]: r for r in rows}
-        cases = (
-            await self.bot.db.rows(
-                """SELECT DISTINCT user_id,kind FROM moderation_cases
-            WHERE closed IS NULL AND (until IS NULL OR until>?)""",
-                (now,),
-            )
-            if self.moderation
-            else []
-        )
-        flags = {}
-        for c in cases:
-            flags.setdefault(c["user_id"], set()).add(c["kind"])
-        members = {m.id: m.display_name for m in guild.members if not m.bot}
-        ids = sorted(set(members) | set(rep) | set(flags))
-
-        def matches(uid):
-            state = rep.get(uid, {})
-            kinds = flags.get(uid, set())
-            return {
-                "all": True,
-                "watch": "watch" in kinds,
-                "violation": "violation" in kinds,
-                "penalty": bool(kinds & {"ban", "points", "warning"})
-                or (state.get("blocked_until") or 0) > now,
-                "positive": state.get("score", 0) > 0,
-                "rep": bool(state.get("strikes") or (state.get("score") or 0) < 0),
-            }[self.filter]
-
-        ids = [uid for uid in ids if matches(uid)]
-        self.page = min(self.page, max(0, (len(ids) - 1) // 10))
-        shown = ids[self.page * 10 : self.page * 10 + 10]
+        self.page = min(self.page, max(0, (len(rows) - 1) // 10))
+        shown = rows[self.page * 10 : self.page * 10 + 10]
         self.clear_items()
-
-        async def filter_by(i, value):
-            self.filter, self.page = value, 0
-            await replace_view(i, self)
-
-        self.menu(
-            "Кого показать",
-            [
-                discord.SelectOption(label=v, value=k, default=self.filter == k)
-                for k, v in (
-                    ("all", "Все участники"),
-                    ("rep", "Неявки или отрицательный баланс"),
-                    ("positive", "Положительный баланс"),
-                    ("violation", "Нарушения"),
-                    ("penalty", "Действующие наказания"),
-                    ("watch", "Под наблюдением"),
-                )
-                if self.moderation or k in ("all", "rep", "positive")
-            ],
-            filter_by,
-            0,
+        embed = discord.Embed(title="⚖️ Список плохих детей", color=0xA878FF)
+        embed.description = (
+            "Последние изменения · только ADM"
+            if self.moderation
+            else "Доступные организатору сведения о явке"
+        )
+        for row in shown:
+            status = f"Баланс {row['score']} · неявок {row['strikes']}"
+            if row["blocked_until"] and row["blocked_until"] > now:
+                status += f" · ограничен до <t:{row['blocked_until']}:d>"
+            if self.moderation:
+                status += f" · нарушений {row['violations']} · наказаний {row['penalties']}"
+                if row["watching"]:
+                    status += " · 👁 Под наблюдением"
+            embed.add_field(name="Участник", value=f"<@{row['user_id']}>\n{status}", inline=False)
+        if not shown:
+            embed.add_field(
+                name="По этим условиям никого нет", value="Уточни фильтр или открой участника."
+            )
+        filters = [
+            self.category,
+            KINDS.get(self.penalty),
+            self.watch,
+            self.member,
+            self.minimum,
+            self.maximum,
+        ]
+        embed.set_footer(
+            text=f"Страница {self.page + 1} · всего {len(rows)}"
+            + (" · фильтры включены" if any(v is not None and v != "" for v in filters) else "")
         )
 
-        async def select(i, value):
+        async def open_member(i, value):
             if self.moderation:
-                await replace_view(i, CasePanel(self.bot, self.user_id, int(value)))
+                await replace_view(i, CasePanel(self.bot, self.user_id, int(value), catalog=self))
             else:
-                from .players import PlayerView
-
-                member = i.guild.get_member(int(value))
-                if not member:
-                    raise UserError("Участник покинул сервер.")
-                await replace_view(i, PlayerView(self.bot, self.user_id, member))
+                await replace_view(i, AttendanceTools(self, int(value)))
 
         if shown:
             self.menu(
-                "Открыть участника",
+                "Открыть карточку из списка",
                 [
-                    discord.SelectOption(label=members.get(n, str(n))[:100], value=str(n))
-                    for n in shown
+                    discord.SelectOption(
+                        label=getattr(
+                            guild.get_member(row["user_id"]), "display_name", str(row["user_id"])
+                        )[:100],
+                        value=str(row["user_id"]),
+                    )
+                    for row in shown
                 ],
-                select,
-                1,
+                open_member,
+                0,
             )
-        lookup = discord.ui.UserSelect(placeholder="Найти участника на сервере", row=2)
+        lookup = discord.ui.UserSelect(placeholder="Открыть карточку любого участника", row=1)
 
         async def lookup_member(i):
             await self.check(i)
             member = lookup.values[0]
             if member.bot:
                 raise UserError("Выбери участника сервера.")
-            await select(i, member.id)
+            await open_member(i, member.id)
 
         lookup.callback = lookup_member
         self.add_item(lookup)
-        for label, step in (("Назад", -1), ("Далее", 1)):
-            if 0 <= (self.page + step) * 10 < len(ids):
 
-                async def flip(i, step=step):
-                    self.page += step
+        async def filters_dialog(i):
+            await i.response.send_modal(ModerationFilters(self))
+
+        async def clear(i):
+            self.member = self.minimum = self.maximum = None
+            self.category = self.penalty = self.watch = ""
+            self.page = 0
+            await replace_view(i, self)
+
+        self.button("🔎 Фильтры", filters_dialog, 2)
+        self.button("Очистить", clear, 2)
+        for label, step in (("⬅️", -1), ("➡️", 1)):
+            if 0 <= (self.page + step) * 10 < len(rows):
+
+                async def flip(i, delta=step):
+                    self.page += delta
                     await replace_view(i, self)
 
-                self.button(label, flip, 3)
-        return discord.Embed(
-            title="Участники · ADM",
-            description="\n".join(
-                f"<@{uid}> · баланс {rep.get(uid, {}).get('score', 0):+d}" for uid in shown
-            )
-            or "Список пуст.",
+                self.button(label, flip, 2)
+        return embed
+
+
+class ModerationFilters(Form, title="Фильтры списка"):
+    def __init__(self, panel):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.member = discord.ui.UserSelect(
+            min_values=0,
+            required=False,
+            default_values=[
+                discord.SelectDefaultValue(
+                    id=panel.member, type=discord.SelectDefaultValueType.user
+                )
+            ]
+            if panel.member
+            else [],
         )
+        self.add_item(discord.ui.Label(text="Участник", component=self.member))
+        self.range = discord.ui.TextInput(
+            label="Диапазон баланса",
+            placeholder="Например, 20..39",
+            required=False,
+            default=(
+                f"{panel.minimum if panel.minimum is not None else ''}.."
+                f"{panel.maximum if panel.maximum is not None else ''}"
+            ),
+            max_length=30,
+        )
+        self.add_item(self.range)
+        if panel.moderation:
+            self.category = discord.ui.TextInput(
+                label="Тип нарушения",
+                placeholder="Название типа, * любой, - без типа",
+                required=False,
+                default=panel.category,
+                max_length=60,
+            )
+            self.add_item(self.category)
+            self.penalty = discord.ui.Select(
+                options=[
+                    discord.SelectOption(
+                        label=label, value=key or "all", default=key == panel.penalty
+                    )
+                    for key, label in (
+                        ("", "Все"),
+                        *((k, KINDS[k]) for k in ("warning", "points", "ban")),
+                    )
+                ]
+            )
+            self.watch = discord.ui.Select(
+                options=[
+                    discord.SelectOption(
+                        label=label, value=key or "all", default=key == panel.watch
+                    )
+                    for key, label in (
+                        ("", "Все"),
+                        ("active", "Активно"),
+                        ("inactive", "Нет активного"),
+                    )
+                ]
+            )
+            self.add_item(discord.ui.Label(text="Наказание", component=self.penalty))
+            self.add_item(discord.ui.Label(text="Наблюдение", component=self.watch))
+
+    async def on_submit(self, i):
+        p = self.panel
+        await p.check(i)
+        raw = str(self.range).strip()
+        try:
+            lo, hi = (int(value) if value.strip() else None for value in (raw or "..").split(".."))
+        except ValueError as exc:
+            raise UserError("Укажи диапазон через две точки, например -10..0 или ..-1.") from exc
+        if any(v is not None and abs(v) > 2**31 for v in (lo, hi)):
+            raise UserError("Границы баланса слишком велики.")
+        if lo is not None and hi is not None and lo > hi:
+            raise UserError("Нижняя граница баланса больше верхней.")
+        if self.member.values and self.member.values[0].bot:
+            raise UserError("Выбери участника сервера.")
+        p.member = self.member.values[0].id if self.member.values else None
+        p.minimum, p.maximum = lo, hi
+        if p.moderation:
+            p.category = " ".join(str(self.category).split())
+            p.penalty = "" if self.penalty.values[0] == "all" else self.penalty.values[0]
+            p.watch = "" if self.watch.values[0] == "all" else self.watch.values[0]
+        p.page = 0
+        await replace_view(i, p)
+
+
+async def attendance_stats(bot, uid):
+    row = await bot.db.one(
+        """SELECT count(*) FILTER(WHERE status='present') AS present,
+                  count(*) FILTER(WHERE status='absent') AS absent,
+                  count(*) FILTER(WHERE status='excused') AS excused
+           FROM (SELECT status FROM attendance WHERE user_id=?
+                 UNION ALL SELECT status FROM manual_marks WHERE user_id=?)""",
+        (uid, uid),
+    )
+    return (
+        f"Явка · пришёл {row['present']} · неявки {row['absent']} · уважительные {row['excused']}"
+    )
+
+
+class AttendanceTools(CommunityView):
+    def __init__(self, parent, uid):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent, self.uid = parent, uid
+        self.moderation = getattr(parent, "moderation", True)
+
+    async def check(self, i):
+        await self.parent.check(i)
+
+    async def render(self):
+        from .attendance import ATTENDANCE_LABELS, reputation_text
+        from .community_ui import ReputationEdit
+        from .ui import add_back_button, escaped
+
+        self.clear_items()
+        state = await self.bot.roles.attendance.reputation(self.uid)
+        stats = await attendance_stats(self.bot, self.uid)
+        embed = discord.Embed(
+            title="📋 Явка и ограничения",
+            color=0xA878FF,
+            description=f"<@{self.uid}>\n{reputation_text(state)}\n\n{stats}",
+        )
+        marks = await self.bot.db.rows(
+            """SELECT a.event_id,a.status,e.title,a.happened_at
+               FROM attendance a JOIN events e ON e.id=a.event_id WHERE a.user_id=?
+               UNION ALL SELECT NULL,status,reason,happened_at FROM manual_marks WHERE user_id=?
+               ORDER BY 4 DESC LIMIT 10""",
+            (self.uid, self.uid),
+        )
+        for mark in marks:
+            embed.add_field(
+                name=f"{ATTENDANCE_LABELS[mark['status']]} · {escaped(mark['title'])}"[:256],
+                value=f"<t:{mark['happened_at']}:d>",
+                inline=False,
+            )
+        correction = discord.ui.Button(label="Записать или исправить явку", emoji="📋", row=0)
+
+        async def edit(i):
+            await self.check(i)
+            await i.response.send_modal(AttendanceCorrection(self))
+
+        correction.callback = edit
+        self.add_item(correction)
+        if self.moderation:
+            restriction = discord.ui.Button(label="Ограничение за неявки", emoji="⏳", row=0)
+
+            async def reset(i):
+                await self.check(i)
+                await i.response.send_modal(ReputationEdit(self, self.uid))
+
+            restriction.callback = reset
+            self.add_item(restriction)
+        add_back_button(self, self.parent, label="Назад", row=1)
+        return embed
+
+
+class AttendanceCorrection(Form, title="Записать или исправить явку"):
+    def __init__(self, panel):
+        super().__init__(timeout=300)
+        from .attendance import ATTENDANCE_LABELS
+
+        self.panel = panel
+        self.mark = discord.ui.Select(
+            options=[
+                discord.SelectOption(label=label, value=key)
+                for key, label in ATTENDANCE_LABELS.items()
+            ]
+        )
+        self.event = discord.ui.TextInput(
+            label="Номер события Julian",
+            required=False,
+            max_length=18,
+            placeholder="Пусто для встречи вне Julian",
+        )
+        self.day = discord.ui.TextInput(
+            label="Дата внешней встречи",
+            required=False,
+            max_length=10,
+            placeholder="ГГГГ-ММ-ДД. Пусто — сегодня",
+        )
+        self.reason = discord.ui.TextInput(
+            label="Причина или название внешней встречи", max_length=240
+        )
+        self.add_item(discord.ui.Label(text="Отметка", component=self.mark))
+        for field in (self.event, self.day, self.reason):
+            self.add_item(field)
+
+    async def on_submit(self, i):
+        panel = self.panel
+        await panel.check(i)
+        event, day = str(self.event).strip(), str(self.day).strip()
+        if event and (not event.isascii() or not event.isdecimal() or not int(event)):
+            raise UserError("Введи номер события или оставь поле пустым.")
+        if event and day:
+            raise UserError("Дата нужна только для встречи вне Julian.")
+        await i.response.defer()
+        attendance = panel.bot.roles.attendance
+        args = (self.mark.values[0], str(self.reason))
+        if event:
+            await attendance.correct(int(event), panel.uid, panel.user_id, *args, notify=False)
+        else:
+            await attendance.manual_mark(
+                panel.uid,
+                panel.user_id,
+                *args,
+                i.id,
+                panel.bot.config.timezone,
+                day or None,
+                notify=False,
+            )
+        panel.bot.roles.requested = True
+        await panel.redraw(i)
+
+
+async def show_reputation_preview(
+    i,
+    bot,
+    actor,
+    uid,
+    delta,
+    reason,
+    apply,
+    panel=None,
+    days=None,
+    *,
+    allow_dm=False,
+    temporary=False,
+):
+    from dataclasses import asdict
+
+    from .attendance import reputation_text
+    from .domain import clean_entry
+    from .reputation import snapshot
+
+    reason = clean_entry(reason, 400, "Причина")
+    if not delta:
+        raise UserError("Укажи изменение кроме нуля.")
+    now = int(time.time())
+    async with bot.db.lock:
+        current, cfg, _ = await snapshot(bot.db.conn, uid, now)
+        result, _, _ = await snapshot(bot.db.conn, uid, now, proposed=delta, temporary=temporary)
+    restriction = (
+        "Действующее глобальное ограничение сохранится."
+        if current.blocked_until
+        else "На допуск к событиям влияет рассчитанный статус."
+    )
+    recovery = (
+        f"Восстановление · +{cfg['recovery_points']} за {cfg['recovery_days']} дн. "
+        f"без нарушений, до {cfg['recovery_ceiling']}. Активные санкции ставят его на паузу."
+    )
+    if days:
+        recovery += f" Штраф действует {days} дн."
+    embed = discord.Embed(
+        title="Проверка изменения репутации",
+        description=(
+            f"<@{uid}> · {current.score} → **{result.score}** ({delta:+d})\n"
+            f"{reputation_text(asdict(result))}\n{restriction}\n{recovery}\n\n"
+            f"Причина · {discord.utils.escape_markdown(reason)}"
+        ),
+        color=0xA878FF,
+    )
+    await i.followup.send(
+        embed=embed,
+        view=ReputationPreview(bot, actor, current, apply, panel, allow_dm),
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+class ReputationPreview(ModerationPanel):
+    def __init__(self, bot, actor, expected, apply, parent, allow_dm=False):
+        super().__init__(bot, actor)
+        self.expected, self.apply, self.parent = expected, apply, parent
+        if not allow_dm:
+            self.remove_item(self.confirm_dm)
+
+    async def commit(self, i, notify):
+        await self.check(i)
+        if not await consume_confirmation(self, i):
+            return
+        await self.check(i)
+        if notify:
+            await self.apply(self.expected, notify=True)
+        else:
+            await self.apply(self.expected)
+        if self.parent is None:
+            await i.edit_original_response(content="Баланс изменён.", embed=None, view=None)
+        else:
+            await self.parent.redraw(i)
+
+    @discord.ui.button(label="Сохранить", style=discord.ButtonStyle.primary)
+    async def confirm(self, i, button):
+        await self.commit(i, False)
+
+    @discord.ui.button(label="Сохранить и отправить в ЛС", style=discord.ButtonStyle.secondary)
+    async def confirm_dm(self, i, button):
+        await self.commit(i, True)
 
 
 class CasePanel(ModerationPanel):
-    def __init__(self, bot, owner, uid):
+    def __init__(self, bot, owner, uid, *, catalog=None):
         super().__init__(bot, owner)
         self.uid, self.selected = uid, None
+        self.catalog = catalog
 
     async def render(self):
         rows = await self.bot.db.rows(
@@ -179,12 +515,27 @@ class CasePanel(ModerationPanel):
         shown = rows[self.page * 8 : self.page * 8 + 8]
         case = next((r for r in shown if r["id"] == self.selected), None)
         self.clear_items()
-        embed = discord.Embed(title="Модерация участника", description=f"<@{self.uid}>")
+        from .attendance import reputation_text
+
+        record = await self.bot.roles.attendance.reputation(self.uid)
+        stats = await attendance_stats(self.bot, self.uid)
+        embed = discord.Embed(
+            title="⚖️ Карточка участника",
+            description=f"<@{self.uid}>\n{reputation_text(record)}\n\n{stats}",
+            color=0xA878FF,
+        )
         for r in shown:
             state = "действует" if active(r, int(time.time())) else "закрыто"
             embed.add_field(
                 name=f"#{r['id']} · {KINDS[r['kind']]} · {state}",
-                value=f"{summary(r)} · <@{r['actor_id']}>",
+                value=(
+                    f"{summary(r)} · <@{r['actor_id']}>"
+                    + (
+                        f"\nТип · {discord.utils.escape_markdown(r['category'])}"
+                        if r["category"]
+                        else ""
+                    )
+                )[:1024],
                 inline=False,
             )
         if shown:
@@ -222,8 +573,20 @@ class CasePanel(ModerationPanel):
             )
 
         async def act(i, value):
+            from .reputation_ui import load_rules
+
+            entries = (
+                await load_rules(self.bot.db, "violation")
+                if value in ("violation", "convert")
+                else []
+            )
             await i.response.send_modal(
-                CaseForm(self, value, case if value not in ("watch", "violation") else None)
+                CaseForm(
+                    self,
+                    value,
+                    case if value not in ("watch", "violation") else None,
+                    entries=entries,
+                )
             )
 
         self.menu(
@@ -258,14 +621,43 @@ class CasePanel(ModerationPanel):
                 self.button(label, flip, 3)
 
         async def catalog(i):
-            await replace_view(i, PlayerCatalog(self.bot, self.user_id))
+            await replace_view(i, self.catalog or PlayerCatalog(self.bot, self.user_id))
 
-        self.button("Каталог участников", catalog, 3)
+        self.button("К списку", catalog, 3)
 
         async def open_timeline(i):
             await replace_view(i, PlayerHistory(self))
 
         self.button("Полная история", open_timeline, 3)
+
+        async def edit_balance(i):
+            from .community_ui import BalanceEdit
+
+            await i.response.send_modal(BalanceEdit(self.bot, self.user_id, self.uid, i.id, self))
+
+        async def marks(i):
+            await replace_view(i, AttendanceTools(self, self.uid))
+
+        self.button("⚖️ Изменить баланс", edit_balance, 4)
+        self.button("📋 Явка и ограничения", marks, 4)
+
+        from .access import staff
+
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        actor = guild.get_member(self.user_id)
+        if actor and staff(guild, actor, self.bot.config.organizer_role_id):
+
+            async def profile(i):
+                from .community_ui import require_staff
+                from .players import PlayerView
+
+                await require_staff(self.bot, i)
+                member = await self.bot.community.member(i.guild, self.uid)
+                if not member:
+                    raise UserError("Участник покинул сервер.")
+                await replace_view(i, PlayerView(self.bot, self.user_id, member))
+
+            self.button("👤 Профиль и роли", profile, 4)
         return embed
 
 
@@ -273,15 +665,18 @@ class PlayerHistory(ModerationPanel):
     def __init__(self, parent):
         super().__init__(parent.bot, parent.user_id)
         self.parent = parent
+        self.uid = parent.uid
 
     async def render(self):
         self.clear_items()
         rows = await self.bot.db.rows(
             """
             SELECT a.id,a.created,a.actor_id,a.reason AS text,a.action,a.event_id,0 AS mod,
-                a.delta,a.manual_until FROM reputation_actions a WHERE a.user_id=?
+                a.delta,a.manual_until,a.rule_name,a.rule_key,a.voided_at,a.void_reason
+                FROM reputation_actions a WHERE a.user_id=?
             UNION ALL SELECT h.id,h.created,h.actor_id,h.detail,c.kind||' · '||h.action,
-                c.id,1,0,NULL FROM moderation_history h JOIN moderation_cases c ON c.id=h.case_id
+                c.id,1,0,NULL,NULL,NULL,NULL,NULL
+                FROM moderation_history h JOIN moderation_cases c ON c.id=h.case_id
             WHERE c.user_id=? ORDER BY created DESC,mod DESC,id DESC LIMIT 4 OFFSET ?
         """,
             (self.parent.uid, self.parent.uid, self.page * 3),
@@ -295,7 +690,7 @@ class PlayerHistory(ModerationPanel):
             else:
                 from .attendance import ATTENDANCE_LABELS
 
-                name = ATTENDANCE_LABELS.get(
+                name = r["rule_name"] or ATTENDANCE_LABELS.get(
                     r["action"],
                     {"balance": "Баланс", "reset": "Ограничение"}.get(r["action"], r["action"]),
                 )
@@ -303,13 +698,27 @@ class PlayerHistory(ModerationPanel):
                     name += f" · {r['delta']:+d}"
                 if r["event_id"]:
                     name += f" · событие #{r['event_id']}"
+                if r["voided_at"]:
+                    name += " · отменено"
+            detail = r["text"] or ""
+            if r["void_reason"]:
+                detail += f"\nПричина отмены · {r['void_reason']}"
             e.add_field(
                 name=name,
                 value=f"{author} · <t:{r['created']}:f>\n"
-                + discord.utils.escape_markdown(r["text"] or "")[:880],
+                + discord.utils.escape_markdown(detail)[:880],
                 inline=False,
             )
-        notices = [r for r in rows[:3] if not r["mod"] and r["action"] in ("balance", "reset")]
+        notices = [
+            r
+            for r in rows[:3]
+            if not r["mod"]
+            and not r["voided_at"]
+            and (
+                r["action"] in ("balance", "reset", "present", "absent", "excused")
+                or r["rule_key"] == "balance"
+            )
+        ]
         if notices:
 
             async def confirm(i, value):
@@ -332,6 +741,30 @@ class PlayerHistory(ModerationPanel):
                 ],
                 confirm,
                 0,
+            )
+        reversible = [
+            r
+            for r in rows[:3]
+            if r["rule_key"]
+            and not r["voided_at"]
+            and r["rule_key"] not in ("recovery", "case_points")
+        ]
+        if reversible:
+            from .reputation_ui import VoidAward
+
+            async def void(i, value):
+                await i.response.send_modal(VoidAward(self, int(value)))
+
+            self.menu(
+                "Отменить начисление",
+                [
+                    discord.SelectOption(
+                        label=f"#{r['id']} · {r['rule_name']}"[:100], value=str(r["id"])
+                    )
+                    for r in reversible
+                ],
+                void,
+                2,
             )
         for label, step, enabled in (("Новее", -1, self.page > 0), ("Старее", 1, len(rows) > 3)):
             if enabled:
@@ -385,9 +818,11 @@ class History(ModerationPanel):
 
 
 class CaseForm(Form):
-    def __init__(self, panel, operation, case):
+    def __init__(self, panel, operation, case, *, entries=()):
         super().__init__(title=KINDS.get(operation, ACTIONS.get(operation, "Запись")))
         self.panel, self.operation, self.case = panel, operation, case
+        self.entries = {r["key"]: r for r in entries}
+        self.rule = None
         self.reason = discord.ui.TextInput(label="Причина", max_length=400)
         self.add_item(self.reason)
         self.note = discord.ui.TextInput(
@@ -397,7 +832,7 @@ class CaseForm(Form):
             style=discord.TextStyle.paragraph,
         )
         self.add_item(self.note)
-        self.days = self.points = self.visibility = None
+        self.days = self.points = self.visibility = self.category = None
         if operation in ("watch", "ban", "extend", "points", "warning"):
             self.days = discord.ui.TextInput(
                 label="Срок в днях", required=operation in ("ban", "extend"), max_length=4
@@ -407,6 +842,13 @@ class CaseForm(Form):
             self.points = discord.ui.TextInput(label="Сколько баллов снять", max_length=5)
             self.add_item(self.points)
         if operation in ("violation", "convert"):
+            self.category = discord.ui.TextInput(
+                label="Тип нарушения",
+                placeholder="Например, нарушение правил чата",
+                required=False,
+                max_length=60,
+            )
+            self.add_item(self.category)
             self.visibility = discord.ui.Select(
                 options=[
                     discord.SelectOption(
@@ -416,6 +858,17 @@ class CaseForm(Form):
                 ]
             )
             self.add_item(discord.ui.Label(text="Видимость нарушения", component=self.visibility))
+            if entries:
+                from .reputation_ui import rule_picker
+
+                self.rule = rule_picker(
+                    [*entries, {"name": "Без списания", "key": "none", "delta": 0}],
+                    selected=entries[0]["key"],
+                )
+                self.add_item(discord.ui.Label(text="Штраф", component=self.rule))
+
+    async def search_access(self, i):
+        await self.panel.check(i)
 
     async def on_submit(self, i):
         p = self.panel
@@ -426,14 +879,10 @@ class CaseForm(Form):
         except ValueError as exc:
             raise UserError("Срок и баллы вводятся целым числом.") from exc
         op = self.operation
-        await i.response.defer()
-        p.selected = await change(
-            p.bot.db,
-            p.uid,
-            p.user_id,
-            i.id,
-            "create" if op in KINDS else op,
-            str(self.reason),
+        key = self.rule.values[0] if self.rule else None
+        values = dict(
+            reputation_rule=key,
+            reputation_delta=self.entries.get(key, {}).get("delta"),
             kind="violation" if op == "convert" else op,
             case_id=self.case["id"] if self.case else None,
             expected=self.case["revision"] if self.case else None,
@@ -441,10 +890,46 @@ class CaseForm(Form):
             amount=points,
             public=bool(self.visibility and self.visibility.values == ["public"]),
             note=str(self.note),
+            category=str(self.category) if self.category else "",
         )
-        p.page = 0
-        if op in ("ban", "points", "close", "void", "extend"):
-            p.bot.roles.requested = True
+        token, reason = i.id, str(self.reason)
+
+        async def apply(expected=None):
+            p.selected = await change(
+                p.bot.db,
+                p.uid,
+                p.user_id,
+                token,
+                "create" if op in KINDS else op,
+                reason,
+                expected_reputation=expected,
+                **values,
+            )
+            p.page = 0
+            if op in ("ban", "points", "close", "void", "extend", "violation", "convert"):
+                p.bot.roles.requested = True
+
+        if op == "points" and (points is None or not 1 <= points <= 10000):
+            raise UserError("Укажи от 1 до 10000 баллов.")
+        delta = -points if op == "points" else self.entries.get(key, {}).get("delta", 0)
+        if delta:
+            await i.response.defer(ephemeral=True, thinking=True)
+            await show_reputation_preview(
+                i,
+                p.bot,
+                p.user_id,
+                p.uid,
+                delta,
+                reason,
+                apply,
+                p,
+                days,
+                temporary=op == "points",
+            )
+            return
+        await i.response.defer()
+        await p.check(i)
+        await apply()
         await p.redraw(i)
 
 
@@ -463,12 +948,33 @@ class ConfirmDM(ModerationPanel):
                 async with self.bot.db.transaction() as conn:
                     await enqueue(
                         conn,
-                        f"rep-manual-dm:{self.case['id']}",
-                        "moderation_legacy",
+                        f"rep-manual:{self.case['id']}"
+                        if self.case.get("rule_key") == "balance"
+                        else f"rep-manual-dm:{self.case['id']}",
+                        "reputation_manual_dm"
+                        if self.case.get("rule_key") == "balance"
+                        else "moderation_legacy",
                         self.case["id"],
                         self.uid,
                         actor=self.user_id,
                     )
+                    if self.case["action"] == "present" and self.case.get("event_id"):
+                        from .domain import fetch_one
+
+                        event_id = self.case["event_id"]
+                        closure = await fetch_one(
+                            conn,
+                            "SELECT feedback_thread FROM event_closures WHERE event_id=?",
+                            (event_id,),
+                        )
+                        if closure and closure["feedback_thread"]:
+                            await enqueue(
+                                conn,
+                                f"review-dm:{event_id}:{self.uid}",
+                                "review_dm",
+                                event_id,
+                                self.uid,
+                            )
             else:
                 await queue_notice(
                     self.bot.db,

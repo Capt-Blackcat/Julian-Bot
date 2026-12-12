@@ -67,10 +67,17 @@ async def test_upgrade_from_beta_preserves_notes_native_state_and_settings(tmp_p
         await db.open()
         try:
             planner = Planner(db)
-            await planner.add_group("Игры", "MEM", actor=42, native_import=True)
-            eid = await planner.sync_native(
-                dict(id=800, title="Игра", status="scheduled", starts=100, ends=200)
+            group = await planner.add_group("Игры", "MEM", actor=42, native_import=True)
+            # Seed the old schema before running today's migrations.
+            eid = 1
+            await db.write(
+                "INSERT INTO events(id,title,starts,ends,state,discord_id) "
+                "VALUES(1,'Игра',100,200,'planning',800)"
             )
+            await db.write(
+                "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)", (eid, group["id"])
+            )
+            await db.write("UPDATE entity_sequences SET last_id=1 WHERE kind='event'")
             await planner.note(eid, 42, "Старая заметка")
             await db.write("INSERT INTO interests(event_id,user_id) VALUES(800,43)")
         finally:

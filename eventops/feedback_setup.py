@@ -309,74 +309,107 @@ class FeedbackTemplate(discord.ui.Modal, title="Где собирать отзы
         await error_reply(interaction, error)
 
 
-def install_feedback_setup(bot, org):
-    @org.command(name="отзывы", description="Отзывы после явки")
-    async def configure(
-        interaction: discord.Interaction,
-        событие: int,
-        обсуждение: discord.TextChannel | discord.ForumChannel | None = None,
-        закрытый_лог: discord.TextChannel | None = None,
-        тег: str | None = None,
-        анонимно: bool = True,
-        комментарий: bool = False,
-        повторить: bool = False,
-    ):
-        require_organizer(bot, interaction)
-        await interaction.response.defer(ephemeral=True)
-        event = await bot.planner.event(событие)
-        info = await bot.community.review_info(событие)
-        if not event or event["side"] != "MEM" or not info:
-            raise UserError("Подходит завершённое событие MEM со сверкой явки.")
-        if повторить:
-            async with bot.db.transaction() as conn:
-                count = await conn.execute(
-                    "UPDATE jobs SET status='queued',retry_at=0,attempts=0 "
-                    "WHERE status='blocked' AND "
-                    "((kind='review_setup' AND subject_id=?) OR "
-                    "(kind IN ('review_log','review_post') AND subject_id IN "
-                    "(SELECT id FROM feedback WHERE event_id=?)))",
-                    (событие, событие),
-                )
-                if count.rowcount:
-                    await record_change(
-                        conn,
-                        interaction.user.id,
-                        "publish",
-                        "feedback.retry",
-                        "event",
-                        событие,
-                        {"deliveries": count.rowcount},
-                    )
-            await interaction.followup.send(
-                f"Снова в очереди · {count.rowcount}. Неопределённые отправки проверь вручную.",
-                ephemeral=True,
-            )
-            return
-        if обсуждение is None:
-            counts = await bot.db.one(
-                "SELECT count(*) AS n FROM attendance WHERE event_id=? AND status='present'",
-                (событие,),
-            )
-            await interaction.followup.send(
-                f"Состояние · {info['status'] or 'ожидает настройки'} · "
-                f"явка {counts['n']} · отзывы {info['count']} · опубликовано {info['posted']}.",
-                ephemeral=True,
-            )
-            return
-        history = закрытый_лог.id if закрытый_лог else None
-        tag = forum_tag(обсуждение, тег)
-        validate_channels(interaction.guild, bot, обсуждение.id, history, tag.id if tag else None)
-        topic = None
+class EventFeedbackForm(FeedbackTemplate):
+    def __init__(self, view, saved):
+        super().__init__(view.bot, view.user_id, saved)
+        self.view = view
+
+    def check(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.user)
+
+    async def save(self, interaction, channel, history, tag_id):
+        self.check(interaction)
+        validate_channels(interaction.guild, self.bot, channel, history, tag_id)
         await interaction.followup.send(
-            f"Событие #{событие} · {escaped(event['title'])}\n"
-            f"Обсуждение · <#{обсуждение.id}>. Лог · "
-            + (f"<#{history}>" if history else "ЛС уполномоченному организатору"),
+            f"Запустить отзывы в <#{channel}>?",
             view=FeedbackSetupConfirm(
-                bot,
-                interaction.user.id,
-                событие,
-                (обсуждение.id, history, tag.id if tag else None, анонимно, комментарий, topic),
+                self.bot,
+                self.user,
+                self.view.event_id,
+                (channel, history, tag_id, self.anonymous.value, self.comment.value, None),
             ),
             ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class EventFeedbackView(SafeView):
+    def __init__(self, parent):
+        super().__init__(parent.bot, parent.user_id)
+        self.parent = parent
+        self.event_id = parent.event_id
+
+    async def render(self):
+        from .community import review_scores
+        from .ui import add_back_button
+
+        event = await self.bot.planner.event(self.event_id)
+        if not event or event["side"] != "MEM":
+            raise UserError("Отзывы доступны для события MEM.")
+        info = await self.bot.community.review_info(self.event_id)
+        embed = discord.Embed(title=f"Отзывы · {event['title']}"[:256], color=0xA878FF)
+        self.clear_items()
+        add_back_button(self, self.parent, label="К событию", row=2)
+        if not info or info["recorded_at"] is None:
+            embed.description = "Сначала заверши событие и запиши явку."
+            return embed
+        thread = f"<#{info['feedback_thread']}>" if info["feedback_thread"] else "ещё не создано"
+        embed.description = (
+            f"Обсуждение · {thread}\n"
+            f"Принято отзывов · {info['count']} · опубликовано {info['posted']}\n"
+            f"Приглашения в ЛС · отправлено {info['invited']} · закрыты ЛС {info['closed_dm']}"
+        )
+        scores = {}
+        for row in await self.bot.db.rows(
+            "SELECT ratings FROM feedback WHERE event_id=?", (self.event_id,)
+        ):
+            for label, rating in review_scores(row["ratings"]).items():
+                scores.setdefault(label, []).append(rating)
+        if scores:
+            embed.add_field(
+                name="Средние оценки",
+                value="\n".join(
+                    f"{escaped(label)} · **{sum(values) / len(values):.1f}/5**"
+                    for label, values in scores.items()
+                )[:1024],
+            )
+        retry = discord.ui.Button(label="Повторить сбои", emoji="🔁", row=0)
+        retry.callback = self.retry
+        self.add_item(retry)
+        if not info["feedback_thread"] and info["status"] not in ("sending", "sent", "uncertain"):
+            button = discord.ui.Button(label="Настроить сбор", emoji="⚙️", row=0)
+            button.callback = self.configure
+            self.add_item(button)
+        return embed
+
+    async def configure(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        saved = await self.bot.db.one("SELECT * FROM feedback_template WHERE id=1") or {}
+        await interaction.response.send_modal(EventFeedbackForm(self, saved))
+
+    async def retry(self, interaction):
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await interaction.response.defer(ephemeral=True)
+        bot, событие = self.bot, self.event_id
+        async with bot.db.transaction() as conn:
+            count = await conn.execute(
+                "UPDATE jobs SET status='queued',retry_at=0,attempts=0 "
+                "WHERE status='blocked' AND "
+                "((kind='review_setup' AND subject_id=?) OR "
+                "(kind IN ('review_log','review_post') AND subject_id IN "
+                "(SELECT id FROM feedback WHERE event_id=?)))",
+                (событие, событие),
+            )
+            if count.rowcount:
+                await record_change(
+                    conn,
+                    interaction.user.id,
+                    "publish",
+                    "feedback.retry",
+                    "event",
+                    событие,
+                    {"deliveries": count.rowcount},
+                )
+        await interaction.followup.send(
+            f"Снова в очереди · {count.rowcount}. Неопределённые отправки проверь вручную.",
+            ephemeral=True,
         )

@@ -159,6 +159,34 @@ ORDER BY e.starts DESC,e.id DESC,en.kind
 """
 
 
+async def contribution_reputation(conn, uid, actor, kind, event_id, present, key):
+    from .attendance import recompute
+    from .reputation import apply_rule_in
+
+    now = int(time.time())
+    source = f"contribution:{kind}:{event_id or 0}"
+    if present and key:
+        await apply_rule_in(
+            conn,
+            (uid,),
+            actor,
+            key,
+            "community",
+            "Назначение вклада",
+            now,
+            event_id=event_id,
+            source=source,
+        )
+    elif not present:
+        changed = await conn.execute(
+            "UPDATE reputation_actions SET voided_at=?,voided_by=?,void_reason=? "
+            "WHERE user_id=? AND source_key=? AND voided_at IS NULL",
+            (now, actor, "Назначение вклада снято", uid, source),
+        )
+        if changed.rowcount:
+            await recompute(conn, uid, now)
+
+
 class Profiles:
     def __init__(self, db, attendance, timezone):
         self.db, self.attendance, self.timezone = db, attendance, timezone
@@ -186,6 +214,11 @@ class Profiles:
             entry["groups"] = json.loads(row["groups"])
             group_map.update((g["id"], g["name"]) for g in entry["groups"])
             counts[row["kind"]] = counts.get(row["kind"], 0) + 1
+        for grant in await self.db.rows(
+            "SELECT type_id,legacy_kind FROM standalone_contributions WHERE user_id=?", (user_id,)
+        ):
+            key = grant["legacy_kind"] or f"type:{grant['type_id']}"
+            counts[key] = counts.get(key, 0) + 1
         if chosen is not None:
             events = {
                 eid: event
@@ -361,36 +394,64 @@ class Profiles:
             )
 
     async def event_credit(self, event_id, user_id, kind, actor, *, present):
+        await self.event_credits_batch(event_id, (user_id,), kind, actor, present=present)
+
+    async def event_credits_batch(
+        self, event_id, users, kind, actor, *, present, reputation_rule=None
+    ):
         if kind not in CONTRIBUTIONS or kind == "player":
             raise UserError("Выбери роль в команде события.")
         async with self.db.transaction() as conn:
-            event = await require_event(conn, event_id)
-            grouped = await fetch_one(
-                conn, "SELECT 1 FROM event_groups WHERE event_id=? LIMIT 1", (event_id,)
-            )
-            if event["state"] != "done" or not grouped:
-                raise UserError("Нужно завершённое событие в группе.")
-            if present:
-                cur = await conn.execute(
-                    "INSERT OR IGNORE INTO event_credits(event_id,user_id,kind,actor_id) "
-                    "VALUES(?,?,?,?)",
-                    (event_id, user_id, kind, actor),
-                )
-            else:
-                cur = await conn.execute(
-                    "DELETE FROM event_credits WHERE event_id=? AND user_id=? AND kind=?",
-                    (event_id, user_id, kind),
-                )
-            if cur.rowcount:
-                await record_change(
-                    conn,
-                    actor,
-                    "assign",
-                    "contribution.credit",
-                    "event",
-                    event_id,
-                    {"kind": kind, "present": present},
-                )
+            if event_id is not None and present:
+                event = await require_event(conn, event_id)
+                if event["state"] != "done":
+                    raise UserError("Нужно завершённое событие в группе.")
+            for user_id in dict.fromkeys(users):
+                if event_id is None:
+                    changed = await self.standalone_contribution(
+                        conn, user_id, None, kind, actor, present
+                    )
+                    if changed:
+                        await contribution_reputation(
+                            conn,
+                            user_id,
+                            actor,
+                            kind,
+                            None,
+                            present,
+                            reputation_rule,
+                        )
+                    continue
+                if present:
+                    cur = await conn.execute(
+                        "INSERT OR IGNORE INTO event_credits(event_id,user_id,kind,actor_id) "
+                        "VALUES(?,?,?,?)",
+                        (event_id, user_id, kind, actor),
+                    )
+                else:
+                    cur = await conn.execute(
+                        "DELETE FROM event_credits WHERE event_id=? AND user_id=? AND kind=?",
+                        (event_id, user_id, kind),
+                    )
+                if cur.rowcount:
+                    await contribution_reputation(
+                        conn,
+                        user_id,
+                        actor,
+                        kind,
+                        event_id,
+                        present,
+                        reputation_rule,
+                    )
+                    await record_change(
+                        conn,
+                        actor,
+                        "assign",
+                        "contribution.credit",
+                        "event",
+                        event_id,
+                        {"kind": kind, "present": present},
+                    )
 
     async def set_contribution_type(
         self, name, emoji, actor, *, type_id=None, archived=False, expected=None
@@ -438,36 +499,94 @@ class Profiles:
             )
             return type_id
 
-    async def set_contribution(self, event_id, user_id, type_id, actor, *, present):
-        async with self.db.transaction() as conn:
-            event = await require_event(conn, event_id)
-            if event["state"] != "done" or event["side"] != "MEM":
-                raise UserError("Для профиля нужно завершённое событие MEM.")
-            kind = await fetch_one(
-                conn, "SELECT id FROM contribution_types WHERE id=? AND archived=0", (type_id,)
+    async def standalone_contribution(self, conn, user_id, type_id, legacy, actor, present):
+        if present:
+            cursor = await conn.execute(
+                "INSERT OR IGNORE INTO standalone_contributions"
+                "(user_id,type_id,legacy_kind,actor_id) VALUES(?,?,?,?)",
+                (user_id, type_id, legacy, actor),
             )
-            if not kind:
+        else:
+            cursor = await conn.execute(
+                "DELETE FROM standalone_contributions "
+                "WHERE user_id=? AND type_id IS ? AND legacy_kind IS ?",
+                (user_id, type_id, legacy),
+            )
+        if cursor.rowcount:
+            await record_change(
+                conn,
+                actor,
+                "assign",
+                "contribution.grant",
+                "member",
+                user_id,
+                {"type_id": type_id, "legacy_kind": legacy, "present": present},
+            )
+
+        return bool(cursor.rowcount)
+
+    async def set_contribution(self, event_id, user_id, type_id, actor, *, present):
+        await self.set_contributions(event_id, (user_id,), type_id, actor, present=present)
+
+    async def set_contributions(
+        self, event_id, users, type_id, actor, *, present, reputation_rule=None
+    ):
+        async with self.db.transaction() as conn:
+            if event_id is not None and present:
+                event = await require_event(conn, event_id)
+                if event["state"] != "done" or event["side"] != "MEM":
+                    raise UserError("Для назначения нужно завершённое событие MEM.")
+            kind = await fetch_one(
+                conn, "SELECT id,archived FROM contribution_types WHERE id=?", (type_id,)
+            )
+            if not kind or present and kind["archived"]:
                 raise UserError("Тип вклада недоступен.")
-            if present:
-                cursor = await conn.execute(
-                    "INSERT OR IGNORE INTO contribution_grants VALUES(?,?,?,?)",
-                    (event_id, user_id, type_id, actor),
-                )
-            else:
-                cursor = await conn.execute(
-                    "DELETE FROM contribution_grants WHERE event_id=? AND user_id=? AND type_id=?",
-                    (event_id, user_id, type_id),
-                )
-            if cursor.rowcount:
-                await record_change(
-                    conn,
-                    actor,
-                    "assign",
-                    "contribution.grant",
-                    "member",
-                    user_id,
-                    {"event_id": event_id, "type_id": type_id, "present": present},
-                )
+            for user_id in dict.fromkeys(users):
+                if event_id is None:
+                    changed = await self.standalone_contribution(
+                        conn, user_id, type_id, None, actor, present
+                    )
+                    if changed:
+                        await contribution_reputation(
+                            conn,
+                            user_id,
+                            actor,
+                            type_id,
+                            None,
+                            present,
+                            reputation_rule,
+                        )
+                    continue
+                if present:
+                    cursor = await conn.execute(
+                        "INSERT OR IGNORE INTO contribution_grants VALUES(?,?,?,?)",
+                        (event_id, user_id, type_id, actor),
+                    )
+                else:
+                    cursor = await conn.execute(
+                        "DELETE FROM contribution_grants "
+                        "WHERE event_id=? AND user_id=? AND type_id=?",
+                        (event_id, user_id, type_id),
+                    )
+                if cursor.rowcount:
+                    await contribution_reputation(
+                        conn,
+                        user_id,
+                        actor,
+                        type_id,
+                        event_id,
+                        present,
+                        reputation_rule,
+                    )
+                    await record_change(
+                        conn,
+                        actor,
+                        "assign",
+                        "contribution.grant",
+                        "member",
+                        user_id,
+                        {"event_id": event_id, "type_id": type_id, "present": present},
+                    )
 
     async def correct_stat(self, event_id, user_id, kind, actor, included, reason):
         if kind not in CONTRIBUTIONS:

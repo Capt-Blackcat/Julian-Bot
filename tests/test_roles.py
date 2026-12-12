@@ -176,6 +176,17 @@ async def test_end_or_cancel_removes_only_final_subscription(db, status):
     await sync.reconcile()
     event.status = discord.EventStatus[status]
     await sync.event_changed(event)
+    assert member.role_ids == {2}
+    if status == "completed":
+        closure = await db.one("SELECT closed_at,hold_until FROM event_closures")
+        assert closure["hold_until"] == closure["closed_at"] + 12 * 3600
+        await db.write("UPDATE event_closures SET hold_until=unixepoch()-1")
+    else:
+        hold = await db.one("SELECT until FROM canceled_role_holds WHERE native_id=100")
+        assert 3 * 3600 - 2 <= hold["until"] - int(time.time()) <= 3 * 3600
+        await db.write("UPDATE canceled_role_holds SET until=unixepoch()-1")
+    assert await sync.attendance.refresh_expired(int(time.time()))
+    await sync.apply_user(guild, member.id)
     assert not member.role_ids
     assert not await db.rows("SELECT * FROM interests")
 
@@ -187,7 +198,7 @@ async def test_event_deletion(db):
     sync = sync_for(db, guild)
     await sync.reconcile()
     await sync.event_changed(event, deleted=True)
-    assert not member.role_ids
+    assert member.role_ids == {2}
 
 
 async def test_native_completion_checks_roster_and_never_penalizes_blocked_people(db):
@@ -223,7 +234,7 @@ async def test_external_completion_freezes_roll_call_before_role_removal(db):
     await sync.reconcile()
     live.status = discord.EventStatus.completed
     await sync.event_changed(live)
-    assert not member.role_ids and not await db.rows("SELECT 1 FROM interests")
+    assert member.role_ids == {2} and not await db.rows("SELECT 1 FROM interests")
     assert await sync.attendance.roster(1) == {42}
     assert not await db.rows("SELECT 1 FROM attendance")
     assert await db.one("SELECT 1 FROM jobs WHERE kind='roll_call'")
@@ -570,9 +581,18 @@ def test_second_local_instance_blocked_until_first_closes(tmp_path):
     acquire_instance(10, 20, tmp_path).close()
 
 
-async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(db):
+@pytest.mark.parametrize(
+    ("channel_type", "entity_type"),
+    [
+        (discord.VoiceChannel, discord.EntityType.voice),
+        (discord.StageChannel, discord.EntityType.stage_instance),
+    ],
+)
+async def test_publish_with_explicit_channel_copies_description_and_sends_cover_once(
+    db, channel_type, entity_type
+):
     guild = Guild([])
-    channel = Mock(spec=discord.VoiceChannel, id=77)
+    channel = Mock(spec=channel_type, id=77)
     guild.get_channel = {77: channel}.get
     start = int(time.time()) + 7_200
     native = NativeEvent(500, end=start + 5_400)
@@ -602,7 +622,7 @@ async def test_publish_with_explicit_channel_copies_description_and_sends_cover_
     assert results[0] == 500 and isinstance(results[1], UserError)
     guild.create_scheduled_event.assert_awaited_once()
     options = guild.create_scheduled_event.await_args.kwargs
-    assert options["channel"] is channel and options["entity_type"] == discord.EntityType.voice
+    assert options["channel"] is channel and options["entity_type"] == entity_type
     assert "location" not in options
     assert options["description"] == native.description and options["image"] == image
     assert options["end_time"] == native.end_time
@@ -743,7 +763,7 @@ async def test_missing_native_event_offline_preserves_archive_and_history(db):
     assert await restarted.reconcile()
     row = await db.one("SELECT * FROM events WHERE discord_id=100")
     assert row["state"] == "done"
-    assert not member.role_ids
+    assert member.role_ids == {2}
     assert await db.rows("SELECT * FROM journal_outbox WHERE operation='discord.unavailable'")
 
 
@@ -804,3 +824,34 @@ async def test_subscription_age_survives_reconcile_but_resubscription_starts_new
     assert stamp > 123
     await restarted.delta(event, 42, True)
     assert (await db.one("SELECT joined_at FROM interests"))["joined_at"] == stamp
+
+
+async def test_offline_native_edit_refreshes_venue_schedule_and_keeps_interests(db):
+    from eventops.event_sync import latest
+
+    original = NativeEvent(900, [42], end=int(time.time()) + 5000)
+    original.creator_id = 99
+    original.channel_id = 20
+    guild = Guild([original])
+    member = guild.member()
+    initial = sync_for(db, guild)
+    initial.bot.user = SimpleNamespace(id=99)
+    assert await initial.reconcile()
+    old = (await initial.bot.planner.all_events())[0]
+    joined = (await db.one("SELECT joined_at FROM interests WHERE event_id=900"))["joined_at"]
+    original.channel_id = 21
+    original.start_time = datetime.fromtimestamp(old["starts"] + 500, UTC)
+    original.end_time = datetime.fromtimestamp(old["ends"] + 1000, UTC)
+    restarted = sync_for(db, guild)
+    restarted.bot.user = SimpleNamespace(id=99)
+    assert await restarted.reconcile()
+    assert await restarted.reconcile()
+    stored = await restarted.bot.planner.event(old["id"])
+    assert stored["starts"] == old["starts"] + 500 and stored["native_channel_id"] == 21
+    assert (await db.one("SELECT ends FROM role_events WHERE id=900"))["ends"] == old["ends"] + 1000
+    assert (await db.one("SELECT joined_at FROM interests WHERE event_id=900"))[
+        "joined_at"
+    ] == joined
+    assert member.role_ids == {2}
+    notice = await latest(db, old["id"])
+    assert notice and len(await db.rows("SELECT id FROM event_sync_notices")) == 1

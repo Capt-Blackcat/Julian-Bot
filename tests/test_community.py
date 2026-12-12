@@ -12,7 +12,7 @@ import pytest
 from eventops.attendance import DAY, Attendance, calculate_reputation
 from eventops.commands import install_commands
 from eventops.community import Community, private_log, review_questions
-from eventops.community_ui import FeedbackForm, ProfileView, ReputationView, entry_view
+from eventops.community_ui import FeedbackForm, ProfileView, entry_view
 from eventops.deliveries import install_delivery, process_delivery
 from eventops.domain import UserError
 from eventops.feedback_setup import CriteriaForm
@@ -56,14 +56,14 @@ async def test_close_once_and_correct_an_excused_absence(db, planner):
         await planner.edit_event(event_id, 1, state="done")
         await attendance.close(event_id, None, 1, {42, 43}, {42}, now=(i + 1) * DAY)
     state = await attendance.reputation(42, now=3 * DAY)
-    assert state["blocked_until"] == 17 * DAY
-    assert state["strikes"] == 3
-    assert (await attendance.reputation(43, now=3 * DAY))["score"] == 3
+    assert state["blocked_until"] is None and state["access"] == "approval"
+    assert state["strikes"] == 3 and state["score"] == 25
+    assert (await attendance.reputation(43, now=3 * DAY))["score"] == 79
     with pytest.raises(UserError, match="уже записана"):
         await attendance.close(event_id, None, 1, {42, 43}, {42}, now=3 * DAY)
     await attendance.correct(event_id, 42, 1, "excused", "Болезнь", now=4 * DAY)
     current = await attendance.reputation(42, now=4 * DAY)
-    assert (current["score"], current["strikes"], current["blocked_until"]) == (-2, 2, None)
+    assert (current["score"], current["strikes"], current["blocked_until"]) == (45, 2, None)
     rows = await db.rows("SELECT user_id,data FROM jobs WHERE kind='attendance_dm' AND user_id=42")
     assert [json.loads(row["data"])["mark"] for row in rows] == [
         "absent",
@@ -321,7 +321,7 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert not hidden["events"] and hidden["counts"]["mapper"] == 1
     await profiles.correct_stat(eid, member.id, "player", owner.id, False, "Дубль отчёта")
     assert (await profiles.snapshot(member.id))["counts"]["player"] == 0
-    assert (await bot.community.attendance.reputation(member.id))["score"] == 1
+    assert (await bot.community.attendance.reputation(member.id))["score"] == 73
 
 
 async def test_archiving_group_and_event_preserves_attendance_achievement(community_env, eid):
@@ -422,7 +422,9 @@ async def test_manual_stat_command_and_moderation_check_current_permissions(comm
     command = tree.get_command("с").get_command("сервис").get_command("правка_статы")
     with pytest.raises(UserError, match="только владельцу"):
         await command.callback(interaction, eid, member, "player", True, "Проверка")
-    panel = ReputationView(bot, member.id, owner.id)
+    from eventops.moderation_ui import AttendanceTools, PlayerCatalog
+
+    panel = AttendanceTools(PlayerCatalog(bot, member.id, moderation=False), owner.id)
     await panel.check(interaction)
     member.roles = []
     with pytest.raises(UserError, match="роль организатора"):
@@ -734,7 +736,7 @@ async def test_debug_roll_call_and_private_review_without_event(community_env):
     bot, guild, actor, member, absent, log, forum, *_ = community_env
     bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     install_commands(bot)
-    command = bot.tree.get_command("с").get_command("событие").get_command("тест")
+    command = bot.tree.get_command("с").get_command("сервис").get_command("тест_явки")
     i = SimpleNamespace(
         client=bot,
         guild=guild,
@@ -820,7 +822,7 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
         with pytest.raises(UserError):
             await attendance.adjust_balance(uid, actor.id, delta, reason, 333)
     result = await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
-    assert (result.score, result.strikes, result.blocked_until) == (3, 0, None)
+    assert (result.score, result.strikes, result.blocked_until) == (73, 0, None)
     with pytest.raises(UserError, match="уже"):
         await attendance.adjust_balance(uid, actor.id, 3, "Помощь", 333)
     assert not await bot.db.rows("SELECT id FROM events")
@@ -833,12 +835,12 @@ async def test_balance_survives_attendance_changes_and_reset(community_env):
     await bot.planner.edit_event(eid, actor.id, state="done")
     await attendance.close(eid, None, actor.id, {uid}, {uid})
     result = await attendance.adjust_balance(uid, actor.id, -1, "Уточнение", 334)
-    assert (result.score, result.strikes) == (1, 1)
+    assert (result.score, result.strikes) == (62, 1)
     await attendance.correct(eid, uid, actor.id, "present", "Исправление")
-    assert (await attendance.reputation(uid))["score"] == 3
-    assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 3
+    assert (await attendance.reputation(uid))["score"] == 75
+    assert (await attendance.reset(uid, actor.id, 5, "Проверка")).score == 75
     result = await attendance.adjust_balance(uid, actor.id, -3, "Вычет", 335)
-    assert result.score == 0 and result.blocked_until
+    assert result.score == 72 and result.blocked_until
     assert (
         len(await bot.db.rows("SELECT 1 FROM journal_outbox WHERE operation='reputation.balance'"))
         == 3
@@ -855,6 +857,7 @@ async def test_balance_modal_rechecks_staff_and_target(community_env):
         guild_id=1,
         response=SimpleNamespace(defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
     )
     form = BalanceEdit(bot, actor.id, member.id, 123)
     form.delta._value = "−2"
@@ -869,55 +872,66 @@ async def test_balance_modal_rechecks_staff_and_target(community_env):
         await form.on_submit(i)
     member.bot = False
     await form.on_submit(i)
-    assert (await bot.roles.attendance.reputation(member.id))["score"] == -2
+    assert (await bot.roles.attendance.reputation(member.id))["score"] == 70
+    preview = i.followup.send.await_args.kwargs["view"]
+    assert "70 → **68**" in i.followup.send.await_args.kwargs["embed"].description
+    await preview.confirm.callback(i)
+    assert (await bot.roles.attendance.reputation(member.id))["score"] == 68
+    assert not await bot.db.rows("SELECT id FROM jobs")
 
 
 async def test_external_meeting_reputation_and_corrections(community_env):
     bot, guild, actor, member, *_ = community_env
     bot.tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     install_commands(bot)
-    group = bot.tree.get_command("с").get_command("репутация")
-    assert group.get_command("баланс") is None
-    cmd = group.get_command("исправить")
-    assert not next(p for p in cmd.parameters if p.name == "событие").required
+    from eventops.moderation_ui import AttendanceCorrection, AttendanceTools, PlayerCatalog
+
+    org = bot.tree.get_command("с")
+    assert org.get_command("репутация") is None
+    assert org.get_command("игрок") is None
     i = SimpleNamespace(
         guild=guild,
         guild_id=guild.id,
         user=member,
         id=100,
-        response=SimpleNamespace(defer=AsyncMock(), send_modal=AsyncMock()),
-        followup=SimpleNamespace(send=AsyncMock()),
+        response=AsyncMock(),
+        followup=AsyncMock(),
+        edit_original_response=AsyncMock(),
     )
+    corrections = AttendanceTools(PlayerCatalog(bot, actor.id), member.id)
+    form = AttendanceCorrection(corrections)
+    form.mark._values = ["absent"]
+    form.reason._value = "Игра"
     with pytest.raises(UserError):
-        await cmd.callback(i, member, "absent", "Игра")
+        await form.on_submit(i)
     i.user = actor
-    await cmd.callback(i, member, "balance", "Помощь")
-    assert i.response.send_modal.await_args.args[0].reason.default == "Помощь"
-    await cmd.callback(i, member, "absent", "Игра")
+    await form.on_submit(i)
     with pytest.raises(UserError):
-        await cmd.callback(i, member, "absent", "Игра")
+        await form.on_submit(i)
     i.id += 1
     with pytest.raises(UserError):
-        await cmd.callback(i, member, "absent", " ИГРА ")
-    await cmd.callback(i, member, "absent", "Вторая игра")
+        await form.on_submit(i)
+    form.reason._value = "Вторая игра"
+    await form.on_submit(i)
     i.id += 1
-    await cmd.callback(i, member, "absent", "Третья игра")
+    form.reason._value = "Третья игра"
+    await form.on_submit(i)
     attendance = bot.roles.attendance
     state = await attendance.reputation(member.id)
-    assert state["score"] == -3 and state["strikes"] == 3 and state["blocked_until"]
+    assert state["score"] == 25 and state["strikes"] == 3 and state["access"] == "approval"
     i.id += 1
-    await cmd.callback(i, member, "excused", " ИГРА ")
+    form.mark._values = ["excused"]
+    form.reason._value = " ИГРА "
+    await form.on_submit(i)
     state = await attendance.reputation(member.id)
-    assert state["score"] == -2 and state["strikes"] == 2 and not state["blocked_until"]
+    assert state["score"] == 35 and state["strikes"] == 2 and not state["blocked_until"]
     assert not await bot.db.rows("SELECT id FROM events")
     assert not await bot.db.rows("SELECT * FROM attendance")
     assert len(await bot.db.rows("SELECT id FROM manual_marks")) == 3
-    assert len(await bot.db.rows("SELECT id FROM jobs")) == 4
-    panel = await ReputationView(bot, actor.id, member.id).render()
-    assert "Вторая игра" in panel.fields[-1].value
+    assert not await bot.db.rows("SELECT id FROM jobs")
+    assert "Вторая игра" in str((await corrections.render()).to_dict())
     await bot.community.process()
-    assert member.send.await_count == 4
-    assert "Уважительная причина" in member.send.await_args.kwargs["embed"].description
+    member.send.assert_not_awaited()
 
 
 async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(community_env, eid):
@@ -933,17 +947,17 @@ async def test_manual_marks_replay_by_meeting_date_and_allow_missing_attendee(co
     state = await attendance.manual_mark(
         member.id, actor.id, "absent", "Игра", 42, tz, "1970-01-01", now=now
     )
-    assert state.score == -1 and state.strikes == 0
+    assert state.score == 60 and state.strikes == 0
     await bot.planner.edit_event(eid, actor.id, state="done")
     await attendance.close(eid, None, actor.id, set(), set(), now=now)
     await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
     await attendance.correct(eid, member.id, actor.id, "absent", "Не был в списке", now=now)
     state = await attendance.reputation(member.id, now=now)
-    assert state["score"] == -2 and state["strikes"] == 1
+    assert state["score"] == 50 and state["strikes"] == 1
     state = await attendance.manual_mark(
         member.id, actor.id, "present", "Игра", 43, tz, "1970-04-10", now=now
     )
-    assert state.score == -1 and state.strikes == 1
+    assert state.score == 53 and state.strikes == 1
     assert len(await bot.db.rows("SELECT * FROM attendance")) == 1
 
 
@@ -997,3 +1011,83 @@ async def test_member_guide_to_character_with_server_totem(community_env):
     assert "биография" in create._params
     choices = await create._params["тотем"].autocomplete(i, "fox")
     assert choices[0].value == str(icon)
+
+
+async def test_moderation_catalog_lists_historical_cases_and_filters(community_env):
+    from eventops.moderation import change
+    from eventops.moderation_ui import CasePanel, PlayerCatalog
+
+    bot, _, actor, member, second, *_ = community_env
+    await bot.roles.attendance.adjust_balance(member.id, actor.id, -2, "Правка", 910)
+    await bot.roles.attendance.adjust_balance(member.id, actor.id, 2, "Восстановление", 911)
+    key = await change(
+        bot.db,
+        second.id,
+        actor.id,
+        912,
+        "create",
+        "Причина",
+        kind="violation",
+        category="Правила чата",
+    )
+    await change(
+        bot.db,
+        second.id,
+        actor.id,
+        913,
+        "create",
+        "Причина",
+        kind="warning",
+        case_id=key,
+        expected=912,
+    )
+    panel = PlayerCatalog(bot, actor.id)
+    data = str((await panel.render()).to_dict())
+    assert f"<@{member.id}>" in data and f"<@{second.id}>" in data
+    panel.category, panel.penalty = "ПРАВИЛА ЧАТА", "warning"
+    data = str((await panel.render()).to_dict())
+    assert f"<@{member.id}>" not in data and f"<@{second.id}>" in data
+    limited = await PlayerCatalog(bot, actor.id, moderation=False).render()
+    assert f"<@{second.id}>" not in str(limited.to_dict())
+    card = await CasePanel(bot, actor.id, second.id).render()
+    assert "Явка" in card.description and "Правила чата" in str(card.to_dict())
+
+
+async def test_contributions_batch_and_standalone_are_visible_in_main_card(community_env, eid):
+    from eventops.dashboard import ContributionCatalog, ContributionRecipients, OrganizerDashboard
+
+    bot, guild, owner, member, second, *_ = community_env
+    profiles = bot.community.profiles
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    type_id = await profiles.set_contribution_type("Ведущий", "", owner.id)
+    users = [member.id, second.id, member.id]
+    await profiles.set_contributions(None, users, type_id, owner.id, present=True)
+    await profiles.set_contributions(eid, users, type_id, owner.id, present=True)
+    view = ContributionCatalog(OrganizerDashboard(bot, owner.id))
+    view.selected = type_id
+    embed = await view.render()
+    assert "Получатели **2** · Назначения **4**" in embed.description
+    assert "Без события" in embed.fields[0].value
+    assert "Назначения" not in {getattr(button, "label", None) for button in view.children}
+
+    picker = ContributionRecipients(view, {"id": type_id, "name": "Ведущий"}, True)
+    await picker.render()
+    assert picker.children[0].always_search
+    assert any(option.value == str(eid) for option in picker.children[0].options)
+    click = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=owner,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    await next(c for c in picker.children if getattr(c, "label", "") == "К виду вклада").callback(
+        click
+    )
+    assert click.edit_original_response.await_args.kwargs["view"] is view
+
+    await profiles.set_contributions(None, [member.id], type_id, owner.id, present=False)
+    assert (await profiles.snapshot(member.id))["counts"][f"type:{type_id}"] == 1
+    assert (await profiles.snapshot(second.id))["counts"][f"type:{type_id}"] == 2
+    await profiles.event_credits_batch(None, [member.id], "organizer", owner.id, present=True)
+    assert (await profiles.snapshot(member.id))["counts"]["organizer"] == 1

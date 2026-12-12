@@ -4,15 +4,13 @@ import discord
 from discord import app_commands
 
 from .access import organizer, require_home, require_owner
-from .attendance import ATTENDANCE_LABELS, reputation_text
+from .attendance import reputation_text
 from .community import postable_channel
 from .community_ui import (
     PAGE,
-    BalanceEdit,
     CommunityView,
     DebugAttendance,
     ProfileView,
-    ReputationView,
     open_attendance,
     require_staff,
 )
@@ -109,7 +107,6 @@ def install_community_commands(bot, org, event, service):
     profile = app_commands.Group(name="профиль", description="Профили и репутация участников")
     achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
     reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
-    moderation = app_commands.Group(name="репутация", description="Модерация явки и репутации")
 
     async def contribution_options(current, *, include_player=False, custom=True):
         legacy = await bot.db.rows(
@@ -134,10 +131,11 @@ def install_community_commands(bot, org, event, service):
             if current.casefold() in label.casefold()
         ][:25]
 
-    @event.command(name="тест", description="Тест явки и отзывов без события")
+    @service.command(name="тест_явки", description="Тест явки и отзывов без события")
     async def debug_attendance(interaction: discord.Interaction):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
+        from .access import require_setup
+
+        require_setup(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await DebugAttendance(bot, interaction.user.id, interaction.id).open(interaction)
 
@@ -146,57 +144,6 @@ def install_community_commands(bot, org, event, service):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         await open_attendance(bot, interaction, событие)
-
-    @event.command(name="отзывы", description="Отзывы о событии")
-    async def review_status(interaction: discord.Interaction, событие: int):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        await interaction.response.defer(ephemeral=True)
-        info = await bot.community.review_info(событие)
-        if not info:
-            raise UserError("Событие ещё не завершено через Julian или Discord.")
-        thread = f"<#{info['feedback_thread']}>" if info["feedback_thread"] else "ещё не создано"
-        labels = {
-            "queued": "в очереди",
-            "sending": "обрабатывается",
-            "sent": "готово",
-            "uncertain": "Discord не подтвердил создание",
-            "skipped": "пропущено",
-        }
-        text = (
-            f"Явка · {'записана' if info['recorded_at'] is not None else 'ждёт сверки'}\n"
-            f"Обсуждение · {thread}\nСтатус · {labels.get(info['status'], 'не запланировано')}\n"
-            f"Принято отзывов · {info['count']} · в обсуждении {info['posted']}\n"
-            f"Приглашения в ЛС · отправлено {info['invited']} · закрыты ЛС {info['closed_dm']}"
-        )
-        await interaction.followup.send(text, ephemeral=True)
-
-    @event.command(name="вклад", description="Учесть вклад в событие")
-    async def credit(
-        interaction: discord.Interaction,
-        событие: int,
-        участник: discord.Member,
-        роль: str,
-        учесть: bool = True,
-    ):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        require_human(участник)
-        await interaction.response.defer(ephemeral=True)
-        if (
-            роль.startswith("type:")
-            and роль[5:].isascii()
-            and роль[5:].isdecimal()
-            and len(роль[5:]) <= 18
-        ):
-            await bot.community.profiles.set_contribution(
-                событие, участник.id, int(роль[5:]), interaction.user.id, present=учесть
-            )
-        else:
-            await bot.community.profiles.event_credit(
-                событие, участник.id, роль, interaction.user.id, present=учесть
-            )
-        await interaction.followup.send("Вклад в событие обновлён.", ephemeral=True)
 
     @service.command(name="сообщество", description="Ограничения и отзывы")
     async def configure(
@@ -231,12 +178,6 @@ def install_community_commands(bot, org, event, service):
         )
         await interaction.followup.send("Ручная правка статистики записана.", ephemeral=True)
 
-    @credit.autocomplete("роль")
-    async def suggest_credit(interaction, current):
-        if not organizer(bot, interaction):
-            return []
-        return await contribution_options(current)
-
     @edit_stats.autocomplete("роль")
     async def suggest_stat(interaction, current):
         if not organizer(bot, interaction) or interaction.user.id != interaction.guild.owner_id:
@@ -266,72 +207,6 @@ def install_community_commands(bot, org, event, service):
             embed=discord.Embed(title="Публичные нарушения", description=history[:3900])
             if history
             else None,
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    @moderation.command(name="список", description="Неявки и ограничения")
-    async def bad_list(interaction: discord.Interaction, участник: discord.Member | None = None):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await ReputationView(bot, interaction.user.id, участник.id if участник else None).open(
-            interaction
-        )
-
-    @moderation.command(name="исправить", description="Исправить явку или баланс")
-    @app_commands.describe(
-        событие="Номер в Julian. Для внешней встречи пропусти",
-        дата="ГГГГ-ММ-ДД. Пусто — сегодня",
-        причина="Для ручной явки — название встречи",
-    )
-    @app_commands.choices(
-        отметка=[
-            app_commands.Choice(name=label, value=key) for key, label in ATTENDANCE_LABELS.items()
-        ]
-        + [app_commands.Choice(name="Изменить баланс", value="balance")]
-    )
-    async def fix_attendance(
-        interaction: discord.Interaction,
-        участник: discord.Member,
-        отметка: str,
-        причина: app_commands.Range[str, 1, 240],
-        событие: int | None = None,
-        дата: str | None = None,
-    ):
-        require_home(bot, interaction)
-        await require_staff(bot, interaction)
-        require_human(участник)
-        if отметка == "balance":
-            from .moderation_ui import require_mod
-
-            await require_mod(bot, interaction)
-            if событие is not None or дата is not None:
-                raise UserError("Для правки баланса оставь событие и дату пустыми.")
-            form = BalanceEdit(bot, interaction.user.id, участник.id, interaction.id)
-            form.reason.default = причина
-            await interaction.response.send_modal(form)
-            return
-        if событие is not None and дата is not None:
-            raise UserError("Дата нужна только для встреч без номера в Julian.")
-        await interaction.response.defer(ephemeral=True)
-        attendance = bot.roles.attendance
-        if событие is None:
-            await attendance.manual_mark(
-                участник.id,
-                interaction.user.id,
-                отметка,
-                причина,
-                interaction.id,
-                bot.config.timezone,
-                дата,
-            )
-        else:
-            await attendance.correct(событие, участник.id, interaction.user.id, отметка, причина)
-        bot.roles.requested = True
-        state = await attendance.reputation(участник.id)
-        await interaction.followup.send(
-            f"{ATTENDANCE_LABELS[отметка]} · <@{участник.id}>\n{reputation_text(state)}",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -588,7 +463,6 @@ def install_community_commands(bot, org, event, service):
             bot, interaction.user.id, select_fields(snapshot, [("ачивки", []), ("звёзды", [])])
         ).open(interaction)
 
-    for group in (achievement, moderation):
-        org.add_command(group)
+    org.add_command(achievement)
     for group in (profile, reputation, characters):
         bot.tree.add_command(group)

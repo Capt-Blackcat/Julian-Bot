@@ -114,6 +114,7 @@ class AttendanceView(CommunityView):
         self.event, self.candidates = event, sorted(candidates)
         self.return_to = return_to
         self.absent, self.additional, self.excused = set(), set(), set()
+        self.bonuses = {}
 
     async def render(self):
         self.clear_items()
@@ -224,6 +225,19 @@ class AttendanceView(CommunityView):
             self.add_item(additional)
         if self.return_to:
             add_back_button(self, self.return_to, label="К событию", row=2)
+        if not self.allow_dm and self.event.get("side") == "MEM":
+            from .reputation_ui import FinishAwards, load_rules
+
+            entries = await load_rules(self.bot.db, "distinction")
+            if entries:
+                award = discord.ui.Button(label=f"Награды · {len(self.bonuses)}", emoji="🏅", row=2)
+
+                async def mark_awards(i):
+                    await self.check(i)
+                    await i.response.send_modal(FinishAwards(self, entries))
+
+                award.callback = mark_awards
+                self.add_item(award)
         for label, all_present in (("Все пришли", True), ("Записать отметки", False)):
             control = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, row=2)
 
@@ -238,6 +252,7 @@ class AttendanceView(CommunityView):
                     () if everyone else self.absent,
                     self.additional,
                     excused=() if everyone else self.excused,
+                    bonuses=self.bonuses,
                 )
                 if self.return_to:
                     await interaction.edit_original_response(
@@ -264,6 +279,13 @@ class DebugAttendance(AttendanceView):
     def __init__(self, bot, actor, request_id):
         super().__init__(bot, actor, None, [actor])
         self.request_id = request_id
+
+    async def check(self, interaction):
+        from .access import require_setup
+
+        require_setup(self.bot, interaction)
+        if interaction.user.id != self.user_id:
+            raise UserError("Открой свой тест явки.")
 
     def debug_controls(self, embed):
         from .ui import default_users
@@ -383,26 +405,43 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
     async def on_submit(self, interaction):
         if interaction.guild_id != self.bot.config.guild_id or interaction.user.id != self.actor:
             raise UserError("Открой свою форму на сервере.")
-        await require_staff(self.bot, interaction)
-        from .moderation_ui import require_mod
+        from .moderation_ui import require_mod, show_reputation_preview
 
         await require_mod(self.bot, interaction)
         value = str(self.delta).strip().replace("−", "-")
-        if not re.fullmatch(r"[+-]?[0-9]{1,4}", value):
-            raise UserError("Укажи целое число, например +2 или −1.")
-        await interaction.response.defer(ephemeral=True, thinking=self.panel is None)
+        if not re.fullmatch(r"[+-]?[0-9]{1,4}", value) or not int(value):
+            raise UserError("Укажи ненулевое целое число, например +2 или −1.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self.bot.community.member(interaction.guild, self.target):
             raise UserError("Выбери участника сервера.")
-        result = await self.bot.roles.attendance.adjust_balance(
-            self.target, self.actor, int(value), str(self.reason), self.request_id
+        reason = str(self.reason)
+
+        async def apply(expected, notify=False):
+            if not await self.bot.community.member(interaction.guild, self.target):
+                raise UserError("Участник покинул сервер.")
+            await self.bot.roles.attendance.adjust_balance(
+                self.target,
+                self.actor,
+                int(value),
+                reason,
+                self.request_id,
+                expected=expected,
+                notify=notify,
+            )
+
+            self.bot.roles.requested = True
+
+        await show_reputation_preview(
+            interaction,
+            self.bot,
+            self.actor,
+            self.target,
+            int(value),
+            reason,
+            apply,
+            self.panel,
+            allow_dm=True,
         )
-        await interaction.followup.send(
-            f"Баланс <@{self.target}> изменён на {int(value):+d}. Теперь {result.score:+d}.",
-            ephemeral=True,
-            allowed_mentions=NO_PINGS,
-        )
-        if self.panel:
-            await self.panel.redraw(interaction)
 
 
 class ReputationEdit(Form):
@@ -437,7 +476,12 @@ class ReputationEdit(Form):
         actor = interaction.user.id
         if self.event_id:
             await attendance.correct(
-                self.event_id, self.user_id, actor, self.change.values[0], str(self.reason)
+                self.event_id,
+                self.user_id,
+                actor,
+                self.change.values[0],
+                str(self.reason),
+                notify=False,
             )
         else:
             from .moderation_ui import require_mod
@@ -449,129 +493,6 @@ class ReputationEdit(Form):
             await attendance.reset(self.user_id, actor, int(value), str(self.reason))
         self.panel.bot.roles.requested = True
         await self.panel.redraw(interaction)
-
-
-class ReputationView(CommunityView):
-    def __init__(self, bot, actor, user_id=None):
-        super().__init__(bot, actor, organizer=True)
-        self.selected = user_id
-
-    async def render(self):
-        if await self.bot.roles.attendance.refresh_expired(int(time.time())):
-            self.bot.roles.requested = True
-        self.clear_items()
-        guild = self.bot.get_guild(self.bot.config.guild_id)
-        rows = await self.bot.db.rows(
-            "SELECT * FROM reputation WHERE strikes>0 OR blocked_until IS NOT NULL "
-            "ORDER BY blocked_until DESC,strikes DESC,user_id"
-        )
-        self.page = min(self.page, max(0, (len(rows) - 1) // PAGE))
-        visible = rows[self.page * PAGE : (self.page + 1) * PAGE]
-        embed = discord.Embed(title="⚖️ Неявки и ограничения", color=COLOR)
-        if visible:
-            menu = SearchableSelect(
-                placeholder="Выбрать участника для правки",
-                row=0,
-                options=[
-                    discord.SelectOption(
-                        label=(
-                            member.display_name
-                            if (member := guild.get_member(row["user_id"]))
-                            else str(row["user_id"])
-                        )[:100],
-                        value=str(row["user_id"]),
-                        description=f"Неявки · {row['strikes']}",
-                        default=row["user_id"] == self.selected,
-                    )
-                    for row in visible
-                ],
-            )
-
-            async def choose(interaction):
-                await interaction.response.defer()
-                self.selected = int(menu.values[0])
-                await self.redraw(interaction)
-
-            menu.callback = choose
-            self.add_item(menu)
-            self.pager(len(rows))
-            embed.description = "\n".join(
-                f"<@{row['user_id']}> · {reputation_text(row).replace(chr(10), ' ')}"
-                for row in visible
-            )
-        else:
-            embed.description = "Сейчас ни у кого нет непогашенных неявок или ограничения."
-        if self.selected is None:
-            return embed
-        state = await self.bot.roles.attendance.reputation(self.selected)
-        embed.add_field(
-            name="Выбран участник",
-            value=(
-                f"<@{self.selected}>\n{reputation_text(state)}"
-                + (f"\nПересчёт <t:{state['next_check']}:R>." if state.get("next_check") else "")
-            ),
-            inline=False,
-        )
-        external = await self.bot.db.rows(
-            "SELECT day,reason,status FROM manual_marks WHERE user_id=? "
-            "ORDER BY happened_at DESC,id DESC LIMIT 5",
-            (self.selected,),
-        )
-        if external:
-            embed.add_field(
-                name="Последние отметки без события",
-                value="\n".join(
-                    f"{m['day']} · {ATTENDANCE_LABELS[m['status']]} · "
-                    + escaped(" ".join(m["reason"].split()))[:140]
-                    for m in external
-                ),
-                inline=False,
-            )
-        marks = await self.bot.db.rows(
-            "SELECT a.event_id,a.status,e.title FROM attendance a "
-            "JOIN events e ON e.id=a.event_id WHERE a.user_id=? "
-            "ORDER BY a.happened_at DESC,a.event_id DESC LIMIT 25",
-            (self.selected,),
-        )
-        if marks:
-            mark = SearchableSelect(
-                placeholder="Исправить отметку в событии",
-                row=1,
-                options=[
-                    discord.SelectOption(
-                        label=f"#{row['event_id']} · {row['title']}"[:100],
-                        value=str(row["event_id"]),
-                        description=ATTENDANCE_LABELS[row["status"]],
-                    )
-                    for row in marks
-                ],
-            )
-
-            async def correct(interaction):
-                await interaction.response.send_modal(
-                    ReputationEdit(self, self.selected, event_id=int(mark.values[0]))
-                )
-
-            mark.callback = correct
-            self.add_item(mark)
-        button = discord.ui.Button(label="Снять или назначить ограничение", row=2)
-
-        async def adjust(interaction):
-            await interaction.response.send_modal(ReputationEdit(self, self.selected))
-
-        button.callback = adjust
-        self.add_item(button)
-        balance = discord.ui.Button(label="Изменить баланс", emoji="⚖️", row=2)
-
-        async def adjust_score(interaction):
-            await self.check(interaction)
-            await interaction.response.send_modal(
-                BalanceEdit(self.bot, self.user_id, self.selected, interaction.id, self)
-            )
-
-        balance.callback = adjust_score
-        self.add_item(balance)
-        return embed
 
 
 def profile_embed(snapshot):
@@ -600,9 +521,7 @@ def profile_embed(snapshot):
                 if value
             ]
             if stats:
-                embed.add_field(
-                    name="Участие в событиях", value="\n".join(stats)[:1000], inline=False
-                )
+                embed.add_field(name="Участие и вклад", value="\n".join(stats)[:1000], inline=False)
         elif snapshot[section]:
             title = {
                 "events": "🗓 События",

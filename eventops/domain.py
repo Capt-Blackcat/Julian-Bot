@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from unicodedata import normalize
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -828,6 +828,11 @@ class Planner:
                 raise UserError("Событие уже завершено.")
             await conn.execute("UPDATE events SET state='canceled' WHERE id=?", (event_id,))
             if event["discord_id"]:
+                from .attendance import hold_canceled_subscriptions
+
+                await hold_canceled_subscriptions(
+                    conn, event["discord_id"], event_id, int(datetime.now(UTC).timestamp())
+                )
                 await conn.execute(
                     "UPDATE role_events SET status='canceled' WHERE id=?", (event["discord_id"],)
                 )
@@ -1364,7 +1369,7 @@ class Planner:
 
     async def task_neighbors(self, task):
         return await self.db.rows(
-            f"""SELECT t.id,{TASK_GROUP},
+            f"""SELECT t.id,t.title,{EVENT_SIDE} AS side,{TASK_GROUP},
             CASE WHEN t.id=:parent THEN 'Родительская' WHEN t.parent_id=:id THEN 'Подзадача'
             WHEN t.id=:dep THEN 'Блокирует эту' WHEN t.depends_on=:id THEN 'Зависит от этой'
             ELSE 'Относится к' END AS relation FROM tasks t JOIN events e ON e.id=t.event_id
@@ -1389,7 +1394,15 @@ class Planner:
             (user_id, user_id, json.dumps(list(roles)), limit),
         )
 
-    async def sync_native(self, native, *, actor=None, notify=True):
+    async def sync_native(
+        self,
+        native,
+        *,
+        actor=None,
+        notify=True,
+        offer_notice=False,
+        previous_native=None,
+    ):
         """Import/update native event metadata; never resurrect archived planner entries."""
         states = {
             "scheduled": "planning",
@@ -1429,24 +1442,51 @@ class Planner:
                 "state": stage,
                 "open_end": int(native.get("open_end", False)),
             }
+            metadata = {
+                k: native[k]
+                for k in ("native_channel_id", "native_location", "native_cover")
+                if k in native
+            }
+            julian = native.get("created_by_julian", False) or (
+                old and old["native_created_by_julian"]
+            )
             if old:
                 changes = {
                     key: {"was": old[key], "now": value}
                     for key, value in values.items()
                     if old[key] != value
                 }
-                if changes:
-                    await conn.execute(
-                        "UPDATE events SET title=?,description=?,starts=?,ends=?,state=?,"
-                        "open_end=? WHERE id=?",
-                        (*values.values(), old["id"]),
+                for key, value in metadata.items():
+                    # Existing records have no pre-upgrade baseline for location and cover.
+                    known = old["native_snapshot_ready"] or (
+                        key == "native_channel_id" and old[key] is not None
                     )
+                    before = old[key] if known else (previous_native or {}).get(key, value)
+                    if before != value:
+                        changes[key] = {"was": before, "now": value}
+                revisions = (
+                    values
+                    | metadata
+                    | {
+                        "native_created_by_julian": int(bool(julian)),
+                        "native_snapshot_ready": int(
+                            bool(metadata) or old["native_snapshot_ready"]
+                        ),
+                    }
+                )
+                if any(old[key] != value for key, value in revisions.items()):
+                    updates = ", ".join(f"{key}=?" for key in revisions)
+                    await conn.execute(
+                        f"UPDATE events SET {updates} WHERE id=?",
+                        (*revisions.values(), old["id"]),
+                    )
+                if changes:
                     revision = await audit(
                         conn,
                         old["id"],
                         actor,
                         "discord.update" if actor is None else "event.edit",
-                        native if actor is None else changes,
+                        changes,
                     )
                     if notify and not old["archived"]:
                         if stage == "canceled":
@@ -1460,22 +1500,34 @@ class Planner:
                             )
                         elif stage != "done":
                             details = {
-                                k: values[k]
-                                for k in ("title", "description", "starts")
-                                if k in changes
+                                k: pair
+                                for k, pair in changes.items()
+                                if k in ("title", "description", "starts", *metadata)
                             }
-                            if "open_end" in changes or (
-                                "ends" in changes and not values["open_end"]
-                            ):
-                                details["ends"] = None if values["open_end"] else values["ends"]
-                            if details:
+                            was_end = None if old["open_end"] else old["ends"]
+                            new_end = None if values["open_end"] else values["ends"]
+                            if was_end != new_end:
+                                details["ends"] = {"was": was_end, "now": new_end}
+                            if details and julian and offer_notice:
+                                from .event_sync import save_notice
+
+                                await save_notice(conn, old["id"], native["id"], details)
+                            elif details:
+                                if julian and actor is not None:
+                                    await conn.execute(
+                                        "UPDATE event_sync_notices SET status='superseded' "
+                                        "WHERE event_id=? AND status='pending' AND EXISTS ("
+                                        "SELECT 1 FROM json_each(changes) WHERE key IN "
+                                        "(SELECT value FROM json_each(?)))",
+                                        (old["id"], json.dumps(list(details))),
+                                    )
                                 await notify_event_subscribers(
                                     conn,
                                     old["id"],
                                     native["id"],
                                     f"event-edited:{revision}",
                                     "event_edited",
-                                    details,
+                                    {k: pair["now"] for k, pair in details.items()},
                                 )
                 return old["id"]
             group = await fetch_one(
@@ -1487,9 +1539,19 @@ class Planner:
             if not group:
                 return None
             cur = await conn.execute(
-                "INSERT INTO events(id,title,description,starts,ends,state,open_end,discord_id) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (await allocate_id(conn, "event"), *values.values(), native["id"]),
+                "INSERT INTO events(id,title,description,starts,ends,state,open_end,discord_id,"
+                "native_channel_id,native_location,native_cover,native_snapshot_ready,"
+                "native_created_by_julian) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    await allocate_id(conn, "event"),
+                    *values.values(),
+                    native["id"],
+                    native.get("native_channel_id"),
+                    native.get("native_location"),
+                    native.get("native_cover"),
+                    int(bool(metadata)),
+                    int(bool(julian)),
+                ),
             )
             await conn.execute(
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",

@@ -3,7 +3,7 @@
 import discord
 from discord import app_commands
 
-from .access import require_home, verified_member
+from .access import curator, require_home, verified_member
 from .domain import UserError, record_change
 from .ui import consume_confirmation, error_reply
 
@@ -20,7 +20,7 @@ MASK = discord.Permissions(**dict.fromkeys(FLAGS, True)).value
 
 async def refresh_protection(bot):
     rows = await bot.db.rows(
-        "SELECT role_id FROM role_guard UNION SELECT commander_role_id FROM instance "
+        "SELECT role_id FROM role_guard UNION SELECT setup_role_id FROM instance "
         "UNION SELECT value FROM instance,json_each(moderation_roles) "
         "UNION SELECT value FROM instance,json_each(support_roles)"
     )
@@ -29,7 +29,7 @@ async def refresh_protection(bot):
 
 async def state(bot):
     return await bot.db.one(
-        "SELECT commander_role_id,guard_epoch,guard_state FROM instance WHERE id=1"
+        "SELECT setup_role_id,curator_user_id,guard_epoch,guard_state FROM instance WHERE id=1"
     )
 
 
@@ -38,19 +38,20 @@ async def authorize(bot, interaction, *, owner=False, fresh=False):
     guild, member = interaction.guild, interaction.user
     if fresh:
         member = await verified_member(guild, member.id)
-    if member and not member.bot:
-        if member.id == guild.owner_id:
+    if owner:
+        if member and not member.bot and member.id == guild.owner_id:
             return
-        if not owner:
-            rid = (await state(bot))["commander_role_id"]
-            if rid and rid != guild.id and any(r.id == rid for r in member.roles):
-                return
-    raise UserError("Только владелец сервера." if owner else "Нужна роль командора бота.")
+        raise UserError("Только владелец сервера.")
+    cfg = await state(bot)
+    if not curator(guild, member, cfg["setup_role_id"], cfg["curator_user_id"]):
+        raise UserError("Нужны полномочия «Куратор Julian».")
 
 
-async def appoint(bot, guild, actor, rid):
+async def appoint(bot, guild, actor, rid, uid=None):
     if actor != guild.owner_id:
-        raise UserError("Только владелец сервера выбирает командора.")
+        raise UserError("Только владелец сервера назначает куратора Julian.")
+    if uid is not None and not await verified_member(guild, uid):
+        raise UserError("Выбери участника сервера.")
     async with bot.db.transaction() as conn:
         if rid is not None:
             role = guild.get_role(rid)
@@ -68,11 +69,16 @@ async def appoint(bot, guild, actor, rid):
             ):
                 raise UserError("Выбери обычную роль, которую Julian не выдаёт участникам.")
         await conn.execute(
-            "UPDATE instance SET commander_role_id=?,guard_epoch=guard_epoch+1 WHERE id=1", (rid,)
+            "UPDATE instance SET setup_role_id=?,curator_user_id=?,"
+            "guard_epoch=guard_epoch+1,revision=revision+1 WHERE id=1",
+            (rid, uid),
         )
         await record_change(
-            conn, actor, "settings", "guard.commander", "guild", guild.id, {"role": rid}
+            conn, actor, "settings", "guard.curator", "guild", guild.id, {"role": rid, "user": uid}
         )
+    from dataclasses import replace
+
+    bot.config = replace(bot.config, setup_role_id=rid, curator_user_id=uid)
     await refresh_protection(bot)
 
 
@@ -260,9 +266,10 @@ async def execute(bot, interaction, restore, epoch):
 
 
 class GuardConfirmation(discord.ui.View):
-    def __init__(self, bot, actor, action, epoch, rid=None):
+    def __init__(self, bot, actor, action, epoch, rid=None, uid=None):
         super().__init__(timeout=90)
         self.bot, self.actor, self.action, self.epoch, self.rid = bot, actor, action, epoch, rid
+        self.uid = uid
 
     async def on_error(self, interaction, error, item):
         await error_reply(interaction, error)
@@ -272,20 +279,16 @@ class GuardConfirmation(discord.ui.View):
         require_home(self.bot, interaction)
         if interaction.user.id != self.actor:
             raise UserError("Вызови команду заново.")
-        await authorize(self.bot, interaction, owner=self.action == "commander")
+        await authorize(self.bot, interaction, owner=self.action == "curator")
         if not await consume_confirmation(self, interaction):
             return
-        if self.action == "commander":
+        if self.action == "curator":
             async with self.bot.roles.lock:
                 await authorize(self.bot, interaction, owner=True, fresh=True)
                 if (await state(self.bot))["guard_epoch"] != self.epoch:
                     raise UserError("Состояние изменилось. Вызови команду заново.")
-                await appoint(self.bot, interaction.guild, self.actor, self.rid)
-            msg = (
-                f"Командор бота — <@&{self.rid}>."
-                if self.rid
-                else "Доступ остался только у владельца."
-            )
+                await appoint(self.bot, interaction.guild, self.actor, self.rid, self.uid)
+            msg = "Полномочия куратора Julian обновлены."
         else:
             msg = await execute(self.bot, interaction, self.action == "restore", self.epoch)
         await interaction.edit_original_response(content=msg, view=None)
@@ -302,15 +305,18 @@ def install_guard(bot, service):
 
         return predicate
 
-    async def preview(interaction, action, rid=None):
-        await authorize(bot, interaction, owner=action == "commander")
+    async def preview(interaction, action, rid=None, uid=None):
+        await authorize(bot, interaction, owner=action == "curator")
         current = await state(bot)
         mode = current["guard_state"]
-        if action == "commander":
+        if action == "curator":
+            assigned = " ".join(
+                val for val in (f"<@&{rid}>" if rid else "", f"<@{uid}>" if uid else "") if val
+            )
             message = (
-                f"Доверить <@&{rid}> снятие и возврат прав, включая права администраторов?"
-                if rid
-                else "Оставить снятие и возврат прав только владельцу сервера?"
+                f"Доверить {assigned} настройки Julian и аварийное управление правами?"
+                if assigned
+                else "Оставить полномочия куратора только владельцу?"
             )
         elif action == "restore":
             if mode == "idle":
@@ -329,13 +335,18 @@ def install_guard(bot, service):
             )
             if mode == "locked":
                 message = "Продолжить снятие прав по прежнему снимку? Новые роли в него не попадут."
-        view = GuardConfirmation(bot, interaction.user.id, action, current["guard_epoch"], rid)
+        view = GuardConfirmation(bot, interaction.user.id, action, current["guard_epoch"], rid, uid)
         await interaction.response.send_message(message, view=view, ephemeral=True)
 
-    @service.command(name="командор", description="Роль командора бота")
-    @app_commands.describe(роль="Без роли — снять назначение")
-    async def commander(interaction: discord.Interaction, роль: discord.Role | None = None):
-        await preview(interaction, "commander", роль.id if роль else None)
+    @service.command(name="куратор", description="Назначить куратора Julian")
+    async def commander(
+        interaction: discord.Interaction,
+        роль: discord.Role | None = None,
+        участник: discord.Member | None = None,
+    ):
+        await preview(
+            interaction, "curator", роль.id if роль else None, участник.id if участник else None
+        )
 
     @service.command(name="заблокировать", description="Снять права управления")
     async def lockdown(interaction: discord.Interaction):

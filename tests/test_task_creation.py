@@ -602,6 +602,7 @@ async def test_publication_requires_confirmation_then_posts_and_remembers_settin
     channel.send.assert_awaited_once()
     changed_role = Mock(spec=discord.Role, id=56, mention="<@&56>", mentionable=True)
     interaction.guild.get_role = {55: role, 56: changed_role}.get
+    interaction.guild.owner_id = interaction.user.id
     await group.get_command("настройки_поста").callback(interaction, роль=changed_role)
     assert (await bot.db.one("SELECT role_id FROM announcement_defaults"))["role_id"] == 56
     assert (await bot.db.one("SELECT status FROM event_announcements"))["status"] == "sent"
@@ -751,7 +752,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await choose_values(group_events, interaction, eid)
     card = interaction.edit_original_response.await_args.kwargs["view"]
     assert card.return_to is group_events
-    assert [r.name.split(" · ")[-1] for r in (await card.render()).fields] == ["Основная задача"]
+    assert [r.value.splitlines()[0] for r in (await card.render()).fields] == ["Основная задача"]
     await click_button(card, interaction, "Раскрыть")
     assert "Первая подзадача" in str(
         interaction.edit_original_response.await_args.kwargs["embed"].to_dict()
@@ -763,7 +764,7 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await set_task_stage(card, interaction, "completed")
     refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
     assert any(
-        "Следующий уровень" in field.name and "Завершено" in field.value
+        "Следующий уровень" in field.value and "Завершено" in field.value
         for field in refreshed.fields
     )
     assert (await planner.task(grandchild))["state"] == "done"
@@ -926,6 +927,7 @@ async def test_reminder_modal_sets_multiple_offsets_and_task_card_can_opt_out(ta
     role = Mock(spec=discord.Role, id=55, mention="<@&55>", mentionable=True)
     interaction.guild.get_role = {role.id: role}.get
     reminder = bot.tree.get_command("с").get_command("напоминания")
+    interaction.guild.owner_id = interaction.user.id
     await reminder.get_command("настроить").callback(interaction, тип="internal")
     form = interaction.response.send_modal.await_args.args[0]
     await submit_fields(

@@ -25,7 +25,7 @@ def grant_notice(reputation, offsets):
     emoji, status = reputation_name(reputation).split(" ", 1)
     summary = (
         f"Роль участника выдана. {emoji} Репутация: {status.lower()} · "
-        f"баланс {reputation['score']:+d} · непогашенных неявок {reputation['strikes']}."
+        f"баланс {reputation['score']} · неявок {reputation['strikes']}."
     )
     reminder = (
         f"{reminder_timing(offsets).capitalize()} вас уведомят о начале события повторно, "
@@ -233,8 +233,8 @@ class Community:
             except UserError as exc:
                 log.warning("Restriction role unavailable: %s", exc)
         rows = await self.db.rows(
-            "SELECT user_id,blocked_until,applied_role FROM reputation "
-            "WHERE blocked_until>? OR applied_role IS NOT NULL",
+            "SELECT user_id,blocked_until,applied_role,venue_restricted FROM reputation "
+            "WHERE blocked_until>? OR venue_restricted=1 OR applied_role IS NOT NULL",
             (now,),
         )
         for row in rows:
@@ -244,7 +244,10 @@ class Community:
                 if not member or member.bot:
                     continue
                 assigned = row["applied_role"]
-                wanted = configured if row["blocked_until"] and row["blocked_until"] > now else None
+                restricted = row["venue_restricted"] or (
+                    row["blocked_until"] and row["blocked_until"] > now
+                )
+                wanted = configured if restricted else None
                 if wanted and not role:
                     continue
                 held = {item.id for item in member.roles}
@@ -265,6 +268,13 @@ class Community:
                     )
             except discord.HTTPException as exc:
                 log.warning("Could not update restriction role for %s: %s", row["user_id"], exc)
+
+        from .voice_access import sync_voice_access
+
+        if configured and role is None:
+            self.voice_access_issue = "Настроенная роль нарушителя недоступна Julian."
+        else:
+            await sync_voice_access(self, guild, role, rows, now)
 
     async def feedback(self, event_id, user_id, anonymous, ratings, comment, *, revision=None):
         async with self.db.transaction() as conn:
@@ -453,6 +463,14 @@ class Community:
     async def deliver(self, guild, job):
         kind, subject = job["kind"], job["subject_id"]
         data = json.loads(job["data"])
+        if kind in ("discord_edit_panel", "discord_edit_post"):
+            from .event_sync import deliver
+
+            return await deliver(self.bot, guild, job, data)
+        if kind in ("reputation_log", "reputation_digest", "reputation_manual_dm"):
+            from .reputation import deliver
+
+            return await deliver(self.bot, guild, job, data)
         if kind in ("moderation_dm", "moderation_log", "moderation_legacy"):
             from .moderation import deliver
 
@@ -791,13 +809,14 @@ class Community:
                     "absent": "Отмечена неявка",
                     "excused": "Неявка признана уважительной",
                 }
-                blurb = f"**{marks[data['mark']]}**\n{reputation_text(data)}"
+                state = data if data.get("name") else await self.attendance.reputation(member.id)
+                blurb = f"**{marks[data['mark']]}**\n{reputation_text(state)}"
                 if data["correction"]:
                     blurb = "Отметку исправили.\n" + blurb
                 if data["mark"] == "absent" and data["strikes"] == 2 and not data["blocked_until"]:
                     blurb += (
-                        "\nЭто вторая непогашенная неявка за 30 дней. Третья в этом окне "
-                        "ограничит выдачу роли на 14 дней. Каждая явка погашает одну неявку."
+                        "\nСледующая неявка в текущем окне может снизить репутацию сильнее. "
+                        "Доступ и восстановление видны в /я → Репутация."
                     )
         elif kind == "event_edited":
             event = await self.bot.planner.event(subject)
@@ -851,12 +870,27 @@ class Community:
                 "SELECT id,title FROM events WHERE discord_id=? AND archived=0", (subject,)
             )
             title = event["title"] if event else "Запись на событие"
+            from .reputation import event_access
+
             current = await self.attendance.reputation(member.id)
             if data["blocked_until"] and not current["blocked_until"]:
                 return "skipped"
             if current["blocked_until"]:
                 data["blocked_until"] = current["blocked_until"]
                 blurb = "Роль участника временно недоступна.\n" + reputation_text(current)
+            elif (mode := await event_access(self.db, member.id, (event or {}).get("id"))) in (
+                "approval",
+                "closed",
+            ):
+                blurb = (
+                    (
+                        "Запись ждёт одобрения организатора."
+                        if mode == "approval"
+                        else "Запись закрыта по репутации. Допуск может одобрить организатор."
+                    )
+                    + "\n"
+                    + reputation_text(current)
+                )
             elif data["granted"]:
                 blurb = grant_notice(
                     current, await self.bot.notifier.subscription_offsets(subject, member=member)
@@ -866,6 +900,8 @@ class Community:
                 blurb = "Твоя запись учтена.\n" + reputation_text(current)
                 if offsets:
                     blurb += "\nНапоминания · " + reminder_timing(offsets)
+            if not current["blocked_until"] and mode == "warn":
+                blurb += "\nУчастие доступно с предупреждением о текущей репутации."
             muted = await self.bot.notifier.event_muted((event or {}).get("id"), subject, member.id)
             action = (
                 ("unmute_event", "Включить напоминания")

@@ -54,6 +54,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         client=bot,
         guild=guild,
         guild_id=7,
+        created_at=discord.utils.utcnow(),
         user=user,
         response=SimpleNamespace(
             defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: False
@@ -83,11 +84,11 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         user.roles = []
         for command in adm.walk_commands():
             if isinstance(command, discord.app_commands.Command):
-                if command is adm.get_command("джул") or command.qualified_name in {
-                    "с сервис командор",
-                    "с сервис заблокировать",
-                    "с сервис восстановить",
-                    "с сервис стереть",
+                if command.qualified_name.startswith("с сервис ") or command.qualified_name in {
+                    "с джул",
+                    "с событие настройки_поста",
+                    "с напоминания настроить",
+                    "с напоминания отключить",
                 }:
                     assert await command._check_can_run(interaction)
                 else:
@@ -171,8 +172,8 @@ async def test_reminder_inheritance_override_and_change_notice(db, planner):
     await db.write("INSERT INTO muted_event_reminders VALUES(700,43)")
     await notifier.process(now=due - 20 * 60)
     guild.fetch_member.return_value.send.assert_awaited_once()
-    content = grant_notice({"score": 0, "strikes": 0, "blocked_until": None}, [20, 10080])
-    assert content.startswith("Роль участника выдана. 🟢 Репутация: хорошая · баланс +0")
+    content = grant_notice({"score": 70, "strikes": 0, "blocked_until": None}, [20, 10080])
+    assert content.startswith("Роль участника выдана. 🟢 Репутация: хорошая · баланс 70")
     assert "За 1 неделю, 20 минут вас уведомят" in content
     await planner.set_event_reminders(event_id, 42, None)
     assert await notifier.subscription_offsets(700, now=now) == [30, 1440]

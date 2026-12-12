@@ -33,7 +33,7 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         view = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(view, ContributionCatalog)
         create = next(
-            button for button in view.children if getattr(button, "label", None) == "Создать"
+            button for button in view.children if getattr(button, "label", None) == "Создать вид"
         )
         await create.callback(interaction)
         form = interaction.response.send_modal.await_args.args[0]
@@ -43,7 +43,7 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         await form.on_submit(interaction)
         item_id = view.selected
         edit = next(
-            button for button in view.children if getattr(button, "label", None) == "Изменить"
+            button for button in view.children if getattr(button, "label", None) == "Изменить вид"
         )
         await edit.callback(interaction)
         form = interaction.response.send_modal.await_args.args[0]
@@ -54,14 +54,14 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         assert (row["name"], row["emoji"], row["archived"]) == ("Маппер", "🔥", 0)
 
         delete = next(
-            button for button in view.children if getattr(button, "label", None) == "Удалить"
+            button for button in view.children if getattr(button, "label", None) == "Архивировать"
         )
         await delete.callback(interaction)
         confirmation = interaction.edit_original_response.await_args.kwargs["view"]
         confirm = next(
             button
             for button in confirmation.children
-            if getattr(button, "label", None) == "Подтвердить удаление"
+            if getattr(button, "label", None) == "Подтвердить архивирование"
         )
         user.roles = []
         with pytest.raises(UserError):
@@ -70,6 +70,7 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         await confirm.callback(interaction)
         row = await bot.db.one("SELECT * FROM contribution_types WHERE id=?", (item_id,))
         assert row["archived"] == 1
-        assert view.selected is None
+        assert view.selected == item_id
+        assert not any(getattr(button, "label", None) == "Назначить" for button in view.children)
     finally:
         await bot.close()

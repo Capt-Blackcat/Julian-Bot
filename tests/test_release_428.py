@@ -16,7 +16,7 @@ async def test_commander_purge_preserves_other_tasks_and_never_reuses_ids(db, pl
     parent = await planner.add_task(eid, "Родитель", None, None, None, 42)
     child = await planner.add_task(eid, "Подзадача", 43, parent, None, 42)
     linked = await planner.add_task(eid, "Зависимая", None, None, child, 42)
-    await db.write("UPDATE instance SET commander_role_id=30")
+    await db.write("UPDATE instance SET setup_role_id=30")
     actor = Mock(spec=discord.Member, id=43, bot=False, roles=[SimpleNamespace(id=30)])
     native = SimpleNamespace(delete=AsyncMock())
     guild = SimpleNamespace(
@@ -47,7 +47,7 @@ async def test_commander_purge_preserves_other_tasks_and_never_reuses_ids(db, pl
 
     view = await open_purge("task", parent)
     actor.roles = []
-    with pytest.raises(UserError, match="командора"):
+    with pytest.raises(UserError, match="Куратор Julian"):
         await view.confirm.callback(interaction)
     assert await planner.task(child)
     actor.roles = [SimpleNamespace(id=30)]

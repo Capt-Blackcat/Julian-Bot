@@ -8,7 +8,7 @@ import discord
 from .access import require_home
 from .attendance import reputation_text
 from .community import postable_channel
-from .community_ui import CommunityView, ProfileView, ReputationView, profile_embed, require_staff
+from .community_ui import CommunityView, ProfileView, profile_embed, require_staff
 from .domain import UserError
 from .profile_layout import load_layout, parse_layout, queue_share, save_preset, select_fields
 from .profiles import checked_emoji
@@ -38,31 +38,11 @@ class PlayerView(CommunityView):
         self.member = member
 
     async def render(self):
-        from .moderation import member_can_manage
-
-        guild = self.bot.get_guild(self.bot.config.guild_id)
-        if not await member_can_manage(self.bot, guild, guild.get_member(self.user_id)):
-            self.remove_item(self.moderation)
         estate = await self.bot.roles.attendance.reputation(self.member.id)
         embed = discord.Embed(
             title="Участник", description=f"<@{self.member.id}>\n{reputation_text(estate)}"
         )
         return embed
-
-    @discord.ui.button(label="Модерация", emoji="⚖️")
-    async def moderation(self, interaction, button):
-        from .moderation_ui import CasePanel, require_mod
-        from .ui import replace_view
-
-        await self.check(interaction)
-        await require_mod(self.bot, interaction)
-        await replace_view(interaction, CasePanel(self.bot, self.user_id, self.member.id))
-
-    @discord.ui.button(label="Неявки и ограничения")
-    async def reputation(self, interaction, button):
-        await self.check(interaction)
-        await interaction.response.defer(ephemeral=True)
-        await ReputationView(self.bot, self.user_id, self.member.id).open(interaction)
 
     @discord.ui.button(label="Профиль и персонажи")
     async def profile(self, interaction, button):
@@ -85,27 +65,26 @@ class PlayerView(CommunityView):
 
 
 def install_player_panel(bot, org):
-    @org.command(name="игрок", description="Профиль и репутация")
-    async def player(interaction: discord.Interaction, участник: discord.Member | None = None):
+    @org.command(name="плохие_дети", description="Список плохих детей")
+    async def moderation(interaction: discord.Interaction, участник: discord.Member | None = None):
         from .access import organizer
-        from .moderation_ui import CasePanel, PlayerCatalog
+        from .moderation import can_manage
+        from .moderation_ui import AttendanceTools, CasePanel, PlayerCatalog
 
         require_home(bot, interaction)
         if участник and участник.bot:
             raise UserError("Выбери участника сервера.")
-        from .moderation import can_manage
-
         allowed = await can_manage(bot, interaction)
-        if not organizer(bot, interaction) and not allowed:
-            raise UserError("Нужна роль организатора или модерации.")
+        if not allowed and not organizer(bot, interaction):
+            raise UserError("Нужны полномочия модерации или организатора.")
+        catalog = PlayerCatalog(bot, interaction.user.id, moderation=allowed)
+        view = catalog
         if участник:
             view = (
-                PlayerView(bot, interaction.user.id, участник)
-                if organizer(bot, interaction)
-                else CasePanel(bot, interaction.user.id, участник.id)
+                CasePanel(bot, interaction.user.id, участник.id, catalog=catalog)
+                if allowed
+                else AttendanceTools(catalog, участник.id)
             )
-        else:
-            view = PlayerCatalog(bot, interaction.user.id, moderation=allowed)
         await interaction.response.defer(ephemeral=True)
         await view.open(interaction)
 
@@ -182,62 +161,15 @@ def install_player_panel(bot, org):
             )
         await interaction.followup.send("Ачивки обновлены.", ephemeral=True)
 
-    @org.command(name="вклад", description="Виды и учёт вклада")
-    async def contribution(
-        interaction: discord.Interaction,
-        действие: Literal[
-            "список", "создать", "изменить", "архивировать", "назначить", "снять"
-        ] = "список",
-        тип: int | None = None,
-        название: str | None = None,
-        эмодзи: str | None = None,
-        событие: int | None = None,
-        участник: discord.Member | None = None,
-        подтвердить: bool = False,
-    ):
+    @org.command(name="вклад", description="Управление вкладом")
+    async def contribution(interaction: discord.Interaction):
+        from .dashboard import ContributionCatalog, OrganizerDashboard
+
         require_home(bot, interaction)
         await require_staff(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        p = bot.community.profiles
-        if действие == "список":
-            from .dashboard import ContributionCatalog, OrganizerDashboard
-
-            panel = ContributionCatalog(OrganizerDashboard(bot, interaction.user.id))
-            await interaction.followup.send(embed=await panel.render(), view=panel, ephemeral=True)
-            return
-        elif действие in ("назначить", "снять"):
-            if not (тип and событие and участник and not участник.bot):
-                raise UserError("Выбери тип, событие и участника.")
-            await p.set_contribution(
-                событие, участник.id, тип, interaction.user.id, present=действие == "назначить"
-            )
-            content = "Назначения обновлены."
-        else:
-            archived = действие == "архивировать"
-            if archived and not подтвердить:
-                raise UserError("Подтверди архивирование.")
-            before = (
-                await bot.db.one(
-                    "SELECT name,emoji FROM contribution_types WHERE id=? AND archived=0", (тип,)
-                )
-                if тип
-                else None
-            )
-            if действие != "создать" and not before:
-                raise UserError("Выбери существующий вид вклада через /с вклад.")
-            name = название or (before or {}).get("name")
-            if not name:
-                raise UserError("Укажи название типа вклада.")
-            icon = (
-                await checked_emoji(эмодзи, interaction.guild, bot)
-                if эмодзи
-                else (before or {}).get("emoji", "")
-            )
-            result = await p.set_contribution_type(
-                name, icon, interaction.user.id, type_id=тип, archived=archived
-            )
-            content = f"Тип вклада #{result} сохранён."
-        await interaction.followup.send(content[:1950], ephemeral=True)
+        panel = ContributionCatalog(OrganizerDashboard(bot, interaction.user.id))
+        await interaction.followup.send(embed=await panel.render(), view=panel, ephemeral=True)
 
 
 def install_profile_constructor(bot, group):

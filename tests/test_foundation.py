@@ -72,7 +72,7 @@ async def test_setup_checks_actor_revision_and_restart(tmp_path):
         )
         view = SetupConfirmation(bot, 42, 0, {"timezone": "Berlin"})
         apply = view.children[0].callback
-        with pytest.raises(UserError, match="собственную"):
+        with pytest.raises(UserError, match="Куратор Julian"):
             await apply(interaction)
         interaction.user.id = 42
         await apply(interaction)
@@ -82,6 +82,7 @@ async def test_setup_checks_actor_revision_and_restart(tmp_path):
         stale = SetupConfirmation(bot, 42, 0, {"timezone": "Moscow"})
         with pytest.raises(UserError, match="изменились"):
             await stale.confirm.callback(interaction)
+        guild.owner_id = 43
         bot.config = replace(bot.config, setup_role_id=17)
         with pytest.raises(UserError, match="Куратор"):
             await apply(interaction)

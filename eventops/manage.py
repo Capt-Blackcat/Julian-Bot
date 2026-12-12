@@ -3,10 +3,10 @@
 import discord
 from discord import app_commands
 
-from .access import require_owner
+from .access import require_owner, require_setup
 from .domain import UserError
 from .recovery import apply_restore, original
-from .ui import SafeView, consume_confirmation, escaped, require_organizer
+from .ui import SafeView, consume_confirmation, escaped
 
 
 class UndoConfirm(SafeView):
@@ -45,7 +45,7 @@ def install_management(bot, service):
     async def diagnostics(
         interaction: discord.Interaction,
     ):
-        require_organizer(bot, interaction)
+        require_setup(bot, interaction)
         await interaction.response.defer(ephemeral=True)
         settings = await bot.db.one(
             "SELECT undo_days,audit_days,feedback_days,rep_first,rep_extra,rep_max "

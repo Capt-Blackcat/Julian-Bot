@@ -387,6 +387,102 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40500: (
+        "ALTER TABLE events ADD COLUMN native_location TEXT",
+        "ALTER TABLE events ADD COLUMN native_cover TEXT",
+        "ALTER TABLE events ADD COLUMN native_snapshot_ready INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE events ADD COLUMN native_created_by_julian INTEGER NOT NULL DEFAULT 0",
+        "UPDATE events SET native_created_by_julian=1 WHERE EXISTS "
+        "(SELECT 1 FROM event_announcements a WHERE a.native_id=events.discord_id)",
+        """CREATE TABLE event_sync_notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            native_id INTEGER NOT NULL,
+            changes TEXT NOT NULL,
+            created INTEGER NOT NULL DEFAULT (unixepoch()),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','superseded','silent','publish')),
+            decided_by INTEGER
+        )""",
+        "CREATE UNIQUE INDEX one_event_sync_pending ON event_sync_notices(event_id) "
+        "WHERE status='pending'",
+    ),
+    40401: (
+        "ALTER TABLE events ADD COLUMN native_channel_id INTEGER",
+        "ALTER TABLE reputation ADD COLUMN venue_restricted INTEGER NOT NULL DEFAULT 0",
+        "UPDATE reputation SET next_check=unixepoch()",
+        """CREATE TABLE canceled_role_holds (
+            native_id INTEGER NOT NULL, user_id INTEGER NOT NULL, until INTEGER NOT NULL,
+            PRIMARY KEY(native_id,user_id)
+        )""",
+        """CREATE TABLE event_voice_overwrites (
+            channel_id INTEGER NOT NULL, subject_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            before_view INTEGER, before_connect INTEGER, applied_view INTEGER NOT NULL,
+            applied_connect INTEGER NOT NULL, PRIMARY KEY(channel_id,subject_id,kind)
+        )""",
+    ),
+    40400: (
+        "ALTER TABLE event_closures ADD COLUMN hold_until INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN rule_key TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN rule_name TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN source_key TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN occurred_at INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN voided_at INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN voided_by INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN void_reason TEXT",
+        "ALTER TABLE reputation_actions ADD COLUMN resets_clock INTEGER NOT NULL DEFAULT 0",
+        "CREATE UNIQUE INDEX rep_active_source ON reputation_actions(user_id,source_key) "
+        "WHERE rule_key IS NOT NULL AND source_key IS NOT NULL AND voided_at IS NULL",
+        "CREATE INDEX rep_effective_entries ON reputation_actions(user_id,occurred_at) "
+        "WHERE rule_key IS NOT NULL",
+        """CREATE TABLE reputation_policy (
+            id INTEGER PRIMARY KEY CHECK(id=1), values_json TEXT NOT NULL DEFAULT '{}',
+            revision INTEGER NOT NULL DEFAULT 0, migrated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        )""",
+        "INSERT INTO reputation_policy(id) VALUES(1)",
+        """CREATE TABLE reputation_baseline (
+            user_id INTEGER PRIMARY KEY, adjustment INTEGER NOT NULL, blocked_until INTEGER,
+            start_score INTEGER NOT NULL DEFAULT 70
+        )""",
+        "INSERT INTO reputation_baseline(user_id,adjustment,blocked_until) "
+        "SELECT user_id,score+coalesce((SELECT sum(amount) FROM moderation_cases c "
+        "WHERE c.user_id=r.user_id AND c.kind='points' AND c.closed IS NULL "
+        "AND (c.until IS NULL OR c.until>unixepoch())),0),"
+        "CASE WHEN blocked_until>unixepoch() AND NOT EXISTS (SELECT 1 FROM moderation_cases c "
+        "WHERE c.user_id=r.user_id AND c.kind='ban' AND c.closed IS NULL "
+        "AND c.until=r.blocked_until) THEN blocked_until END FROM reputation r",
+        "UPDATE reputation SET score=max(0,min(100,70+score)),next_check=unixepoch()",
+        """CREATE TABLE reputation_rules (
+            key TEXT PRIMARY KEY, name TEXT NOT NULL, trigger TEXT NOT NULL,
+            delta INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            revision INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE event_admissions (
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, created INTEGER NOT NULL,
+            PRIMARY KEY(event_id,user_id)
+        )""",
+    ),
+    40308: (
+        "ALTER TABLE moderation_cases ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE moderation_cases ADD COLUMN category_key TEXT NOT NULL DEFAULT ''",
+        """CREATE TABLE standalone_contributions (
+            user_id INTEGER NOT NULL,
+            type_id INTEGER REFERENCES contribution_types(id),
+            legacy_kind TEXT,
+            actor_id INTEGER NOT NULL,
+            CHECK ((type_id IS NULL) != (legacy_kind IS NULL)),
+            UNIQUE (user_id,type_id),
+            UNIQUE (user_id,legacy_kind)
+        )""",
+    ),
+    40307: (
+        "ALTER TABLE instance ADD COLUMN curator_user_id INTEGER",
+        "ALTER TABLE instance ADD COLUMN legacy_setup_role_id INTEGER",
+        "UPDATE instance SET legacy_setup_role_id=setup_role_id, "
+        "setup_role_id=CASE WHEN setup_role_id IS NULL OR setup_role_id=commander_role_id "
+        "THEN commander_role_id END",
+    ),
     40306: (
         "ALTER TABLE instance ADD COLUMN support_forum_id INTEGER",
         "ALTER TABLE instance ADD COLUMN support_roles TEXT NOT NULL DEFAULT '[]'",
@@ -524,4 +620,8 @@ async def migrate(db):
             if version < target:
                 for sql in statements:
                     await conn.execute(sql)
+                if target == 40400:
+                    from .reputation import migrate_baselines
+
+                    await migrate_baselines(conn)
                 await conn.execute(f"PRAGMA user_version={target}")

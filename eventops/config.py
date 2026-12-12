@@ -20,6 +20,7 @@ class Config:
     voice_channel_id: int | None = None
     setup_role_id: int | None = None
     modmail_enabled: bool = False
+    curator_user_id: int | None = None
 
     @classmethod
     def from_env(cls):
