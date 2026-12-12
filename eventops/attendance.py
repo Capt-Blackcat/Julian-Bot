@@ -102,11 +102,18 @@ async def recompute(conn, user_id, now, *, notify_status=True):
     ):
         await queue_digest(conn, user_id, now, cfg)
     await conn.execute(
-        "INSERT INTO reputation(user_id,score,strikes,blocked_until,next_check) "
-        "VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET score=excluded.score,"
+        "INSERT INTO reputation(user_id,score,strikes,blocked_until,next_check,venue_restricted) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET score=excluded.score,"
         "strikes=excluded.strikes,blocked_until=excluded.blocked_until,"
-        "next_check=excluded.next_check",
-        (user_id, state.score, state.strikes, state.blocked_until, state.next_check),
+        "next_check=excluded.next_check,venue_restricted=excluded.venue_restricted",
+        (
+            user_id,
+            state.score,
+            state.strikes,
+            state.blocked_until,
+            state.next_check,
+            state.venue_restricted,
+        ),
     )
     return state
 
@@ -156,6 +163,19 @@ async def freeze_roster(conn, event_id, native_id, now, *, candidates=None):
 
 async def ask_attendance(conn, event_id):
     await enqueue(conn, f"roll-call:{event_id}", "roll_call", event_id)
+
+
+async def hold_canceled_subscriptions(conn, native_id, event_id, now):
+    cfg, _ = await policy(conn)
+    rows = await conn.execute_fetchall(
+        "SELECT user_id FROM interests WHERE event_id=?", (native_id,)
+    )
+    holders = [
+        (native_id, row["user_id"], now + 3 * 3600)
+        for row in rows
+        if await admission_mode(conn, row["user_id"], event_id, now, cfg) in ("open", "warn")
+    ]
+    await conn.executemany("INSERT OR IGNORE INTO canceled_role_holds VALUES(?,?,?)", holders)
 
 
 async def mark_finished(conn, event_id, now, *, ask, feedback):
@@ -557,7 +577,8 @@ class Attendance:
             holds = await conn.execute(
                 "UPDATE event_closures SET hold_until=NULL WHERE hold_until<=?", (now,)
             )
-        return bool(due or holds.rowcount)
+            canceled = await conn.execute("DELETE FROM canceled_role_holds WHERE until<=?", (now,))
+        return bool(due or holds.rowcount or canceled.rowcount)
 
     async def interested_notice(self, native_id, user_id, granted):
         now = int(time.time())

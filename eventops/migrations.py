@@ -387,6 +387,20 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40401: (
+        "ALTER TABLE events ADD COLUMN native_channel_id INTEGER",
+        "ALTER TABLE reputation ADD COLUMN venue_restricted INTEGER NOT NULL DEFAULT 0",
+        "UPDATE reputation SET next_check=unixepoch()",
+        """CREATE TABLE canceled_role_holds (
+            native_id INTEGER NOT NULL, user_id INTEGER NOT NULL, until INTEGER NOT NULL,
+            PRIMARY KEY(native_id,user_id)
+        )""",
+        """CREATE TABLE event_voice_overwrites (
+            channel_id INTEGER NOT NULL, subject_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            before_view INTEGER, before_connect INTEGER, applied_view INTEGER NOT NULL,
+            applied_connect INTEGER NOT NULL, PRIMARY KEY(channel_id,subject_id,kind)
+        )""",
+    ),
     40400: (
         "ALTER TABLE event_closures ADD COLUMN hold_until INTEGER",
         "ALTER TABLE reputation_actions ADD COLUMN rule_key TEXT",

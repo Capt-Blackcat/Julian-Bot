@@ -176,13 +176,17 @@ async def test_end_or_cancel_removes_only_final_subscription(db, status):
     await sync.reconcile()
     event.status = discord.EventStatus[status]
     await sync.event_changed(event)
+    assert member.role_ids == {2}
     if status == "completed":
-        assert member.role_ids == {2}
         closure = await db.one("SELECT closed_at,hold_until FROM event_closures")
         assert closure["hold_until"] == closure["closed_at"] + 12 * 3600
         await db.write("UPDATE event_closures SET hold_until=unixepoch()-1")
-        assert await sync.attendance.refresh_expired(int(time.time()))
-        await sync.apply_user(guild, member.id)
+    else:
+        hold = await db.one("SELECT until FROM canceled_role_holds WHERE native_id=100")
+        assert 3 * 3600 - 2 <= hold["until"] - int(time.time()) <= 3 * 3600
+        await db.write("UPDATE canceled_role_holds SET until=unixepoch()-1")
+    assert await sync.attendance.refresh_expired(int(time.time()))
+    await sync.apply_user(guild, member.id)
     assert not member.role_ids
     assert not await db.rows("SELECT * FROM interests")
 
@@ -194,7 +198,7 @@ async def test_event_deletion(db):
     sync = sync_for(db, guild)
     await sync.reconcile()
     await sync.event_changed(event, deleted=True)
-    assert not member.role_ids
+    assert member.role_ids == {2}
 
 
 async def test_native_completion_checks_roster_and_never_penalizes_blocked_people(db):
@@ -759,7 +763,7 @@ async def test_missing_native_event_offline_preserves_archive_and_history(db):
     assert await restarted.reconcile()
     row = await db.one("SELECT * FROM events WHERE discord_id=100")
     assert row["state"] == "done"
-    assert not member.role_ids
+    assert member.role_ids == {2}
     assert await db.rows("SELECT * FROM journal_outbox WHERE operation='discord.unavailable'")
 
 

@@ -9,7 +9,13 @@ from uuid import uuid4
 import discord
 
 from .access import unsafe_permissions
-from .attendance import Attendance, ask_attendance, freeze_roster, mark_finished
+from .attendance import (
+    Attendance,
+    ask_attendance,
+    freeze_roster,
+    hold_canceled_subscriptions,
+    mark_finished,
+)
 from .domain import (
     NATIVE_EVENT_FIELDS,
     UserError,
@@ -36,6 +42,7 @@ def native_data(event):
         "ends": int(event.end_time.timestamp()) if event.end_time else start + 1,
         "status": event.status.name,
         "open_end": event.end_time is None,
+        "native_channel_id": getattr(event, "channel_id", None),
     }
 
 
@@ -108,8 +115,12 @@ class RoleSync:
                    JOIN event_closures c ON c.event_id=a.event_id
                    JOIN events e ON e.id=c.event_id AND e.discord_id IS NOT NULL
                    WHERE c.hold_until>? AND a.status='present'
-                   AND (? IS NULL OR a.user_id=?)""",
-                (now, uid, uid, now, uid, uid, now, uid, uid),
+                   AND (? IS NULL OR a.user_id=?)
+                   UNION ALL
+                   SELECT h.user_id,e.id,1 FROM canceled_role_holds h
+                   LEFT JOIN events e ON e.discord_id=h.native_id
+                   WHERE h.until>? AND (? IS NULL OR h.user_id=?)""",
+                (now, uid, uid, now, uid, uid, now, uid, uid, now, uid, uid),
             )
             eligible = set()
             for row in rows:
@@ -237,6 +248,8 @@ class RoleSync:
                 (event.id, data["status"], end),
             )
             if not is_open:
+                if data["status"] == "canceled":
+                    await hold_canceled_subscriptions(conn, event.id, event_id, now)
                 await conn.execute("DELETE FROM interests WHERE event_id=?", (event.id,))
         if self.initialized and not is_open:
             guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -407,6 +420,8 @@ class RoleSync:
                 async with self.db.transaction() as conn:
                     for native_id, status, end in snapshots:
                         event_id = event_ids[native_id]
+                        if status == "canceled":
+                            await hold_canceled_subscriptions(conn, native_id, event_id, now)
                         if event_id and (
                             status == "completed"
                             or (status == "active" and not eligible(status, end, now))
@@ -417,9 +432,13 @@ class RoleSync:
                             else:
                                 await ask_attendance(conn, event_id)
                     for item in missing:
+                        if item["state"] not in ("live", "done"):
+                            await hold_canceled_subscriptions(
+                                conn, item["discord_id"], item["id"], now
+                            )
                         await freeze_roster(conn, item["id"], item["discord_id"], now)
                         if item["state"] == "live":
-                            await ask_attendance(conn, item["id"])
+                            await mark_finished(conn, item["id"], now, ask=True, feedback=True)
                 # No open-role state is replaced until all authoritative REST reads succeed.
                 async with self.db.transaction() as conn:
                     old = {

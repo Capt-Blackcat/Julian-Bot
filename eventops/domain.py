@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from unicodedata import normalize
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -828,6 +828,11 @@ class Planner:
                 raise UserError("Событие уже завершено.")
             await conn.execute("UPDATE events SET state='canceled' WHERE id=?", (event_id,))
             if event["discord_id"]:
+                from .attendance import hold_canceled_subscriptions
+
+                await hold_canceled_subscriptions(
+                    conn, event["discord_id"], event_id, int(datetime.now(UTC).timestamp())
+                )
                 await conn.execute(
                     "UPDATE role_events SET status='canceled' WHERE id=?", (event["discord_id"],)
                 )
@@ -1430,6 +1435,14 @@ class Planner:
                 "open_end": int(native.get("open_end", False)),
             }
             if old:
+                if (
+                    "native_channel_id" in native
+                    and old["native_channel_id"] != native["native_channel_id"]
+                ):
+                    await conn.execute(
+                        "UPDATE events SET native_channel_id=? WHERE id=?",
+                        (native["native_channel_id"], old["id"]),
+                    )
                 changes = {
                     key: {"was": old[key], "now": value}
                     for key, value in values.items()
@@ -1487,9 +1500,14 @@ class Planner:
             if not group:
                 return None
             cur = await conn.execute(
-                "INSERT INTO events(id,title,description,starts,ends,state,open_end,discord_id) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (await allocate_id(conn, "event"), *values.values(), native["id"]),
+                "INSERT INTO events(id,title,description,starts,ends,state,open_end,discord_id,"
+                "native_channel_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    await allocate_id(conn, "event"),
+                    *values.values(),
+                    native["id"],
+                    native.get("native_channel_id"),
+                ),
             )
             await conn.execute(
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",

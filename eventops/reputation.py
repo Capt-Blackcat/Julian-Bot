@@ -78,6 +78,7 @@ class Reputation:
     name: str = "🟢 Хорошая"
     access: str = "open"
     recovery_at: int | None = None
+    venue_restricted: bool = False
 
 
 async def migrate_baselines(conn):
@@ -338,6 +339,12 @@ async def snapshot(conn, uid, now, *, proposed=0, temporary=False):
     current = clamp(cfg, current + proposed) if not temporary else current
     visible = clamp(cfg, current - active_points + (proposed if temporary else 0))
     name, access = tier(cfg, visible)
+    saved = await fetch_one(conn, "SELECT venue_restricted FROM reputation WHERE user_id=?", (uid,))
+    latched = access in ("approval", "closed") or (
+        access == "warn" and saved is not None and saved["venue_restricted"]
+    )
+    if latched and access == "warn":
+        access = "approval"
     # A finite pause contributes its duration. Overlapping sanctions are counted only once.
     anchor = max(last_reset, last_recovery)
     elapsed_since = anchor
@@ -366,6 +373,7 @@ async def snapshot(conn, uid, now, *, proposed=0, temporary=False):
         name,
         access,
         recovery_at,
+        bool(latched),
     )
     return state, cfg, raw
 
@@ -487,16 +495,21 @@ async def admission_mode(conn, uid, event_id, now, cfg=None):
     if cfg is None:
         cfg, _ = await policy(conn)
     row = await fetch_one(
-        conn, "SELECT score,blocked_until,next_check FROM reputation WHERE user_id=?", (uid,)
+        conn,
+        "SELECT score,blocked_until,next_check,venue_restricted FROM reputation WHERE user_id=?",
+        (uid,),
     )
     if row and row["next_check"] is not None and row["next_check"] <= now:
         state, _, _ = await snapshot(conn, uid, now)
         score, restriction = state.score, state.blocked_until
+        mode = state.access
     else:
         score, restriction = (row["score"], row["blocked_until"]) if row else (cfg["start"], None)
+        _, mode = tier(cfg, clamp(cfg, score))
+        if mode == "warn" and row and row["venue_restricted"]:
+            mode = "approval"
     if restriction and restriction > now:
         return "sanction"
-    _, mode = tier(cfg, clamp(cfg, score))
     if mode in ("approval", "closed") and cfg["manual_admission"] and event_id:
         if await fetch_one(
             conn, "SELECT 1 FROM event_admissions WHERE event_id=? AND user_id=?", (event_id, uid)

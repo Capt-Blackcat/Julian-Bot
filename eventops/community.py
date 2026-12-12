@@ -233,8 +233,8 @@ class Community:
             except UserError as exc:
                 log.warning("Restriction role unavailable: %s", exc)
         rows = await self.db.rows(
-            "SELECT user_id,blocked_until,applied_role FROM reputation "
-            "WHERE blocked_until>? OR applied_role IS NOT NULL",
+            "SELECT user_id,blocked_until,applied_role,venue_restricted FROM reputation "
+            "WHERE blocked_until>? OR venue_restricted=1 OR applied_role IS NOT NULL",
             (now,),
         )
         for row in rows:
@@ -244,7 +244,10 @@ class Community:
                 if not member or member.bot:
                     continue
                 assigned = row["applied_role"]
-                wanted = configured if row["blocked_until"] and row["blocked_until"] > now else None
+                restricted = row["venue_restricted"] or (
+                    row["blocked_until"] and row["blocked_until"] > now
+                )
+                wanted = configured if restricted else None
                 if wanted and not role:
                     continue
                 held = {item.id for item in member.roles}
@@ -265,6 +268,13 @@ class Community:
                     )
             except discord.HTTPException as exc:
                 log.warning("Could not update restriction role for %s: %s", row["user_id"], exc)
+
+        from .voice_access import sync_voice_access
+
+        if configured and role is None:
+            self.voice_access_issue = "Настроенная роль нарушителя недоступна Julian."
+        else:
+            await sync_voice_access(self, guild, role, rows, now)
 
     async def feedback(self, event_id, user_id, anonymous, ratings, comment, *, revision=None):
         async with self.db.transaction() as conn:

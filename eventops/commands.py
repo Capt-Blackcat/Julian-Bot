@@ -525,9 +525,11 @@ def install_commands(bot):
             if community
             else "владелец сервера может подключить через /с сервис сообщество"
         )
+        voice_issue = getattr(bot.community, "voice_access_issue", "")[:350]
         await interaction.followup.send(
             f"{issue}\nПоследняя успешная сверка: {last}\n"
-            f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:900]}\n"
+            f"Ошибка: {escaped(bot.roles.last_error or 'нет')[:650]}\n"
+            f"Голосовые каналы · {voice_issue or 'без ошибок'}\n"
             f"Посты в очереди · {pending['total']}. Без подтверждения · {unconfirmed['total']}\n"
             f"Старых общих плашек: {len(await bot.db.rows('SELECT message_id FROM panels'))}\n"
             f"Сообщество · {setup}\n"

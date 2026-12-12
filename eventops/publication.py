@@ -122,7 +122,8 @@ async def link_receipt(db, request):
         if previous is not None:
             await conn.execute("INSERT OR IGNORE INTO superseded_events VALUES(?)", (previous,))
         await conn.execute(
-            "UPDATE events SET discord_id=?,state=?,starts=?,ends=?,open_end=? WHERE id=?",
+            "UPDATE events SET discord_id=?,state=?,starts=?,ends=?,open_end=?, "
+            "native_channel_id=NULL WHERE id=?",
             (
                 native_id,
                 "planning" if previous else current["state"],
