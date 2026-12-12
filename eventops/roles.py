@@ -32,8 +32,9 @@ log = logging.getLogger(__name__)
 DISCORD_EVENT_TITLE_LIMIT = 100
 
 
-def native_data(event):
+def native_data(event, *, bot_id=None):
     start = int(event.start_time.timestamp())
+    cover = getattr(event, "cover_image", None)
     return {
         "id": event.id,
         "title": event.name,
@@ -43,6 +44,9 @@ def native_data(event):
         "status": event.status.name,
         "open_end": event.end_time is None,
         "native_channel_id": getattr(event, "channel_id", None),
+        "native_location": getattr(event, "location", None),
+        "native_cover": str(cover) if cover else None,
+        "created_by_julian": bool(bot_id and getattr(event, "creator_id", None) == bot_id),
     }
 
 
@@ -217,18 +221,32 @@ class RoleSync:
         self.requested = True
         log.error("Role synchronization failed: %s", exc)
 
-    async def event_changed(self, event, *, deleted=False):
+    async def event_changed(self, event, *, deleted=False, before=None):
         self.changed()
         async with self.lock:
-            await self.store_event_change(event, deleted=deleted)
+            await self.store_event_change(event, deleted=deleted, offer_notice=True, before=before)
 
-    async def store_event_change(self, event, *, deleted=False, candidates=None, ask=True):
+    async def store_event_change(
+        self,
+        event,
+        *,
+        deleted=False,
+        candidates=None,
+        ask=True,
+        offer_notice=False,
+        before=None,
+    ):
         if await self.db.one("SELECT 1 FROM superseded_events WHERE discord_id=?", (event.id,)):
             return
-        data = native_data(event)
+        bot_id = getattr(getattr(self.bot, "user", None), "id", None)
+        data = native_data(event, bot_id=bot_id)
         if deleted and data["status"] != "completed":
             data["status"] = "canceled"
-        event_id = await self.bot.planner.sync_native(data)
+        event_id = await self.bot.planner.sync_native(
+            data,
+            offer_notice=offer_notice,
+            previous_native=native_data(before) if before else None,
+        )
         now = int(time.time())
         end = int(event.end_time.timestamp()) if event.end_time else None
         is_open = not deleted and eligible(data["status"], end, now)
@@ -408,8 +426,12 @@ class RoleSync:
                     return False
                 # Before replacing open subscriptions, preserve the last known list for roll call.
                 event_ids = {}
+                bot_id = getattr(getattr(self.bot, "user", None), "id", None)
                 for event in events:
-                    event_ids[event.id] = await self.bot.planner.sync_native(native_data(event))
+                    event_ids[event.id] = await self.bot.planner.sync_native(
+                        native_data(event, bot_id=bot_id),
+                        offer_notice=True,
+                    )
                 present = {e.id for e in events}
                 known = await self.db.rows(
                     "SELECT e.id,e.discord_id,e.state FROM events e WHERE e.discord_id IS NOT NULL "

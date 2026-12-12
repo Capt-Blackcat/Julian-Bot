@@ -1239,6 +1239,25 @@ class EventActions(SafeView):
 
             archive.callback = archive_item
             self.add_item(archive)
+        if kind == "event":
+            from .event_sync import controls, diff_embed, latest
+
+            if await latest(self.bot.db, self.event_id):
+                button = discord.ui.Button(label="Изменения Discord", emoji="🔄", row=2)
+
+                async def show_sync(i):
+                    require_organizer(self.bot, i, user_id=self.user_id)
+                    notice = await latest(self.bot.db, self.event_id)
+                    if not notice:
+                        raise UserError("Все изменения уже обработаны.")
+                    await i.response.send_message(
+                        embed=diff_embed(notice),
+                        view=controls(notice["id"]),
+                        ephemeral=True,
+                    )
+
+                button.callback = show_sync
+                self.add_item(button)
         add_back_button(self, self.card, label="Назад", row=2)
         return embed
 

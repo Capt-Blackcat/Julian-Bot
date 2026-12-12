@@ -824,3 +824,34 @@ async def test_subscription_age_survives_reconcile_but_resubscription_starts_new
     assert stamp > 123
     await restarted.delta(event, 42, True)
     assert (await db.one("SELECT joined_at FROM interests"))["joined_at"] == stamp
+
+
+async def test_offline_native_edit_refreshes_venue_schedule_and_keeps_interests(db):
+    from eventops.event_sync import latest
+
+    original = NativeEvent(900, [42], end=int(time.time()) + 5000)
+    original.creator_id = 99
+    original.channel_id = 20
+    guild = Guild([original])
+    member = guild.member()
+    initial = sync_for(db, guild)
+    initial.bot.user = SimpleNamespace(id=99)
+    assert await initial.reconcile()
+    old = (await initial.bot.planner.all_events())[0]
+    joined = (await db.one("SELECT joined_at FROM interests WHERE event_id=900"))["joined_at"]
+    original.channel_id = 21
+    original.start_time = datetime.fromtimestamp(old["starts"] + 500, UTC)
+    original.end_time = datetime.fromtimestamp(old["ends"] + 1000, UTC)
+    restarted = sync_for(db, guild)
+    restarted.bot.user = SimpleNamespace(id=99)
+    assert await restarted.reconcile()
+    assert await restarted.reconcile()
+    stored = await restarted.bot.planner.event(old["id"])
+    assert stored["starts"] == old["starts"] + 500 and stored["native_channel_id"] == 21
+    assert (await db.one("SELECT ends FROM role_events WHERE id=900"))["ends"] == old["ends"] + 1000
+    assert (await db.one("SELECT joined_at FROM interests WHERE event_id=900"))[
+        "joined_at"
+    ] == joined
+    assert member.role_ids == {2}
+    notice = await latest(db, old["id"])
+    assert notice and len(await db.rows("SELECT id FROM event_sync_notices")) == 1

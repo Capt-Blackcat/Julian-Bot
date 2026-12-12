@@ -463,6 +463,10 @@ class Community:
     async def deliver(self, guild, job):
         kind, subject = job["kind"], job["subject_id"]
         data = json.loads(job["data"])
+        if kind in ("discord_edit_panel", "discord_edit_post"):
+            from .event_sync import deliver
+
+            return await deliver(self.bot, guild, job, data)
         if kind in ("reputation_log", "reputation_digest", "reputation_manual_dm"):
             from .reputation import deliver
 
@@ -811,8 +815,8 @@ class Community:
                     blurb = "Отметку исправили.\n" + blurb
                 if data["mark"] == "absent" and data["strikes"] == 2 and not data["blocked_until"]:
                     blurb += (
-                        "\nЭто вторая непогашенная неявка за 30 дней. Третья в этом окне "
-                        "ограничит выдачу роли на 14 дней. Каждая явка погашает одну неявку."
+                        "\nСледующая неявка в текущем окне может снизить репутацию сильнее. "
+                        "Доступ и восстановление видны в /я → Репутация."
                     )
         elif kind == "event_edited":
             event = await self.bot.planner.event(subject)

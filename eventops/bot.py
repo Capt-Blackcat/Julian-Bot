@@ -68,9 +68,10 @@ class EventBot(discord.Client):
 
         await refresh_protection(self)
         self.add_view(PublicPanel(self))
+        from .event_sync import EventSyncButton
         from .meetings import MeetingButton
 
-        self.add_dynamic_items(CommunityButton, OpenTask, MeetingButton)
+        self.add_dynamic_items(CommunityButton, OpenTask, MeetingButton, EventSyncButton)
         await self.sync_commands()
         self.worker.start()
         self.notification_worker.start()
@@ -180,7 +181,7 @@ class EventBot(discord.Client):
 
     async def on_scheduled_event_update(self, before, after):
         if after.guild_id == self.config.guild_id:
-            await self.roles.event_changed(after)
+            await self.roles.event_changed(after, before=before)
 
     async def on_scheduled_event_delete(self, event):
         if event.guild_id == self.config.guild_id:

@@ -94,6 +94,7 @@ async def test_upgrade_preserves_ledger_watch_and_active_manual_restriction(tmp_
     with monkeypatch.context() as patch:
         patch.delitem(MIGRATIONS, 40400)
         patch.delitem(MIGRATIONS, 40401)
+        patch.delitem(MIGRATIONS, 40500)
         await db.open()
         await db.write(
             "INSERT INTO reputation(user_id,score,strikes,blocked_until) "

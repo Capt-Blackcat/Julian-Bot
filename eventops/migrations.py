@@ -387,6 +387,26 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40500: (
+        "ALTER TABLE events ADD COLUMN native_location TEXT",
+        "ALTER TABLE events ADD COLUMN native_cover TEXT",
+        "ALTER TABLE events ADD COLUMN native_snapshot_ready INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE events ADD COLUMN native_created_by_julian INTEGER NOT NULL DEFAULT 0",
+        "UPDATE events SET native_created_by_julian=1 WHERE EXISTS "
+        "(SELECT 1 FROM event_announcements a WHERE a.native_id=events.discord_id)",
+        """CREATE TABLE event_sync_notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            native_id INTEGER NOT NULL,
+            changes TEXT NOT NULL,
+            created INTEGER NOT NULL DEFAULT (unixepoch()),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','superseded','silent','publish')),
+            decided_by INTEGER
+        )""",
+        "CREATE UNIQUE INDEX one_event_sync_pending ON event_sync_notices(event_id) "
+        "WHERE status='pending'",
+    ),
     40401: (
         "ALTER TABLE events ADD COLUMN native_channel_id INTEGER",
         "ALTER TABLE reputation ADD COLUMN venue_restricted INTEGER NOT NULL DEFAULT 0",
