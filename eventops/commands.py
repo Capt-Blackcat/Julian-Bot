@@ -10,10 +10,10 @@ from .domain import TASK_STATE_LABELS, UserError, group_key, task_stage
 from .help import HelpView, MemberHelpView
 from .notifications import (
     REMINDER_TYPES,
-    destination,
     discord_event_url,
     event_offsets,
     post_preferences,
+    publication_destination,
 )
 from .reminder_intervals import format_offsets
 from .select_search import SearchableSelect
@@ -305,7 +305,7 @@ def install_commands(bot):
         )
         if post[0] is None:
             raise UserError("Выбери текстовый канал для поста в поле пост_канал.")
-        destination(interaction.guild, *post, actor=interaction.user)
+        await publication_destination(bot, interaction.guild, *post, actor=interaction.user)
         view = PublishConfirmation(
             bot,
             interaction.user.id,
@@ -332,7 +332,9 @@ def install_commands(bot):
         if channel_id is None:
             raise UserError("Выбери канал для поста здесь или при первом анонсе.")
         if канал or роль:
-            destination(interaction.guild, channel_id, role_id, actor=interaction.user)
+            await publication_destination(
+                bot, interaction.guild, channel_id, role_id, actor=interaction.user
+            )
             await bot.db.write(
                 "INSERT INTO announcement_defaults(id,channel_id,role_id) VALUES(1,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET channel_id=excluded.channel_id,"
