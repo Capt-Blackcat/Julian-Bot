@@ -224,6 +224,7 @@ class PolicyForm(Form):
             self.add_item(discord.ui.Label(text=label, component=item))
         if section == "main":
             self.tiers = discord.ui.TextInput(
+                label="Пороги | Статусы | Допуск",
                 style=discord.TextStyle.paragraph,
                 max_length=380,
                 default="\n".join(f"{n} | {name} | {mode}" for n, name, mode in cfg["tiers"]),

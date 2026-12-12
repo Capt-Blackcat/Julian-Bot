@@ -41,18 +41,10 @@ class ModerationPanel(CommunityView):
         self.add_item(ctrl)
 
 
-MEMBERSHIP_FILTERS = {
-    "current": "На сервере",
-    "departed": "Покинули сервер",
-    "all": "Все",
-}
-
-
 class PlayerCatalog(ModerationPanel):
     def __init__(self, bot, owner, *, moderation=True):
         super().__init__(bot, owner)
         self.moderation = moderation
-        self.membership = "current"
         self.member = None
         self.category = self.penalty = self.watch = ""
         self.minimum = self.maximum = None
@@ -120,19 +112,6 @@ class PlayerCatalog(ModerationPanel):
                 watch=self.watch,
             ),
         )
-        # A cold gateway cache does not mean an account has left the server.
-        if rows and not getattr(guild, "chunked", True):
-            member_ids = {row["user_id"] for row in rows}
-            members = {
-                member.id: member
-                async for member in guild.fetch_members(limit=None)
-                if member.id in member_ids
-            }
-        else:
-            members = {row["user_id"]: guild.get_member(row["user_id"]) for row in rows}
-        if self.membership != "all":
-            current = self.membership == "current"
-            rows = [row for row in rows if (members.get(row["user_id"]) is not None) == current]
         self.page = min(self.page, max(0, (len(rows) - 1) // 10))
         shown = rows[self.page * 10 : self.page * 10 + 10]
         self.clear_items()
@@ -150,8 +129,7 @@ class PlayerCatalog(ModerationPanel):
                 status += f" · нарушений {row['violations']} · наказаний {row['penalties']}"
                 if row["watching"]:
                     status += " · 👁 Под наблюдением"
-            label = "Участник" if members.get(row["user_id"]) is not None else "Покинул сервер"
-            embed.add_field(name=label, value=f"<@{row['user_id']}>\n{status}", inline=False)
+            embed.add_field(name="Участник", value=f"<@{row['user_id']}>\n{status}", inline=False)
         if not shown:
             embed.add_field(
                 name="По этим условиям никого нет", value="Уточни фильтр или открой участника."
@@ -165,7 +143,7 @@ class PlayerCatalog(ModerationPanel):
             self.maximum,
         ]
         embed.set_footer(
-            text=f"{MEMBERSHIP_FILTERS[self.membership]} · стр. {self.page + 1} · всего {len(rows)}"
+            text=f"Страница {self.page + 1} · всего {len(rows)}"
             + (" · фильтры включены" if any(v is not None and v != "" for v in filters) else "")
         )
 
@@ -181,11 +159,8 @@ class PlayerCatalog(ModerationPanel):
                 [
                     discord.SelectOption(
                         label=getattr(
-                            members.get(row["user_id"]), "display_name", str(row["user_id"])
+                            guild.get_member(row["user_id"]), "display_name", str(row["user_id"])
                         )[:100],
-                        description="Покинул сервер"
-                        if members.get(row["user_id"]) is None
-                        else None,
                         value=str(row["user_id"]),
                     )
                     for row in shown
@@ -205,28 +180,12 @@ class PlayerCatalog(ModerationPanel):
         lookup.callback = lookup_member
         self.add_item(lookup)
 
-        async def filter_membership(i, value):
-            self.membership = value
-            self.page = 0
-            await replace_view(i, self)
-
-        self.menu(
-            "Присутствие на сервере",
-            [
-                discord.SelectOption(label=label, value=key, default=self.membership == key)
-                for key, label in MEMBERSHIP_FILTERS.items()
-            ],
-            filter_membership,
-            3,
-        )
-
         async def filters_dialog(i):
             await i.response.send_modal(ModerationFilters(self))
 
         async def clear(i):
             self.member = self.minimum = self.maximum = None
             self.category = self.penalty = self.watch = ""
-            self.membership = "current"
             self.page = 0
             await replace_view(i, self)
 
@@ -395,8 +354,7 @@ class AttendanceTools(CommunityView):
 
             restriction.callback = reset
             self.add_item(restriction)
-        label = "К списку" if isinstance(self.parent, PlayerCatalog) else "Назад"
-        add_back_button(self, self.parent, label=label, row=1)
+        add_back_button(self, self.parent, label="Назад", row=1)
         return embed
 
 
