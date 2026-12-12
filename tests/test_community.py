@@ -1091,3 +1091,62 @@ async def test_contributions_batch_and_standalone_are_visible_in_main_card(commu
     assert (await profiles.snapshot(second.id))["counts"][f"type:{type_id}"] == 2
     await profiles.event_credits_batch(None, [member.id], "organizer", owner.id, present=True)
     assert (await profiles.snapshot(member.id))["counts"]["organizer"] == 1
+
+
+async def test_moderation_membership_filter_and_back_preserve_catalog(community_env):
+    from eventops.moderation import change
+    from eventops.moderation_ui import CasePanel, PlayerCatalog
+
+    bot, guild, actor, member, second, *_ = community_env
+    for uid in (member.id, second.id):
+        await change(
+            bot.db,
+            uid,
+            actor.id,
+            1100 + uid,
+            "create",
+            "Причина",
+            kind="violation",
+            category="Правила чата",
+        )
+    original = guild.get_member
+    guild.get_member = lambda uid: None if uid == second.id else original(uid)
+    catalog = PlayerCatalog(bot, actor.id)
+    catalog.category = "Правила чата"
+    catalog.minimum = 40
+    embed = await catalog.render()
+    assert f"<@{member.id}>" in str(embed.to_dict())
+    assert f"<@{second.id}>" not in str(embed.to_dict())
+
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=actor,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    membership = next(c for c in catalog.children if c.placeholder == "Присутствие на сервере")
+    membership._values = ["departed"]
+    await membership.callback(i)
+    rendered = i.edit_original_response.await_args.kwargs["embed"]
+    assert f"<@{second.id}>" in str(rendered.to_dict())
+    assert f"<@{member.id}>" not in str(rendered.to_dict())
+
+    entry = next(c for c in catalog.children if c.placeholder == "Открыть карточку из списка")
+    entry._values = [str(second.id)]
+    await entry.callback(i)
+    card = i.edit_original_response.await_args.kwargs["view"]
+    assert isinstance(card, CasePanel)
+    assert "Правила чата" in str(i.edit_original_response.await_args.kwargs["embed"].to_dict())
+    back = next(c for c in card.children if getattr(c, "label", None) == "К списку")
+    await back.callback(i)
+    assert i.edit_original_response.await_args.kwargs["view"] is catalog
+    assert (catalog.membership, catalog.category, catalog.minimum) == (
+        "departed",
+        "Правила чата",
+        40,
+    )
+
+    catalog.membership = "all"
+    data = str((await catalog.render()).to_dict())
+    assert f"<@{member.id}>" in data and f"<@{second.id}>" in data
