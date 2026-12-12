@@ -14,6 +14,7 @@ from .notifications import (
     delivery_select,
     destination,
     event_offsets,
+    publication_destination,
     save_group_reminder,
 )
 from .reminder_intervals import EXAMPLE, format_offsets
@@ -150,7 +151,7 @@ class SetupWizard(SafeView):
         self.values = await self.bot.db.one(
             "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
             "i.native_group_id,i.setup_role_id,i.curator_user_id,"
-            "i.moderation_roles,i.moderation_channel, "
+            "i.moderation_roles,i.moderation_channel,i.publication_role_id, "
             "i.journal_channel,i.denied_channel_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
@@ -194,12 +195,15 @@ class SetupWizard(SafeView):
                 "**Участие** Julian выдаёт по «Интересно» на открытом событии. "
                 "Роль снимается, когда открытых записей больше нет.\n"
                 "**Ограничение** Julian выдаёт на время активной санкции за неявки, "
-                "а после её истечения снимает. Пока действует санкция, роль участия не выдаётся."
+                "а после её истечения снимает. Пока действует санкция, роль участия не выдаётся.\n"
+                "**Публикации** разрешают организатору с выбранной ролью отправлять посты "
+                "через Julian в видимые каналы объявлений без права писать напрямую."
             )
             fields = (
                 ("Администратор сервера (ADM)", "organizer_role_id"),
                 ("Участие", "event_role_id"),
                 ("Ограничение", "restriction"),
+                ("Публикации в каналах объявлений", "publication_role_id"),
             )
             configured = [
                 f"{label} · " + (f"<@&{self.values[key]}>" if self.values[key] else "не выбрана")
@@ -218,6 +222,7 @@ class SetupWizard(SafeView):
             embed.add_field(name="Выбрано сейчас", value="\n".join(configured), inline=False)
             self.modal("Доступ к модерации", ModerationSettings, emoji="⚖️")
             self.modal("Выбрать роли", RolesForm, emoji="🔑")
+            self.modal("Права публикации", PublicationRoleForm, emoji="📣")
             guild = self.bot.get_guild(self.bot.config.guild_id)
             self.modal("Сроки хранения", PolicyForm.build, emoji="⏳")
             if guild and guild.owner_id == self.user_id:
@@ -705,6 +710,20 @@ class RolesForm(WizardForm, title="Роли Julian"):
         await self.update(interaction, updates)
 
 
+class PublicationRoleForm(WizardForm, title="Права публикации"):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.role = self.field(
+            "Роль для публикации",
+            role_select(wizard.values.get("publication_role_id")),
+            "Пустой выбор отключает публикацию без права писать напрямую.",
+        )
+
+    async def on_submit(self, interaction):
+        role_id = self.role.values[0].id if self.role.values else None
+        await self.update(interaction, {"publication_role_id": role_id})
+
+
 class PolicyForm(WizardForm, title="Сроки хранения в днях"):
     fields = {
         "undo_days": ("Срок отката", 90),
@@ -999,7 +1018,9 @@ class AnnouncementForm(WizardForm, title="Анонс по умолчанию"):
         wizard.check(interaction)
         channel = selected_channel(self.channel)
         role = self.role.values[0].id if self.role.values else None
-        destination(interaction.guild, channel, role, actor=interaction.user)
+        await publication_destination(
+            wizard.bot, interaction.guild, channel, role, actor=interaction.user
+        )
         await interaction.response.defer()
         async with wizard.bot.db.transaction() as conn:
             wizard.check(interaction)
