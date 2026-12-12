@@ -79,6 +79,8 @@ class OrganizerDashboard(SafeView):
                (SELECT count(*) FROM reputation
                 WHERE strikes>0 OR blocked_until>unixepoch()) AS strikes"""
         )
+        from .awards import Awards
+
         embed = discord.Embed(title="Панель организатора", color=ADM_COLOR)
         dashboard_metrics(
             embed,
@@ -100,7 +102,7 @@ class OrganizerDashboard(SafeView):
             ),
             ("Задачи", "📋", 0, lambda: AssignedView(bot, uid, return_to=self)),
             ("Группы", "📁", 0, lambda: GroupsView(bot, uid, return_to=self)),
-            ("Ачивки", "🏆", 1, lambda: AchievementCatalog(self)),
+            ("Ачивки", "🏆", 1, lambda: Awards(bot, uid, admin=True, parent=self)),
             ("Вклады", "🏅", 1, lambda: ContributionCatalog(self)),
         ):
             follow(self, label, emoji, row, factory)
@@ -163,7 +165,8 @@ class OrganizerCatalog(ResultsView):
         if shown:
             options = [
                 discord.SelectOption(
-                    label=f"#{r['id']} {r['name']}"[:100],
+                    label=f"{r['emoji']} {r['name']}".strip()[:100],
+                    description="В архиве" if r["archived"] else None,
                     value=str(r["id"]),
                     default=r["id"] == self.selected,
                 )
@@ -187,43 +190,6 @@ class OrganizerCatalog(ResultsView):
         self.page_controls(total)
         add_back_button(self, self.parent, label="К панели", row=1)
         return shown
-
-
-class AchievementCatalog(OrganizerCatalog):
-    async def render(self):
-        rows = await self.bot.db.rows(
-            "SELECT a.id,a.name,a.emoji,(SELECT count(*) FROM achievement_grants g "
-            "WHERE g.achievement_id=a.id) AS grants FROM achievements a "
-            "WHERE a.archived=0 ORDER BY a.name_key"
-        )
-        self.clear_items()
-        shown = self.choose(rows, placeholder="Выбрать ачивку")
-        embed = discord.Embed(
-            title="🏆 Ачивки",
-            color=ADM_COLOR,
-            description="\n".join(
-                f"{r['emoji']} **{escaped(r['name'])}** · выдано {r['grants']}" for r in shown
-            )
-            or "Каталог пока пуст.",
-        )
-
-        async def make(interaction):
-            require_organizer(self.bot, interaction, user_id=self.user_id)
-            await interaction.response.send_modal(AchievementForm(self))
-
-        action(self, "Создать", "➕", 1, make, primary=True)
-        selected = next((r for r in shown if r["id"] == self.selected), None)
-        if selected:
-            embed.set_footer(text=f"Выбрана: {selected['name']}")
-
-            async def grant(interaction):
-                require_organizer(self.bot, interaction, user_id=self.user_id)
-                await interaction.response.send_modal(
-                    AchievementGrant(self.bot, self.user_id, selected, self)
-                )
-
-            action(self, "Выдать", "🏅", 1, grant)
-        return embed
 
 
 class AchievementGrant(discord.ui.Modal, title="Выдать ачивку"):
@@ -255,52 +221,15 @@ class AchievementGrant(discord.ui.Modal, title="Выдать ачивку"):
         await error_reply(interaction, error)
 
 
-class AchievementForm(discord.ui.Modal, title="Новая ачивка"):
-    def __init__(self, view):
-        super().__init__(timeout=600)
-        self.view = view
-        self.name = discord.ui.TextInput(max_length=60, placeholder="Например, первый доклад")
-        self.emoji = discord.ui.TextInput(max_length=256, placeholder="Например, 🏅")
-        self.add_item(discord.ui.Label(text="Название", component=self.name))
-        self.add_item(discord.ui.Label(text="Эмодзи", component=self.emoji))
-
-    async def on_submit(self, interaction):
-        view = self.view
-        require_organizer(view.bot, interaction, user_id=view.user_id)
-        await interaction.response.defer()
-        icon = await checked_emoji(str(self.emoji), interaction.guild, view.bot)
-        view.selected = await view.bot.community.profiles.achievement(
-            str(self.name), icon, view.user_id
-        )
-        await interaction.edit_original_response(embed=await view.render(), view=view)
-
-    async def on_error(self, interaction, error):
-        await error_reply(interaction, error)
-
-
 class ContributionCatalog(OrganizerCatalog):
     def __init__(self, parent):
         super().__init__(parent)
         self.grants_page = 0
 
     async def render(self):
-        from .profiles import CONTRIBUTIONS
-
         rows = await self.bot.db.rows(
             "SELECT id,name,emoji,archived FROM contribution_types ORDER BY archived,name_key,id"
         )
-        historical = {
-            r["kind"]
-            for r in await self.bot.db.rows(
-                "SELECT kind FROM event_credits "
-                "UNION SELECT legacy_kind FROM standalone_contributions"
-            )
-        }
-        rows += [
-            dict(id=-idx, name=f"{name} · прежний вид", legacy=key, archived=False)
-            for idx, (key, name) in enumerate(CONTRIBUTIONS.items(), 1)
-            if key != "player" and (key in historical or key in ("organizer", "other"))
-        ]
         self.clear_items()
         if not any(row["id"] == self.selected for row in rows):
             self.selected = rows[0]["id"] if rows else None
@@ -327,27 +256,37 @@ class ContributionCatalog(OrganizerCatalog):
         if cursor != selected["id"]:
             self.grants_page = 0
             self.seen_type = selected["id"]
-        legacy = selected.get("legacy")
-        grants = (
-            await self.bot.db.rows(
-                "SELECT c.user_id,c.event_id,e.title FROM event_credits c JOIN events e "
-                "ON e.id=c.event_id WHERE c.kind=? UNION ALL "
-                "SELECT user_id,NULL,NULL FROM standalone_contributions WHERE legacy_kind=? "
-                "ORDER BY 2 DESC,1",
-                (legacy, legacy),
-            )
-            if legacy
-            else await self.bot.db.rows(
-                """SELECT g.user_id,g.event_id,e.title
-               FROM contribution_grants g JOIN events e ON e.id=g.event_id WHERE g.type_id=?
-               UNION ALL SELECT user_id,NULL,NULL FROM standalone_contributions WHERE type_id=?
-               UNION ALL SELECT c.user_id,c.event_id,e.title FROM event_credits c
-               JOIN contribution_types t ON t.legacy_key=c.kind
-               JOIN events e ON e.id=c.event_id WHERE t.id=?
-               ORDER BY 2 DESC,1""",
-                (selected["id"],) * 3,
-            )
+        grants = await self.bot.db.rows(
+            """SELECT g.user_id,g.event_id,e.title
+            FROM contribution_grants g JOIN events e ON e.id=g.event_id WHERE g.type_id=?
+            UNION ALL SELECT user_id,NULL,NULL FROM standalone_contributions WHERE type_id=?
+            ORDER BY 2 DESC,1""",
+            (selected["id"], selected["id"]),
         )
+        lookup = discord.ui.UserSelect(
+            placeholder="Найти получателя · очисти выбор для всех",
+            min_values=0,
+            row=4,
+            default_values=[
+                discord.SelectDefaultValue(
+                    id=self.recipient, type=discord.SelectDefaultValueType.user
+                )
+            ]
+            if getattr(self, "recipient", None)
+            else [],
+        )
+
+        async def search(i):
+            require_organizer(self.bot, i, user_id=self.user_id)
+            self.recipient = lookup.values[0].id if lookup.values else None
+            self.grants_page = 0
+            await replace_view(i, self)
+
+        lookup.callback = search
+        self.add_item(lookup)
+        if getattr(self, "recipient", None):
+            grants = [g for g in grants if g["user_id"] == self.recipient]
+            embed.set_footer(text="Фильтр по участнику")
         embed.title = f"🏅 {selected['name']}"
         embed.description = (
             f"Получатели **{len({r['user_id'] for r in grants})}** · Назначения **{len(grants)}**"
@@ -358,11 +297,7 @@ class ContributionCatalog(OrganizerCatalog):
             name="Получатель · событие",
             value="\n".join(
                 f"<@{r['user_id']}> · "
-                + (
-                    f"#{r['event_id']} {escaped(r['title'])[:55]}"
-                    if r["event_id"]
-                    else "Без события"
-                )
+                + (escaped(r["title"])[:55] if r["event_id"] else "Без события")
                 for r in grants[self.grants_page * 10 : (self.grants_page + 1) * 10]
             )[:1024]
             or "Пока нет назначений.",
@@ -389,9 +324,8 @@ class ContributionCatalog(OrganizerCatalog):
 
         if not selected["archived"]:
             action(self, "Назначить", "➕", 2, lambda i: grant(i, True), primary=True)
-            if not legacy:
-                action(self, "Изменить вид", "✏️", 2, edit)
-                action(self, "Архивировать", "🗄️", 2, archive)
+            action(self, "Изменить вид", "✏️", 2, edit)
+            action(self, "Архивировать", "🗄️", 2, archive)
         action(self, "Снять", "➖", 2, lambda i: grant(i, False))
         return embed
 
@@ -401,37 +335,38 @@ class ContributionRecipients(ResultsView):
         super().__init__(parent.bot, parent.user_id)
         self.parent, self.selected, self.present = parent, selected, present
         self.event_id = None
-        self.users = []
+        self.users = [parent.recipient] if getattr(parent, "recipient", None) else []
         self.reputation_rule = None
 
     async def render(self):
-        from .domain import EVENT_SIDE, task_code
-
         self.clear_items()
-        legacy = self.selected.get("legacy")
         if self.present:
             rows = await self.bot.planner.all_events()
-            rows = [r for r in rows if (legacy or r["side"] == "MEM") and r["state"] == "done"]
+            rows = [r for r in rows if r["side"] == "MEM" and r["state"] == "done"]
         else:
             rows = await self.bot.db.rows(
-                f"""SELECT e.id,e.title,{EVENT_SIDE} AS side,
-                    (SELECT min(group_id) FROM event_groups WHERE event_id=e.id) AS group_no,
-                    (SELECT g.name FROM event_groups m JOIN groups g ON g.id=m.group_id
-                     WHERE m.event_id=e.id ORDER BY m.group_id LIMIT 1) AS group_name
-                    FROM events e WHERE e.id IN (
-                      SELECT event_id FROM contribution_grants WHERE type_id=?
-                      UNION SELECT event_id FROM event_credits WHERE kind=?
-                    ) ORDER BY e.id DESC""",
-                (self.selected["id"], legacy),
+                """SELECT e.id,e.title,e.starts FROM events e WHERE e.id IN (
+                  SELECT event_id FROM contribution_grants WHERE type_id=?) ORDER BY e.id DESC""",
+                (self.selected["id"],),
             )
+        from datetime import datetime
+
+        names = {r["id"]: r["title"] for r in rows}
         options = [
             discord.SelectOption(label="Без события", value="none", default=self.event_id is None)
         ]
         for row in rows:
-            code = task_code(row, row["side"] or "MEM") if row["group_no"] else f"#{row['id']}"
+            date = (
+                datetime.fromtimestamp(row["starts"], self.bot.config.timezone).strftime(
+                    "%d.%m.%Y %H:%M"
+                )
+                if row["starts"]
+                else None
+            )
             options.append(
                 discord.SelectOption(
-                    label=f"{code} · {row['title']}"[:100],
+                    label=row["title"][:100],
+                    description=date,
                     value=str(row["id"]),
                     default=row["id"] == self.event_id,
                 )
@@ -493,24 +428,14 @@ class ContributionRecipients(ResultsView):
             if not await consume_confirmation(self, i):
                 return
             profiles = self.bot.community.profiles
-            if legacy:
-                await profiles.event_credits_batch(
-                    self.event_id,
-                    self.users,
-                    legacy,
-                    self.user_id,
-                    present=self.present,
-                    reputation_rule=self.reputation_rule,
-                )
-            else:
-                await profiles.set_contributions(
-                    self.event_id,
-                    self.users,
-                    self.selected["id"],
-                    self.user_id,
-                    present=self.present,
-                    reputation_rule=self.reputation_rule,
-                )
+            await profiles.set_contributions(
+                self.event_id,
+                self.users,
+                self.selected["id"],
+                self.user_id,
+                present=self.present,
+                reputation_rule=self.reputation_rule,
+            )
             self.bot.roles.requested = True
             await i.edit_original_response(embed=await self.parent.render(), view=self.parent)
 
@@ -520,7 +445,11 @@ class ContributionRecipients(ResultsView):
         return discord.Embed(
             title=f"{verb} · {self.selected['name']}",
             description=(
-                (f"Событие #{self.event_id}" if self.event_id else "Без события")
+                (
+                    escaped(names.get(self.event_id, "Событие недоступно"))
+                    if self.event_id
+                    else "Без события"
+                )
                 + "\nПолучатели · "
                 + (", ".join(f"<@{uid}>" for uid in self.users) or "выбери участников")
             ),

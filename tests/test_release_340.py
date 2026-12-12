@@ -67,7 +67,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         await mine.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
         assert isinstance(reply["view"], MyWorkspace)
-        assert reply["view"].section == "task"
+        assert reply["view"].section == "overview"
         await adm.get_command("панель").callback(interaction)
         panel = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(panel, OrganizerDashboard)
@@ -288,3 +288,55 @@ async def test_custom_discord_reminders_fall_back_to_current_subscriber_dm(db, p
     await db.write("DELETE FROM interests WHERE event_id=701")
     await notifier.process(now=due - 600)
     assert member.send.await_count == 1
+
+
+async def test_personal_overview_context_menu_and_finish_lookup(tmp_path):
+    from eventops.domain import task_code
+    from eventops.moderation_ui import CasePanel
+
+    bot = EventBot(Config("fake", 7, 0, 30, ZoneInfo("UTC"), tmp_path / "julian.db"))
+    await bot.db.open()
+    actor = Mock(spec=discord.Member, id=40, bot=False, roles=[SimpleNamespace(id=30)])
+    member = Mock(spec=discord.Member, id=41, bot=False, roles=[])
+    guild = SimpleNamespace(
+        id=7,
+        owner_id=42,
+        unavailable=False,
+        fetch_member=AsyncMock(return_value=actor),
+        get_member={40: actor, 41: member}.get,
+    )
+    bot.get_guild = lambda _: guild
+    i = SimpleNamespace(
+        client=bot, guild=guild, guild_id=7, user=actor, response=AsyncMock(), followup=AsyncMock()
+    )
+    try:
+        await bot.planner.add_group("События", "MEM", actor=40)
+        await bot.planner.create_event(
+            "Делегировано", None, None, "События", 41, 40, description="Встреча"
+        )
+        eid = await bot.planner.create_event(
+            "Моя встреча", None, None, "События", 40, 41, description="Встреча"
+        )
+        view = MyWorkspace(bot, 40, admin=True)
+        text = str((await view.render()).to_dict())
+        assert "Делегировано" not in text and "Моя встреча" in text
+        view.section, view.relation = "event", "delegated"
+        assert "Делегировано" in str((await view.render()).to_dict())
+        await bot.planner.edit_event(eid, 40, state="done")
+        entry = next(r for r in await bot.planner.all_events() if r["id"] == eid)
+        command = bot.tree.get_command("с").get_command("событие").get_command("завершить")
+        suggest = command._params["событие"].autocomplete
+        for query in [str(eid), task_code(entry, "MEM"), "моя встреча"]:
+            assert (await suggest(i, query))[0].value == str(eid)
+            await command.callback(i, query)
+            assert i.followup.send.await_args.kwargs["view"].event["id"] == eid
+        menu = bot.tree.get_command("Репутация", type=discord.AppCommandType.user)
+        await menu.callback(i, member)
+        reply = i.followup.send.await_args.kwargs
+        assert reply["ephemeral"] and isinstance(reply["view"], CasePanel)
+        actor.roles = []
+        assert not await suggest(i, "")
+        with pytest.raises(UserError):
+            await menu.callback(i, member)
+    finally:
+        await bot.db.close()

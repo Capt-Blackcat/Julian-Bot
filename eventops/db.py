@@ -221,6 +221,14 @@ class Database:
             await self.conn.execute(
                 "UPDATE deliveries SET status='uncertain' WHERE status='sending'"
             )
+            await self.conn.execute(
+                "UPDATE jobs SET status='queued',retry_at=0 WHERE kind='roll_call' "
+                "AND status IN ('sending','uncertain')"
+            )
+            if 40503 in MIGRATIONS:
+                await self.conn.execute("""UPDATE jobs SET status='queued',retry_at=0
+                WHERE kind IN ('review_setup','review_dm','roll_call_dm','attendance_dm')
+                  AND status='sending'""")
             await self.conn.execute("UPDATE jobs SET status='uncertain' WHERE status='sending'")
             await self.conn.execute(
                 "UPDATE task_assignment_dm SET status='uncertain' WHERE status='sending'"

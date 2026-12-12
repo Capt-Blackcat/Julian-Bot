@@ -411,7 +411,9 @@ class BalanceEdit(Form, title="Изменить баланс репутации"
         value = str(self.delta).strip().replace("−", "-")
         if not re.fullmatch(r"[+-]?[0-9]{1,4}", value) or not int(value):
             raise UserError("Укажи ненулевое целое число, например +2 или −1.")
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(
+            ephemeral=True, thinking=not bool(self.panel and getattr(interaction, "message", None))
+        )
         if not await self.bot.community.member(interaction.guild, self.target):
             raise UserError("Выбери участника сервера.")
         reason = str(self.reason)
@@ -465,6 +467,8 @@ class ReputationEdit(Form):
             )
             self.add_item(self.change)
         self.add_item(self.reason)
+        self.notify = discord.ui.Checkbox(default=False)
+        self.add_item(discord.ui.Label(text="Уведомить в ЛС", component=self.notify))
 
     async def search_access(self, interaction):
         await self.panel.check(interaction)
@@ -481,7 +485,7 @@ class ReputationEdit(Form):
                 actor,
                 self.change.values[0],
                 str(self.reason),
-                notify=False,
+                notify=self.notify.value,
             )
         else:
             from .moderation_ui import require_mod
@@ -490,7 +494,9 @@ class ReputationEdit(Form):
             value = str(self.change).strip()
             if not re.fullmatch(r"[0-9]{1,2}", value):
                 raise UserError("Укажи целое число от 0 до 90.")
-            await attendance.reset(self.user_id, actor, int(value), str(self.reason))
+            await attendance.reset(
+                self.user_id, actor, int(value), str(self.reason), notify=self.notify.value
+            )
         self.panel.bot.roles.requested = True
         await self.panel.redraw(interaction)
 

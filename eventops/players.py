@@ -88,6 +88,14 @@ def install_player_panel(bot, org):
         await interaction.response.defer(ephemeral=True)
         await view.open(interaction)
 
+    async def reputation_card(interaction: discord.Interaction, member: discord.Member):
+        await moderation.callback(interaction, member)
+
+    if hasattr(bot, "tree"):
+        bot.tree.add_command(
+            discord.app_commands.ContextMenu(name="Репутация", callback=reputation_card)
+        )
+
     @org.command(name="персонаж", description="Персонажи участника")
     async def manage_character(
         interaction: discord.Interaction,

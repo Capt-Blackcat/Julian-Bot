@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+from datetime import UTC, datetime
 
 import discord
 
@@ -451,6 +452,14 @@ class Community:
             except Exception:
                 status = "uncertain"
                 log.exception("Delivery %s failed (%s)", job["id"], job["kind"])
+            if status in ("uncertain", "blocked") and job["kind"] in (
+                "review_setup",
+                "review_dm",
+                "attendance_dm",
+                "roll_call",
+                "roll_call_dm",
+            ):
+                status, retry_at = "queued", now + min(3600, 60 * 2 ** min(6, job["attempts"]))
             async with self.db.transaction() as conn:
                 await conn.execute(
                     "UPDATE jobs SET status=?,retry_at=? WHERE id=?", (status, retry_at, job["id"])
@@ -476,7 +485,7 @@ class Community:
 
             return await deliver(self.bot, guild, job, data)
         if kind == "review_setup":
-            return await self.open_discussion(guild, subject)
+            return await self.open_discussion(guild, subject, job=job)
         if kind in ("review_log", "review_post"):
             return await self.post_feedback(
                 guild, subject, internal=kind == "review_log", data=data
@@ -547,7 +556,7 @@ class Community:
                 await self.reassign_roll_call(guild, subject, member.id)
             return "closed_dm"
 
-    async def open_discussion(self, guild, event_id):
+    async def open_discussion(self, guild, event_id, *, job=None):
         closure = await self.review_info(event_id)
         if not closure or not closure["closed_at"] or closure["feedback_thread"]:
             return "skipped"
@@ -593,8 +602,42 @@ class Community:
         if not private and not await self.feedback_moderator(guild, closure, custom):
             raise DeliveryDelay
         name = event["title"][:100]
-        intro = "Здесь появятся ответы участников."
-        if isinstance(channel, discord.ForumChannel):
+        intro = f"Здесь появятся ответы участников. · Julian #{event_id}"
+        thread = None
+        if not isinstance(channel, (discord.ForumChannel, discord.TextChannel)):
+            raise DeliveryDelay
+        if job and job.get("started_at"):
+            # A crash can happen between Discord creating the thread and the SQLite receipt.
+            async def candidates():
+                for t in channel.threads:
+                    yield t
+                async for t in channel.archived_threads(limit=None):
+                    if (
+                        t.archive_timestamp
+                        and t.archive_timestamp.timestamp() < job["started_at"] - 5
+                    ):
+                        break
+                    yield t
+
+            async for t in candidates():
+                if (
+                    t.owner_id != guild.me.id
+                    or t.name != name
+                    or t.created_at.timestamp() < job["started_at"] - 5
+                ):
+                    continue
+                if isinstance(channel, discord.ForumChannel):
+                    starter = await t.fetch_message(t.id)
+                    if starter.content != intro:
+                        continue
+                thread = t
+                break
+        if job and not thread:
+            await self.db.write(
+                "UPDATE jobs SET started_at=coalesce(started_at,unixepoch()) WHERE id=?",
+                (job["id"],),
+            )
+        if not thread and isinstance(channel, discord.ForumChannel):
             try:
                 tag = forum_tag(channel, str(tag_id) if tag_id else None)
             except UserError as exc:
@@ -606,10 +649,8 @@ class Community:
                 allowed_mentions=NO_PINGS,
             )
             thread = info.thread
-        elif isinstance(channel, discord.TextChannel):
+        elif not thread:
             thread = await channel.create_thread(name=name, type=discord.ChannelType.public_thread)
-        else:
-            raise DeliveryDelay
         async with self.db.transaction() as conn:
             await conn.execute(
                 "UPDATE event_closures SET feedback_thread=? WHERE event_id=?",
@@ -740,6 +781,8 @@ class Community:
                 if not candidate.bot and staff(guild, candidate, self.bot.config.organizer_role_id):
                     recipients.add(candidate.id)
                     break
+        if not recipients:
+            raise DeliveryDelay
         async with self.db.transaction() as conn:
             for user_id in recipients:
                 await enqueue(
@@ -785,6 +828,11 @@ class Community:
             if not event:
                 return "skipped"
             title = event["title"]
+            if kind == "attendance_dm" and not await self.db.one(
+                "SELECT 1 FROM attendance WHERE event_id=? AND user_id=? AND status=?",
+                (subject, member.id, data["mark"]),
+            ):
+                return "skipped"
             if kind == "review_dm":
                 if not await self.db.one(
                     "SELECT 1 FROM attendance WHERE event_id=? AND user_id=? AND status='present'",
@@ -958,9 +1006,25 @@ class Community:
         else:
             raise RuntimeError(f"Unknown DM kind: {kind}")
         options = {"view": view} if view else {}
+        embed = discord.Embed(title=title[:256], description=blurb, color=color)
+        if kind in ("review_dm", "roll_call_dm", "attendance_dm") and "id" in job:
+            marker = f"Julian · #{subject} · {job['id']}"
+            embed.set_footer(text=marker)
+            if job.get("started_at"):
+                since = datetime.fromtimestamp(job["started_at"] - 5, UTC)
+                async for message in member.history(after=since, limit=None):
+                    if message.author.id == self.bot.user.id and any(
+                        e.footer.text == marker for e in message.embeds
+                    ):
+                        return "sent"
+            await self.db.write(
+                "UPDATE jobs SET started_at=coalesce(started_at,unixepoch()) WHERE id=?",
+                (job["id"],),
+            )
+            options["nonce"] = f"jul-{job['id']}"
         await member.send(
             content=DM_HINT,
-            embed=discord.Embed(title=title[:256], description=blurb, color=color),
+            embed=embed,
             allowed_mentions=NO_PINGS,
             **options,
         )

@@ -74,3 +74,51 @@ async def test_contribution_catalog_create_edit_archive(tmp_path):
         assert not any(getattr(button, "label", None) == "Назначить" for button in view.children)
     finally:
         await bot.close()
+
+
+async def test_unified_contributions_migration(tmp_path, monkeypatch):
+    from eventops.attendance import Attendance
+    from eventops.db import Database
+    from eventops.domain import Planner
+    from eventops.migrations import MIGRATIONS
+    from eventops.profiles import Profiles, contribution_reputation
+
+    db = Database(tmp_path / "previous.sqlite")
+    with monkeypatch.context() as old:
+        old.delitem(MIGRATIONS, 40503)
+        await db.open()
+    try:
+        planner = Planner(db)
+        await planner.add_group("Клуб", "MEM", actor=42)
+        event = await planner.create_event(
+            "Встреча", None, None, "Клуб", None, 42, description="Встреча"
+        )
+        await planner.edit_event(event, 42, state="done")
+        await db.write("INSERT INTO event_credits VALUES(?,88,'mapper',42)", (event,))
+        await db.write(
+            "INSERT INTO contribution_types(id,name,name_key) VALUES(7,'Маппер','маппер')"
+        )
+        await db.write("INSERT INTO contribution_grants VALUES(?,88,7,43)", (event,))
+        await db.write("INSERT INTO standalone_contributions VALUES(88,NULL,'mapper',42)")
+        async with db.transaction() as conn:
+            await contribution_reputation(conn, 88, 42, "mapper", event, True, "community_1")
+    finally:
+        await db.close()
+    await db.open()
+    try:
+        p = Profiles(db, Attendance(db), None)
+        assert len(await db.rows("SELECT 1 FROM contribution_types")) == 1
+        assert len(await db.rows("SELECT 1 FROM contribution_origins")) == 2
+        assert (await p.snapshot(88))["counts"]["mapper"] == 2
+        await p.set_contributions(
+            event, [88, 89], 7, 42, present=True, reputation_rule="community_1"
+        )
+        for uid in (88, 89):
+            assert (await p.attendance.reputation(uid))["score"] == 75
+        await p.set_contributions(event, [88, 89], 7, 42, present=False)
+        for uid in (88, 89):
+            assert (await p.attendance.reputation(uid))["score"] == 70
+        assert (await p.snapshot(88))["counts"]["mapper"] == 1
+        assert not await db.rows("PRAGMA foreign_key_check")
+    finally:
+        await db.close()

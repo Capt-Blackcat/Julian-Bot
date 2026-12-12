@@ -22,6 +22,7 @@ ACTIONS = {
     "create": "Регистрация",
     "convert": "Подтверждение нарушения",
     "note": "Заметка",
+    "edit": "Редактирование",
     "extend": "Продление",
     "expire": "Срок истёк",
     "close": "Закрытие",
@@ -196,6 +197,7 @@ async def change(
                     reason,
                     now,
                     source=f"case-points:{case_id}",
+                    notify=notify is None,
                 )
         else:
             if not case:
@@ -217,6 +219,12 @@ async def change(
                     "WHERE (id=? OR parent=?) AND closed IS NULL",
                     (now, token, case_id, case_id),
                 )
+            elif action == "edit" and kind in ("watch", "violation"):
+                await conn.execute(
+                    "UPDATE moderation_cases SET "
+                    "reason=?,category=?,category_key=?,revision=? WHERE id=?",
+                    (reason, category, category.casefold(), token, case_id),
+                )
             elif action == "note":
                 await conn.execute(
                     "UPDATE moderation_cases SET revision=? WHERE id=?", (token, case_id)
@@ -230,7 +238,7 @@ async def change(
         )
         if kind in ("points", "ban", "violation"):
             await recompute(conn, user, now, notify_status=notify is None)
-        if notify and kind == "violation" and action in ("create", "convert", "void"):
+        if notify and kind != "watch" and action != "note":
             await enqueue(
                 conn,
                 f"moderation-dm:{case_id}:{token}",
@@ -363,7 +371,11 @@ async def deliver(bot, guild, job, data):
         if data.get("change"):
             from .attendance import reputation_text
 
-            action = "Нарушение снято" if data["change"] == "void" else "Нарушение внесено"
+            action = (
+                "Нарушение снято"
+                if data["change"] == "void"
+                else f"{KINDS[case['kind']]} · {ACTIONS[data['change']]}"
+            )
             reason = discord.utils.escape_markdown(data["reason"])
             state = await bot.roles.attendance.reputation(member.id)
             text = f"{action}\nПричина · {reason}\n{reputation_text(state)}"
