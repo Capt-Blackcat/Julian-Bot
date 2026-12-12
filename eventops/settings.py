@@ -20,6 +20,7 @@ SETTING_KEYS = {
     "timezone",
     "voice_channel_id",
     "restriction_role_id",
+    "publication_role_id",
 }
 
 
@@ -140,6 +141,17 @@ async def save_settings(bot, guild, actor, revision, updates):
             or restriction == effective["setup_role_id"]
         ):
             raise UserError("Для ограничения нужна отдельная роль.")
+        publication = effective.get("publication_role_id")
+        if publication and publication in (effective["event_role_id"], restriction):
+            raise UserError("Для публикаций нужна роль, отдельная от участия и ограничения.")
+        if "publication_role_id" in updates and publication:
+            role = guild.get_role(publication)
+            if not role or role.is_default() or role.managed or await conn.execute_fetchall(
+                "SELECT role_id FROM managed_roles WHERE role_id=? "
+                "UNION SELECT role_id FROM factions WHERE role_id=?",
+                (publication, publication),
+            ):
+                raise UserError("Выбери обычную роль, которую Julian не выдаёт участникам.")
         for key in ("event_role_id", "restriction_role_id"):
             if updates.get(key) and (
                 updates[key] in json.loads(current["moderation_roles"])
@@ -192,7 +204,7 @@ async def save_settings(bot, guild, actor, revision, updates):
             detail,
         )
     await load_settings(bot)
-    if "support_roles" in updates:
+    if "support_roles" in updates or "publication_role_id" in updates:
         from .role_guard import refresh_protection
 
         await refresh_protection(bot)
