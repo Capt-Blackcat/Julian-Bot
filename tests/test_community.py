@@ -1091,3 +1091,116 @@ async def test_contributions_batch_and_standalone_are_visible_in_main_card(commu
     assert (await profiles.snapshot(second.id))["counts"][f"type:{type_id}"] == 2
     await profiles.event_credits_batch(None, [member.id], "organizer", owner.id, present=True)
     assert (await profiles.snapshot(member.id))["counts"]["organizer"] == 1
+
+
+async def test_moderation_membership_filter_and_back_preserve_catalog(community_env):
+    from eventops.moderation import change
+    from eventops.moderation_ui import CasePanel, PlayerCatalog
+
+    bot, guild, actor, member, second, *_ = community_env
+    for uid in (member.id, second.id):
+        await change(
+            bot.db,
+            uid,
+            actor.id,
+            1100 + uid,
+            "create",
+            "Причина",
+            kind="violation",
+            category="Правила чата",
+        )
+    original = guild.get_member
+    guild.get_member = lambda uid: None if uid == second.id else original(uid)
+    catalog = PlayerCatalog(bot, actor.id)
+    catalog.category = "Правила чата"
+    catalog.minimum = 40
+    embed = await catalog.render()
+    assert f"<@{member.id}>" in str(embed.to_dict())
+    assert f"<@{second.id}>" not in str(embed.to_dict())
+
+    i = SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id,
+        user=actor,
+        response=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    membership = next(c for c in catalog.children if c.placeholder == "Присутствие на сервере")
+    membership._values = ["departed"]
+    await membership.callback(i)
+    rendered = i.edit_original_response.await_args.kwargs["embed"]
+    assert f"<@{second.id}>" in str(rendered.to_dict())
+    assert f"<@{member.id}>" not in str(rendered.to_dict())
+
+    entry = next(c for c in catalog.children if c.placeholder == "Открыть карточку из списка")
+    entry._values = [str(second.id)]
+    await entry.callback(i)
+    card = i.edit_original_response.await_args.kwargs["view"]
+    assert isinstance(card, CasePanel)
+    assert [button.label for button in card.children] == [
+        "Наблюдение",
+        "+ Нарушение",
+        "- Нарушение",
+        "К списку",
+    ]
+    content = i.edit_original_response.await_args.kwargs["embed"]
+    assert "Явка" in content.description
+    assert any(field.name.startswith("История") for field in content.fields)
+    assert "Правила чата" in str(i.edit_original_response.await_args.kwargs["embed"].to_dict())
+    back = next(c for c in card.children if getattr(c, "label", None) == "К списку")
+    await back.callback(i)
+    assert i.edit_original_response.await_args.kwargs["view"] is catalog
+    assert (catalog.membership, catalog.category, catalog.minimum) == (
+        "departed",
+        "Правила чата",
+        40,
+    )
+
+    catalog.membership = "all"
+    data = str((await catalog.render()).to_dict())
+    assert f"<@{member.id}>" in data and f"<@{second.id}>" in data
+
+
+async def test_violation_forms_respect_notification_checkbox(community_env):
+    from eventops.moderation_ui import CaseForm, CasePanel
+    from eventops.reputation_ui import load_rules
+
+    bot, guild, actor, member, *_ = community_env
+    panel = CasePanel(bot, actor.id, member.id)
+    i = SimpleNamespace(
+        id=5400,
+        guild_id=guild.id,
+        guild=guild,
+        user=actor,
+        response=AsyncMock(),
+        followup=AsyncMock(),
+        edit_original_response=AsyncMock(),
+    )
+    entries = await load_rules(bot.db, "violation")
+    form = CaseForm(panel, "violation", None, entries=entries)
+    assert len(form.children) == 5 and not form.notify.value
+    form.rule._values = ["violation_1"]
+    form.reason._value = "Указанная причина"
+    await form.on_submit(i)
+    preview = i.followup.send.await_args.kwargs
+    assert any("Без сообщения" in field.value for field in preview["embed"].fields)
+    await preview["view"].confirm.callback(i)
+    assert not await bot.db.one(
+        "SELECT id FROM jobs WHERE kind IN ('moderation_dm','reputation_digest')"
+    )
+
+    case = await bot.db.one("SELECT * FROM moderation_cases WHERE user_id=?", (member.id,))
+    i.id += 1
+    removal = CaseForm(panel, "void", case)
+    assert not removal.notify.value
+    removal.notify._value = True
+    removal.reason._value = "Решение пересмотрено"
+    await removal.on_submit(i)
+    assert await bot.db.one(
+        "SELECT id FROM moderation_cases WHERE id=? AND closed IS NOT NULL", (case["id"],)
+    )
+    assert (await bot.db.one("SELECT count(*) AS n FROM jobs WHERE kind='moderation_dm'"))["n"] == 1
+    await bot.community.process()
+    member.send.assert_awaited_once()
+    content = member.send.await_args.args[0]
+    assert "Нарушение снято" in content and "Решение пересмотрено" in content
