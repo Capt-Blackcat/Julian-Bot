@@ -26,7 +26,7 @@ from .domain import (
     task_stage,
 )
 from .notice_cards import task_notice
-from .notifications import destination
+from .notifications import destination, publication_destination
 from .ui import (
     SafeView,
     consume_confirmation,
@@ -117,9 +117,14 @@ async def delivery_body(bot, guild, row):
     if not actor or not staff(guild, actor, bot.config.organizer_role_id):
         return None
     channel = role = None
-    if row["kind"] == "channel":
-        channel, role = destination(guild, row["target"], data.get("role"), actor=actor)
     source = data["source"]
+    if row["kind"] == "channel":
+        if source == "post":
+            channel, role = await publication_destination(
+                bot, guild, row["target"], data.get("role"), actor=actor
+            )
+        else:
+            channel, role = destination(guild, row["target"], data.get("role"), actor=actor)
     view = None
     summary = None
     details = None
@@ -307,6 +312,11 @@ class DeliveryConfirmation(SafeView):
             require_organizer(self.bot, interaction, user_id=self.user_id)
         if not await consume_confirmation(self, interaction):
             return
+        for kind, target, data in self.targets:
+            if kind == "channel" and data.get("source") == "post":
+                await publication_destination(
+                    self.bot, interaction.guild, target, data.get("role"), actor=interaction.user
+                )
         await enqueue_delivery(self.bot.db, self.operation, self.user_id, self.targets)
         await interaction.edit_original_response(
             content=interaction_text(
@@ -365,7 +375,9 @@ class PostEditForm(discord.ui.Modal, title="Редактировать пост"
         require_organizer(self.bot, interaction, user_id=self.actor)
         if not str(self.text).strip():
             raise UserError("Введи текст поста.")
-        destination(interaction.guild, self.message.channel.id, actor=interaction.user)
+        await publication_destination(
+            self.bot, interaction.guild, self.message.channel.id, actor=interaction.user
+        )
         await interaction.response.defer(ephemeral=True, thinking=True)
         await preview_post_edit(self.bot, interaction, self.lock, self.message, str(self.text))
 
@@ -386,8 +398,8 @@ class PostEditConfirmation(SafeView):
             return
         async with self.lock:
             require_organizer(self.bot, interaction, user_id=self.user_id)
-            channel, _ = destination(
-                interaction.guild, self.message.channel.id, actor=interaction.user
+            channel, _ = await publication_destination(
+                self.bot, interaction.guild, self.message.channel.id, actor=interaction.user
             )
             message = await editable_post(self.bot, channel, self.message.id)
             if (message.edited_at, message.content) != (
@@ -644,7 +656,9 @@ def install_delivery(bot, org):
     @app_commands.default_permissions()
     async def edit_from_message(interaction: discord.Interaction, message: discord.Message):
         require_organizer(bot, interaction)
-        channel, _ = destination(interaction.guild, message.channel.id, actor=interaction.user)
+        channel, _ = await publication_destination(
+            bot, interaction.guild, message.channel.id, actor=interaction.user
+        )
         if channel.id != interaction.channel_id:
             raise UserError("Открой меню у сообщения в исходном канале.")
         validate_post(bot, message)
@@ -681,13 +695,17 @@ def install_delivery(bot, org):
                 raise UserError("Укажи корректный ID сообщения.")
             if роль or вложение:
                 raise UserError("Для правки укажи канал, ID сообщения и новый текст.")
-            channel, _ = destination(interaction.guild, канал.id, actor=interaction.user)
+            channel, _ = await publication_destination(
+                bot, interaction.guild, канал.id, actor=interaction.user
+            )
             message = await editable_post(bot, channel, message_id)
             await preview_post_edit(
                 bot, interaction, post_edit_lock, message, текст, formatted=оформить
             )
             return
-        destination(interaction.guild, канал.id, роль.id if роль else None, actor=interaction.user)
+        await publication_destination(
+            bot, interaction.guild, канал.id, роль.id if роль else None, actor=interaction.user
+        )
         data = {
             "source": "post",
             "text": текст,
