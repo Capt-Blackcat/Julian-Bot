@@ -606,3 +606,46 @@ async def test_late_subscription_filters_confirmation_and_dm_but_preserves_chann
     await notifier.process(now=due - 120 * 60)
     await Notifier(notifier.bot).process(now=due - 120 * 60 + 1)
     member.send.assert_awaited_once()
+
+
+async def test_publication_role_only_delegates_visible_announcement_channels(notifications, db):
+    from eventops.notifications import destination, publication_destination
+
+    notifier, channels = notifications
+    bot = notifier.bot
+    guild = bot.get_guild(1)
+    actor = SimpleNamespace(roles=[guild.get_role(7)])
+    channel = channels[11]
+    channel.type = discord.ChannelType.news
+    channel.permissions_for.side_effect = lambda member: discord.Permissions(
+        view_channel=True, send_messages=member is guild.me
+    )
+
+    with pytest.raises(UserError):
+        await publication_destination(bot, guild, 11, actor=actor)
+    await db.write("UPDATE instance SET publication_role_id=7 WHERE id=1")
+    assert (await publication_destination(bot, guild, 11, actor=actor))[0] is channel
+    with pytest.raises(UserError):
+        destination(guild, 11, actor=actor)
+
+    actor.roles = []
+    with pytest.raises(UserError):
+        await publication_destination(bot, guild, 11, actor=actor)
+    actor.roles = [guild.get_role(7)]
+    channel.type = discord.ChannelType.text
+    with pytest.raises(UserError):
+        await publication_destination(bot, guild, 11, actor=actor)
+    channel.type = discord.ChannelType.news
+    channel.permissions_for.side_effect = lambda member: discord.Permissions(
+        view_channel=member is guild.me, send_messages=member is guild.me
+    )
+    with pytest.raises(UserError):
+        await publication_destination(bot, guild, 11, actor=actor)
+    channel.permissions_for.side_effect = lambda member: discord.Permissions(
+        view_channel=True, send_messages=False
+    )
+    with pytest.raises(UserError):
+        await publication_destination(bot, guild, 11, actor=actor)
+    channel.permissions_for.side_effect = None
+    await db.write("UPDATE instance SET publication_role_id=NULL WHERE id=1")
+    assert (await publication_destination(bot, guild, 11, actor=actor))[0] is channel
