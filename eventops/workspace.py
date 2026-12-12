@@ -97,14 +97,23 @@ class ListFilter(SearchableModal, title="Фильтры"):
         )
         self.add_item(discord.ui.Label(text="Сортировка", component=self.sort))
         self.relation = None
-        if personal and tasks and view.admin:
+        if personal and (tasks and view.admin or view.section == "event"):
             self.relation = discord.ui.Select(
                 options=[
                     discord.SelectOption(label=label, value=key, default=view.relation == key)
                     for key, label in (
-                        ("assigned", "Отвечаю я"),
-                        ("created_by_me", "Созданы мной"),
-                        ("delegated", "Назначены мной другим"),
+                        (
+                            ("assigned", "Отвечаю я"),
+                            ("created_by_me", "Созданы мной"),
+                            ("delegated", "Назначены мной другим"),
+                        )
+                        if tasks
+                        else [("assigned", "Отвечаю я"), ("participating", "Участвую")]
+                        + (
+                            [("created", "Созданы мной"), ("delegated", "Назначены мной другим")]
+                            if view.admin
+                            else []
+                        )
                     )
                 ]
             )
@@ -195,7 +204,7 @@ class MyWorkspace(ResultsView):
         self.return_to = return_to
         self.group_filter = self.state_filter = None
         self.sort = "due"
-        self.section = "task"
+        self.section = "overview"
         self.relation = "assigned"
 
     def check(self, interaction):
@@ -237,6 +246,14 @@ class MyWorkspace(ResultsView):
                     SELECT e.id,e.title,e.state,e.deadline,e.starts,e.project,{EVENT_SIDE} AS side,
                         {TASK_GROUP.replace("t.event_id", "e.id")}, {membership} AS groups,
                         (e.creator_id=:uid AND :admin) AS created,
+                        (:admin AND (EXISTS (SELECT 1 FROM event_assignees
+                            WHERE event_id=e.id AND user_id!=:uid)
+                            OR e.role_ids!='[]' OR e.lead_id!=:uid)
+                            AND coalesce((SELECT a.actor_id FROM audit a WHERE a.event_id=e.id
+                                AND a.action='event.edit' AND (json_type(a.detail,'$.assignees')
+                                IS NOT NULL OR json_type(a.detail,'$.roles') IS NOT NULL
+                                OR json_type(a.detail,'$.lead') IS NOT NULL)
+                                ORDER BY a.id DESC LIMIT 1),e.creator_id)=:uid) AS delegated,
                         EXISTS (SELECT 1 FROM event_assignees
                             WHERE event_id=e.id AND user_id=:uid) OR {event_role}
                             OR e.lead_id=:uid AS assigned,
@@ -246,8 +263,6 @@ class MyWorkspace(ResultsView):
                          OR EXISTS (SELECT 1 FROM interests
                                  WHERE event_id=e.discord_id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
-                         OR EXISTS (SELECT 1 FROM event_credits
-                                    WHERE event_id=e.id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM contribution_grants
                                     WHERE event_id=e.id AND user_id=:uid)) AS participating
                     FROM events e WHERE e.archived=0 AND (:admin OR e.project=0)
@@ -255,7 +270,7 @@ class MyWorkspace(ResultsView):
                         (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
                             WHERE event_id=e.id AND user_id=:uid AND status='present'))))
                 )
-                SELECT * FROM personal WHERE created OR assigned OR participating
+                SELECT * FROM personal WHERE created OR assigned OR participating OR delegated
                 """,
                 params,
             )
@@ -266,6 +281,7 @@ class MyWorkspace(ResultsView):
                     label
                     for flag, label in (
                         ("created", "создано мной"),
+                        ("delegated", "назначено мной другим"),
                         ("assigned", "я в ответственных"),
                         ("participating", "я участвую"),
                     )
@@ -338,20 +354,8 @@ class MyWorkspace(ResultsView):
             ("⏳ Активное с дедлайном", deadlines),
             ("📋 Мои активные задачи без срока", active),
             ("🗓 Предстоящие миты и события" if self.admin else "🗓 Предстоящие события", upcoming),
-            ("🎟 Остальное участие", [r for r in events if r["participating"]]),
+            ("📌 Другие назначения", events),
         ]
-        if self.admin:
-            groups.extend(
-                (
-                    ("📨 Задачи, назначенные другим", [r for r in tasks if r["delegated"]]),
-                    (
-                        "🛠 Создано мной",
-                        [r for r in tasks if r["created_by_me"]]
-                        + [r for r in events if r["created"]],
-                    ),
-                    ("👥 Другие назначения", [r for r in events if r["assigned"]]),
-                )
-            )
         seen = set()
         sections = []
         # Show upcoming events together, including those with a deadline.
@@ -403,7 +407,6 @@ class MyWorkspace(ResultsView):
 
         roles = await member_roles(self.bot, self.user_id)
         tasks = await self.records("task", roles) if self.section != "event" else []
-        all_tasks = tasks
         tasks = [
             r
             for r in tasks
@@ -414,8 +417,12 @@ class MyWorkspace(ResultsView):
             )
         ]
         events = await self.records("event", roles) if self.section != "task" else []
-        if self.section != "overview" and self.state_filter != "done":
-            events = [r for r in events if r["state"] != "done"]
+        events = [
+            r
+            for r in events
+            if r[self.relation if self.section == "event" else "assigned"]
+            and (self.state_filter or r["state"] not in ("done", "canceled"))
+        ]
         deadlines = sorted(
             (
                 row
@@ -425,7 +432,7 @@ class MyWorkspace(ResultsView):
             key=lambda row: row["deadline"],
         )
         if self.section == "overview":
-            self.summary(embed, all_tasks, events, deadlines)
+            self.summary(embed, tasks, events, deadlines)
         else:
             rows = filter_rows(
                 {"task": tasks, "event": events, "due": deadlines}[self.section], self
@@ -443,6 +450,7 @@ class MyWorkspace(ResultsView):
 
             async def flip(interaction, target=section):
                 self.check(interaction)
+                self.relation = "assigned"
                 self.section, self.page = target, 0
                 self.group_filter = self.state_filter = None
                 self.sort = "due"

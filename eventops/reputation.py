@@ -399,6 +399,61 @@ async def recover(conn, uid, now):
     return state
 
 
+async def reprice_absences(conn, uid, actor, happened, now):
+    # Later marks use the rule snapshot from their own date, never today's edited rates.
+    rows = await conn.execute_fetchall(
+        """SELECT * FROM reputation_actions WHERE user_id=?
+        AND voided_at IS NULL AND absence_policy IS NOT NULL AND occurred_at>?
+        ORDER BY occurred_at,id""",
+        (uid, happened),
+    )
+    if not rows:
+        return
+    dates = [
+        r[0]
+        for r in await conn.execute_fetchall(
+            """SELECT happened_at FROM attendance
+        WHERE user_id=? AND status='absent' UNION ALL SELECT happened_at FROM manual_marks
+        WHERE user_id=? AND status='absent' ORDER BY 1""",
+            (uid, uid),
+        )
+    ]
+    from bisect import bisect_right
+
+    for row in rows:
+        at = row["occurred_at"]
+        days, rates = json.loads(row["absence_policy"])
+        if at - happened >= days * DAY:
+            continue
+        count = bisect_right(dates, at) - bisect_right(dates, at - days * DAY)
+        if not count:
+            continue
+        rule = rates[min(3, count) - 1]
+        if rule["key"] == row["rule_key"] and rule["delta"] == row["delta"]:
+            continue
+        await conn.execute(
+            """UPDATE reputation_actions SET voided_at=?,voided_by=?,
+            void_reason='Пересчёт неявок' WHERE id=?""",
+            (now, actor, row["id"]),
+        )
+        entry = await ledger_entry(
+            conn,
+            uid,
+            actor,
+            rule,
+            "Пересчёт неявок",
+            now,
+            source=row["source_key"],
+            event_id=row["event_id"],
+            occurred=at,
+            notify=False,
+        )
+        await conn.execute(
+            "UPDATE reputation_actions SET absence_policy=? WHERE id=?",
+            (row["absence_policy"], entry),
+        )
+
+
 async def mark_award(conn, uid, actor, source, status, old_status, happened, now, *, event_id=None):
     cfg, _ = await policy(conn)
     existing = await fetch_one(
@@ -475,7 +530,7 @@ async def mark_award(conn, uid, actor, source, status, old_status, happened, now
             source=f"legacy:{source}",
             reset=False,
         )
-    await ledger_entry(
+    mark_id = await ledger_entry(
         conn,
         uid,
         actor,
@@ -489,6 +544,22 @@ async def mark_award(conn, uid, actor, source, status, old_status, happened, now
         reset=amount < 0,
         notify=False,
     )
+
+    if status == "absent":
+        entries = await rules(conn)
+        rates = [
+            next(
+                (r for r in entries if r["trigger"] == key),
+                {"key": "disabled:" + key, "name": "Автоматика отключена", "delta": 0},
+            )
+            for key in ("absent_1", "absent_2", "absent_3")
+        ]
+        await conn.execute(
+            "UPDATE reputation_actions SET absence_policy=? WHERE id=?",
+            (json.dumps([cfg["absence_days"], rates]), mark_id),
+        )
+    if "absent" in (status, old_status):
+        await reprice_absences(conn, uid, actor, happened, now)
 
 
 async def admission_mode(conn, uid, event_id, now, cfg=None):
@@ -527,6 +598,8 @@ async def event_access(db, uid, event_id, *, now=None):
 
 async def decline(conn, event_id, uid, starts, now, *, actor=0):
     cfg, _ = await policy(conn)
+    if now >= starts:
+        return
     late = starts - now < cfg["late_hours"] * 3600
     chosen = next(iter(await rules(conn, "late" if late else "timely")), None)
     source = f"decline:{event_id}"
@@ -625,7 +698,7 @@ async def apply_rule_in(
     return count
 
 
-async def void_entry(db, uid, entry_id, actor, reason):
+async def void_entry(db, uid, entry_id, actor, reason, *, notify=False):
     from .attendance import recompute
 
     now = int(time.time())
@@ -654,7 +727,30 @@ async def void_entry(db, uid, entry_id, actor, reason):
             uid,
             {"entry": entry_id, "delta": row["delta"], "reason": reason},
         )
-        await recompute(conn, uid, now)
+        if key.startswith("attendance:"):
+            await conn.execute(
+                "DELETE FROM attendance WHERE user_id=? AND event_id=? AND status='absent'",
+                (uid, row["event_id"]),
+            )
+        elif key.startswith("manual:"):
+            _, day, name = key.split(":", 2)
+            await conn.execute(
+                "DELETE FROM manual_marks WHERE user_id=? AND day=? AND "
+                "reason_key=? AND status='absent'",
+                (uid, day, name),
+            )
+        if key.startswith(("attendance:", "manual:")):
+            await reprice_absences(conn, uid, actor, row["occurred_at"], now)
+        await recompute(conn, uid, now, notify_status=False)
+        if notify:
+            await enqueue(
+                conn,
+                f"void:{entry_id}",
+                "reputation_dm",
+                0,
+                uid,
+                reason=f"Отменено · {row['rule_name']} · {reason}",
+            )
 
 
 async def deliver(bot, guild, job, data):
@@ -677,9 +773,10 @@ async def deliver(bot, guild, job, data):
         ch = guild.get_channel(data["channel"])
         if cfg["moderation_channel"] != data["channel"] or not staff_channel(guild, ch):
             return "skipped"
+        author = f"<@{row['actor_id']}>" if row["actor_id"] else "Система"
         description = (
             f"<@{row['user_id']}> · {row['delta']:+d} · {row['rule_name']}\n"
-            f"Автор · <@{row['actor_id']}> · <t:{row['created']}:f>\n"
+            f"Автор · {author} · <t:{row['created']}:f>\n"
             f"{discord.utils.escape_markdown(row['reason'])}"
         )
         await ch.send(description, allowed_mentions=discord.AllowedMentions.none())

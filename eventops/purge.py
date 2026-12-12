@@ -95,7 +95,7 @@ async def remove_event(conn, event_id, natives):
         "attendance",
         "event_closures",
         "feedback_config",
-        "event_credits",
+        "contribution_origins",
         "stat_corrections",
         "contribution_grants",
         "reputation_actions",

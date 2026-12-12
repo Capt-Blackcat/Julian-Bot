@@ -540,6 +540,8 @@ class VoidAward(Form, title="Отменить начисление"):
     def __init__(self, parent, entry):
         super().__init__(timeout=300)
         self.parent, self.entry = parent, entry
+        self.notify = discord.ui.Checkbox(default=False)
+        self.add_item(discord.ui.Label(text="Уведомить в ЛС", component=self.notify))
         self.reason = discord.ui.TextInput(label="Причина отмены", max_length=240)
         self.add_item(self.reason)
 
@@ -549,7 +551,12 @@ class VoidAward(Form, title="Отменить начисление"):
         await self.parent.check(i)
         await i.response.defer()
         await void_entry(
-            self.parent.bot.db, self.parent.uid, self.entry, self.parent.user_id, str(self.reason)
+            self.parent.bot.db,
+            self.parent.uid,
+            self.entry,
+            self.parent.user_id,
+            str(self.reason),
+            notify=self.notify.value,
         )
         self.parent.bot.roles.requested = True
         await self.parent.redraw(i)

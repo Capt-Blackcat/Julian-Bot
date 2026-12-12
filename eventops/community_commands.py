@@ -32,13 +32,7 @@ def require_human(member):
 
 
 # Positive IDs are catalog achievements; negative IDs identify participation awards in profiles.
-AWARDS = """
-    SELECT id,name,name_key AS search,emoji FROM achievements
-    UNION ALL SELECT -e.id,e.title,e.title,'🎟️' FROM events e WHERE e.archived=0
-    AND EXISTS (SELECT 1 FROM attendance a WHERE a.event_id=e.id AND a.status='present')
-    AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id
-                WHERE m.event_id=e.id AND g.side='MEM' AND g.archived=0)
-"""
+AWARDS = "SELECT * FROM award_catalog"
 
 
 class AchievementHolders(CommunityView):
@@ -53,7 +47,7 @@ class AchievementHolders(CommunityView):
         source = (
             "achievement_grants WHERE achievement_id=?"
             if self.award > 0
-            else "attendance WHERE event_id=? AND status='present'"
+            else "event_awards WHERE event_id=?"
         )
         key = abs(self.award)
         total = (await self.bot.db.one(f"SELECT count(*) AS n FROM {source}", (key,)))["n"]
@@ -108,23 +102,17 @@ def install_community_commands(bot, org, event, service):
     achievement = app_commands.Group(name="ачивка", description="Конструктор достижений")
     reputation = app_commands.Group(name="репутация", description="Репутация, явка и ограничения")
 
-    async def contribution_options(current, *, include_player=False, custom=True):
-        legacy = await bot.db.rows(
-            "SELECT kind FROM event_credits UNION SELECT kind FROM stat_corrections"
-        )
-        keys = {"organizer", "other", *(row["kind"] for row in legacy)}
-        if include_player:
-            keys.add("player")
-        else:
-            keys.discard("player")
-        choices = [(label, k) for k, label in CONTRIBUTIONS.items() if k in keys]
-        if custom:
-            choices.extend(
-                (row["name"], f"type:{row['id']}")
-                for row in await bot.db.rows(
-                    "SELECT id,name FROM contribution_types WHERE archived=0 ORDER BY name_key"
-                )
+    async def contribution_options(current):
+        choices = [(CONTRIBUTIONS["player"], "player")]
+        choices.extend(
+            (row["name"], row["legacy_key"] or f"type:{row['id']}")
+            for row in await bot.db.rows(
+                "SELECT id,name,legacy_key FROM contribution_types "
+                "WHERE archived=0 ORDER BY name_key"
             )
+        )
+        if not any(k == "organizer" for _, k in choices):
+            choices.append((CONTRIBUTIONS["organizer"], "organizer"))
         return [
             app_commands.Choice(name=label, value=k)
             for label, k in choices
@@ -140,10 +128,52 @@ def install_community_commands(bot, org, event, service):
         await DebugAttendance(bot, interaction.user.id, interaction.id).open(interaction)
 
     @event.command(name="завершить", description="Завершить и записать явку")
-    async def finish(interaction: discord.Interaction, событие: int):
+    async def finish(interaction: discord.Interaction, событие: str):
         require_home(bot, interaction)
+        await require_staff(bot, interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await open_attendance(bot, interaction, событие)
+        matches = await finish_matches(str(событие))
+        if len(matches) != 1:
+            raise UserError("Выбери одно незакрытое по явке событие из подсказок.")
+        await open_attendance(bot, interaction, matches[0]["id"])
+
+    async def finish_matches(query):
+        from .domain import task_code
+        from .ui import event_number, matching_events
+
+        query = query.strip().casefold()
+        done = {
+            r["event_id"]
+            for r in await bot.db.rows(
+                "SELECT event_id FROM event_closures WHERE recorded_at IS NOT NULL"
+            )
+        }
+        rows = [
+            r
+            for r in await matching_events(bot, query, kind="event", include_done=True)
+            if r["id"] not in done and r["state"] != "canceled"
+        ]
+        number = event_number(query)
+        if number is not None:
+            return [r for r in rows if r["id"] == number]
+        return (
+            [r for r in rows if task_code(r, r["side"]).casefold() == query]
+            or [r for r in rows if r["title"].casefold() == query]
+            or rows
+        )
+
+    @finish.autocomplete("событие")
+    async def suggest_finish(i, current):
+        from .domain import task_code
+
+        if not organizer(bot, i):
+            return []
+        return [
+            app_commands.Choice(
+                name=f"{task_code(r, r['side'])} · {r['title']}"[:100], value=str(r["id"])
+            )
+            for r in (await finish_matches(current))[:25]
+        ]
 
     @service.command(name="сообщество", description="Ограничения и отзывы")
     async def configure(
@@ -182,7 +212,7 @@ def install_community_commands(bot, org, event, service):
     async def suggest_stat(interaction, current):
         if not organizer(bot, interaction) or interaction.user.id != interaction.guild.owner_id:
             return []
-        return await contribution_options(current, include_player=True, custom=False)
+        return await contribution_options(current)
 
     @reputation.command(name="показать", description="Показать репутацию участника")
     async def public_reputation(
@@ -456,12 +486,9 @@ def install_community_commands(bot, org, event, service):
     async def my_achievements(interaction: discord.Interaction):
         require_home(bot, interaction)
         await interaction.response.defer(ephemeral=True)
-        from .profile_layout import select_fields
+        from .awards import Awards
 
-        snapshot = await bot.community.profiles.snapshot(interaction.user.id)
-        await ProfileView(
-            bot, interaction.user.id, select_fields(snapshot, [("ачивки", []), ("звёзды", [])])
-        ).open(interaction)
+        await Awards(bot, interaction.user.id, admin=organizer(bot, interaction)).open(interaction)
 
     org.add_command(achievement)
     for group in (profile, reputation, characters):

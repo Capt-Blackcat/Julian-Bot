@@ -161,6 +161,10 @@ class RoleSync:
         async with self.lock:
             if not self.initialized:
                 self.requested = True
+                if added and event.status.name == "active":
+                    await self.db.write(
+                        "INSERT OR IGNORE INTO live_roster VALUES(?,?)", (event.id, user_id)
+                    )
                 return
             if await self.db.one("SELECT 1 FROM superseded_events WHERE discord_id=?", (event.id,)):
                 return
@@ -186,28 +190,40 @@ class RoleSync:
                     )
                     new_subscription = bool(cur.rowcount)
                 else:
-                    removed = await conn.execute(
+                    joined = await fetch_one(
+                        conn,
+                        "SELECT joined_at FROM interests WHERE event_id=? AND user_id=?",
+                        (event.id, user_id),
+                    )
+                    now = int(time.time())
+                    starts = int(event.start_time.timestamp())
+                    if joined and (event.status.name == "active" or now >= starts):
+                        await conn.execute(
+                            "INSERT OR IGNORE INTO live_roster VALUES(?,?)", (event.id, user_id)
+                        )
+                    await conn.execute(
                         "DELETE FROM interests WHERE event_id=? AND user_id=?", (event.id, user_id)
                     )
-                    if removed.rowcount:
-                        linked = await fetch_one(
-                            conn,
-                            "SELECT id,starts FROM events WHERE discord_id=? AND archived=0",
-                            (event.id,),
+                    if (
+                        joined
+                        and joined["joined_at"]
+                        and now - joined["joined_at"] > 300
+                        and now < starts
+                        and event.status.name == "scheduled"
+                    ):
+                        await conn.execute(
+                            "INSERT OR REPLACE INTO pending_declines VALUES(?,?,?,?)",
+                            (event.id, user_id, now, starts),
                         )
-                        now = int(time.time())
-                        if (
-                            linked
-                            and linked["starts"]
-                            and await admission_mode(
-                                conn,
-                                user_id,
-                                linked["id"],
-                                now,
-                            )
-                            in ("open", "warn")
-                        ):
-                            await decline(conn, linked["id"], user_id, linked["starts"], now)
+                if added:
+                    await conn.execute(
+                        "DELETE FROM pending_declines WHERE native_id=? AND user_id=?",
+                        (event.id, user_id),
+                    )
+                    if event.status.name == "active":
+                        await conn.execute(
+                            "INSERT OR IGNORE INTO live_roster VALUES(?,?)", (event.id, user_id)
+                        )
             try:
                 granted = await self.apply_user(guild, user_id)
             except (discord.HTTPException, RuntimeError) as exc:
@@ -224,7 +240,16 @@ class RoleSync:
     async def event_changed(self, event, *, deleted=False, before=None):
         self.changed()
         async with self.lock:
+            self.requested = True
             await self.store_event_change(event, deleted=deleted, offer_notice=True, before=before)
+
+    async def capture_final_users(self, event):
+        try:
+            people = [(event.id, u.id) async for u in event.users(limit=None) if not u.bot]
+        except (discord.NotFound, discord.Forbidden):
+            return  # Discord may remove the users endpoint before the completion callback.
+        async with self.db.transaction() as conn:
+            await conn.executemany("INSERT OR IGNORE INTO live_roster VALUES(?,?)", people)
 
     async def store_event_change(
         self,
@@ -240,6 +265,8 @@ class RoleSync:
             return
         bot_id = getattr(getattr(self.bot, "user", None), "id", None)
         data = native_data(event, bot_id=bot_id)
+        if deleted and data["status"] == "active":
+            data["status"] = "completed"
         if deleted and data["status"] != "completed":
             data["status"] = "canceled"
         event_id = await self.bot.planner.sync_native(
@@ -250,7 +277,22 @@ class RoleSync:
         now = int(time.time())
         end = int(event.end_time.timestamp()) if event.end_time else None
         is_open = not deleted and eligible(data["status"], end, now)
+        if (
+            event_id
+            and data["status"] == "completed"
+            and candidates is None
+            and not await self.db.one("SELECT 1 FROM event_closures WHERE event_id=?", (event_id,))
+        ):
+            await self.capture_final_users(event)
         affected = await self.db.rows("SELECT user_id FROM interests WHERE event_id=?", (event.id,))
+        if data["status"] == "active" and is_open:
+            await self.db.write(
+                "INSERT OR IGNORE INTO live_roster SELECT event_id,user_id FROM "
+                "interests WHERE event_id=?",
+                (event.id,),
+            )
+        if data["status"] == "canceled":
+            await self.db.write("DELETE FROM live_roster WHERE native_id=?", (event.id,))
         if event_id and (
             data["status"] == "completed" or (data["status"] == "active" and not is_open)
         ):
@@ -289,6 +331,11 @@ class RoleSync:
         )
         if closure and closure["recorded_at"] is not None:
             raise UserError("Явка уже записана. Для правок открой /с плохие_дети.")
+        if event["discord_id"] and event["state"] == "done" and not closure:
+            async with self.db.transaction() as conn:
+                now = int(time.time())
+                await freeze_roster(conn, event_id, event["discord_id"], now)
+                await mark_finished(conn, event_id, now, ask=True, feedback=True)
         if not event["discord_id"] or event["state"] == "done":
             event["unconfirmed_finish"] = bool(
                 event["discord_id"] and (not closure or closure["closed_at"] is None)
@@ -305,6 +352,12 @@ class RoleSync:
             if closure:
                 return event, await self.attendance.roster(event_id), native
             people = {user.id async for user in native.users(limit=None) if not user.bot}
+            people.update(
+                r["user_id"]
+                for r in await self.db.rows(
+                    "SELECT user_id FROM live_roster WHERE native_id=?", (native.id,)
+                )
+            )
         except discord.HTTPException as exc:
             raise event_request_error(exc) from exc
         async with self.db.lock:
@@ -369,7 +422,7 @@ class RoleSync:
                 except discord.HTTPException as exc:
                     self.requested = True
                     raise event_request_error(exc) from exc
-                await self.store_event_change(completed, candidates=candidates, ask=False)
+                await self.store_event_change(completed, candidates=candidates, ask=True)
             elif not event["discord_id"] and event["state"] != "done":
                 await self.bot.planner.edit_event(event_id, actor, state="done")
             result = await self.attendance.close(
@@ -410,6 +463,12 @@ class RoleSync:
                 for event in events:
                     end = int(event.end_time.timestamp()) if event.end_time else None
                     snapshots.append((event.id, event.status.name, end))
+                    if event.status.name == "completed" and not await self.db.one(
+                        "SELECT 1 FROM event_closures c JOIN events e ON e.id=c.event_id "
+                        "WHERE e.discord_id=?",
+                        (event.id,),
+                    ):
+                        await self.capture_final_users(event)
                     if eligible(event.status.name, end, now):
                         # limit=None paginates past 100 subscribers.
                         async for user in event.users(limit=None):
@@ -434,9 +493,15 @@ class RoleSync:
                     )
                 present = {e.id for e in events}
                 known = await self.db.rows(
-                    "SELECT e.id,e.discord_id,e.state FROM events e WHERE e.discord_id IS NOT NULL "
+                    "SELECT e.id,e.discord_id,e.state,e.starts FROM events e WHERE "
+                    "e.discord_id IS NOT NULL "
                     "AND (e.state NOT IN ('done','canceled') OR (e.state='done' AND EXISTS "
-                    "(SELECT 1 FROM interests i WHERE i.event_id=e.discord_id)))"
+                    "(SELECT 1 FROM interests i WHERE i.event_id=e.discord_id)) OR "
+                    "(e.state='done' AND NOT EXISTS "
+                    "(SELECT 1 FROM event_closures c WHERE c.event_id=e.id AND "
+                    "c.closed_at IS NOT NULL) AND (EXISTS (SELECT 1 FROM live_roster l "
+                    "WHERE l.native_id=e.discord_id) OR NOT EXISTS (SELECT 1 FROM "
+                    "event_closures x WHERE x.event_id=e.id)))) AND e.archived=0"
                 )
                 missing = [item for item in known if item["discord_id"] not in present]
                 async with self.db.transaction() as conn:
@@ -454,12 +519,16 @@ class RoleSync:
                             else:
                                 await ask_attendance(conn, event_id)
                     for item in missing:
-                        if item["state"] not in ("live", "done"):
+                        if item["state"] not in ("live", "done") and (
+                            not item["starts"] or item["starts"] > now
+                        ):
                             await hold_canceled_subscriptions(
                                 conn, item["discord_id"], item["id"], now
                             )
                         await freeze_roster(conn, item["id"], item["discord_id"], now)
-                        if item["state"] == "live":
+                        if item["state"] in ("live", "done") or (
+                            item["starts"] and item["starts"] <= now
+                        ):
                             await mark_finished(conn, item["id"], now, ask=True, feedback=True)
                 # No open-role state is replaced until all authoritative REST reads succeed.
                 async with self.db.transaction() as conn:
@@ -469,12 +538,26 @@ class RoleSync:
                             "SELECT event_id,user_id,joined_at FROM interests"
                         )
                     }
+                    await conn.executemany(
+                        "INSERT OR IGNORE INTO live_roster SELECT event_id,user_id FROM "
+                        "interests WHERE event_id=?",
+                        [
+                            (nid,)
+                            for nid, status, end in snapshots
+                            if status == "active" and eligible(status, end, now)
+                        ],
+                    )
                     await conn.execute("DELETE FROM interests")
                     await conn.execute("DELETE FROM role_events")
                     await conn.executemany("INSERT INTO role_events VALUES(?,?,?)", snapshots)
                     await conn.executemany(
                         "INSERT OR IGNORE INTO interests VALUES(?,?,?)",
                         [(eid, uid, old.get((eid, uid), now)) for eid, uid in interests],
+                    )
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO live_roster SELECT event_id,user_id FROM "
+                        "interests JOIN role_events ON role_events.id=event_id WHERE "
+                        "status='active'"
                     )
                     for item in missing:
                         if item["state"] != "done":
@@ -826,12 +909,61 @@ class RoleSync:
                     (native_id, starts, outcome, now + 60),
                 )
 
+    async def settle_declines(self, guild, now):
+        # Discord also emits removals when it tears down an event. Wait for lifecycle updates.
+        pending = await self.db.rows("SELECT * FROM pending_declines WHERE removed<=?", (now - 60,))
+        from .access import verified_member
+
+        snapshots = {}
+        for row in pending:
+            nid, uid = row["native_id"], row["user_id"]
+            if nid not in snapshots:
+                try:
+                    native = await guild.fetch_scheduled_event(nid, with_counts=False)
+                    snapshots[nid] = (native.status.name, int(native.start_time.timestamp()))
+                except discord.NotFound:
+                    snapshots[nid] = None
+                except discord.HTTPException:
+                    continue
+            try:
+                member = await verified_member(guild, uid)
+            except discord.HTTPException:
+                continue
+            async with self.db.transaction() as conn:
+                taken = await conn.execute(
+                    "DELETE FROM pending_declines WHERE native_id=? AND user_id=? AND removed=?",
+                    (nid, uid, row["removed"]),
+                )
+                if (
+                    not taken.rowcount
+                    or not member
+                    or snapshots[nid]
+                    not in (("scheduled", row["starts"]), ("active", row["starts"]))
+                ):
+                    continue
+                linked = await fetch_one(
+                    conn,
+                    """SELECT id FROM events WHERE discord_id=? AND archived=0 AND state
+                NOT IN ('canceled','done') AND starts=?
+                  AND NOT EXISTS(SELECT 1 FROM interests WHERE event_id=? AND user_id=?)
+                  AND NOT EXISTS(SELECT 1 FROM superseded_events WHERE discord_id=?)""",
+                    (nid, row["starts"], nid, uid, nid),
+                )
+                if linked and await admission_mode(conn, uid, linked["id"], row["removed"]) in (
+                    "open",
+                    "warn",
+                ):
+                    await decline(conn, linked["id"], uid, row["starts"], row["removed"])
+
     async def expire(self):
         """Honor explicit end times even if a Discord event is left in Active status."""
         if not self.initialized:
             return
         async with self.lock:
             now = int(time.time())
+            guild = self.bot.get_guild(self.bot.config.guild_id)
+            if guild:
+                await self.settle_declines(guild, now)
             rows = await self.db.rows(
                 "SELECT DISTINCT i.user_id FROM interests i JOIN role_events e ON i.event_id=e.id "
                 "WHERE e.ends IS NOT NULL AND e.ends<=?",

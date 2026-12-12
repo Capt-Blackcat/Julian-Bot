@@ -146,9 +146,12 @@ async def freeze_roster(conn, event_id, native_id, now, *, candidates=None):
         candidates = [
             r["user_id"]
             for r in await conn.execute_fetchall(
-                "SELECT user_id FROM interests WHERE event_id=?", (native_id,)
+                "SELECT user_id FROM interests WHERE event_id=? UNION SELECT "
+                "user_id FROM live_roster WHERE native_id=?",
+                (native_id, native_id),
             )
         ]
+    await conn.execute("DELETE FROM live_roster WHERE native_id=?", (native_id,))
     cfg, _ = await policy(conn)
     eligible = [
         uid
@@ -439,6 +442,70 @@ class Attendance:
                     conn, f"review-dm:{event_id}:{user_id}", "review_dm", event_id, user_id
                 )
 
+    async def late_mark(self, uid, actor, event_id, day, reason, tz, *, notify=False):
+        from .reputation import rules
+
+        now = int(time.time())
+        reason = clean_entry(reason, 240, "Причина")
+        async with self.db.transaction() as conn:
+            if event_id:
+                event = await fetch_one(
+                    conn,
+                    "SELECT starts FROM events WHERE id=? AND archived=0 AND "
+                    "state!='canceled' AND EXISTS (SELECT 1 FROM event_groups m JOIN "
+                    "groups g ON g.id=m.group_id WHERE m.event_id=events.id AND "
+                    "g.side='MEM')",
+                    (event_id,),
+                )
+                if not event or not event["starts"]:
+                    raise UserError("Выбери прошедшее событие MEM.")
+                happened = event["starts"]
+                if await fetch_one(
+                    conn, "SELECT 1 FROM attendance WHERE event_id=? AND user_id=?", (event_id, uid)
+                ):
+                    raise UserError("Сначала исправь существующую отметку явки.")
+                source = f"decline:{event_id}"
+            else:
+                today = datetime.fromtimestamp(now, tz).date().isoformat()
+                day = day or today
+                try:
+                    if datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+                        raise ValueError
+                except ValueError:
+                    raise UserError("Дата нужна в формате ГГГГ-ММ-ДД.") from None
+                happened = now if day == today else parse_time(day, tz, end_of_day=True) - 1
+                source = f"late:{day}:{group_key(reason)}"
+                if await fetch_one(
+                    conn,
+                    "SELECT 1 FROM manual_marks WHERE user_id=? AND day=? AND reason_key=?",
+                    (uid, day, group_key(reason)),
+                ):
+                    raise UserError("Уже есть отметка явки за эту встречу.")
+            if happened > now:
+                raise UserError("Выбери прошедшую дату.")
+            rule = next(iter(await rules(conn, "late")), None)
+            if not rule:
+                raise UserError("Правило позднего отказа отключено.")
+            entry = await ledger_entry(
+                conn,
+                uid,
+                actor,
+                rule,
+                reason,
+                now,
+                source=source,
+                event_id=event_id,
+                occurred=happened,
+                notify=False,
+            )
+            if not entry:
+                raise UserError("За эту встречу отказ уже записан.")
+            await recompute(conn, uid, now, notify_status=False)
+            if notify:
+                await enqueue(
+                    conn, f"late:{entry}", "reputation_manual_dm", entry, uid, actor=actor
+                )
+
     async def manual_mark(
         self, user_id, actor, status, reason, request_id, tz, day=None, *, now=None, notify=True
     ):
@@ -469,6 +536,12 @@ class Attendance:
                 conn, "SELECT 1 FROM reputation_actions WHERE request_id=?", (request_id,)
             ):
                 raise UserError("Эта правка уже обработана.")
+            await conn.execute(
+                "UPDATE reputation_actions SET "
+                "voided_at=?,voided_by=?,void_reason='Исправление явки' WHERE "
+                "user_id=? AND source_key=? AND voided_at IS NULL",
+                (now, actor, user_id, f"late:{day}:{key[2]}"),
+            )
             if old and old["status"] == status:
                 raise UserError("Такая отметка за эту встречу уже есть.")
             await conn.execute(
@@ -543,7 +616,7 @@ class Attendance:
                 )
         return state
 
-    async def reset(self, user_id, actor, days, reason, *, now=None):
+    async def reset(self, user_id, actor, days, reason, *, now=None, notify=False):
         if not 0 <= days <= 90:
             raise UserError("Укажи от 0 до 90 дней. Ноль снимает ограничение.")
         reason = clean_entry(reason, 240, "Причина")
@@ -564,7 +637,16 @@ class Attendance:
                 user_id,
                 {"reason": reason, "days": days},
             )
-            state = await recompute(conn, user_id, now)
+            state = await recompute(conn, user_id, now, notify_status=False)
+            if notify:
+                await enqueue(
+                    conn,
+                    f"restriction:{user_id}:{now}:{actor}",
+                    "reputation_dm",
+                    0,
+                    user_id,
+                    reason=reason,
+                )
         return state
 
     async def refresh_expired(self, now):

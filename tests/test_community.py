@@ -1137,11 +1137,10 @@ async def test_moderation_membership_filter_and_back_preserve_catalog(community_
     await entry.callback(i)
     card = i.edit_original_response.await_args.kwargs["view"]
     assert isinstance(card, CasePanel)
-    assert [button.label for button in card.children] == [
+    assert [getattr(button, "label", None) for button in card.children][:3] == [
         "Наблюдение",
         "+ Нарушение",
         "- Нарушение",
-        "К списку",
     ]
     content = i.edit_original_response.await_args.kwargs["embed"]
     assert "Явка" in content.description
@@ -1204,3 +1203,116 @@ async def test_violation_forms_respect_notification_checkbox(community_env):
     member.send.assert_awaited_once()
     content = member.send.await_args.args[0]
     assert "Нарушение снято" in content and "Решение пересмотрено" in content
+
+
+async def test_award_panel_and_persistent_revocation(community_env, eid):
+    from eventops.awards import AwardPeople, Awards, event_grants
+
+    bot, guild, owner, member, *_ = community_env
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(eid, None, owner.id, {member.id}, set())
+    p = bot.community.profiles
+    aid = await p.achievement("Знак", "🎯", owner.id, description="Первая победа")
+    await p.grant_many("Знак", [member.id], owner.id)
+    view = Awards(bot, member.id)
+    data = str((await view.render()).to_dict())
+    assert "Первая победа" in data and "Закрытый турнир" in data
+    assert not any(getattr(c, "label", None) == "Выдать" for c in view.children)
+    view = Awards(bot, owner.id, admin=True)
+    view.uid = member.id
+    row = await bot.db.one("SELECT * FROM award_catalog WHERE id=?", (-eid,))
+    await view.render()
+    assert len(view.to_components()) <= 5
+    assert AwardPeople(view, row, True).to_dict()
+    before = await bot.roles.attendance.reputation(member.id)
+    for expected in [1, 0]:
+        assert await event_grants(bot.db, -eid, [member.id], owner.id, False, "Ошибка") == expected
+    assert [a["id"] for a in (await p.snapshot(member.id))["achievements"]] == [aid]
+    assert (await p.snapshot(member.id))["counts"]["player"] == 1
+    assert await bot.roles.attendance.reputation(member.id) == before
+    owner.roles = []
+    with pytest.raises(UserError):
+        await view.manage(SimpleNamespace(guild=guild, guild_id=guild.id, user=owner))
+
+
+async def test_backdated_marks_void_and_stats(community_env):
+    from eventops.moderation_ui import attendance_stats
+    from eventops.reputation import void_entry
+
+    bot, _, owner, member, *_ = community_env
+    attendance = bot.roles.attendance
+    tz = bot.config.timezone
+    await attendance.late_mark(member.id, owner.id, None, None, "Турнир", tz)
+    with pytest.raises(UserError):
+        await attendance.late_mark(member.id, owner.id, None, None, "Турнир", tz)
+    await attendance.manual_mark(member.id, owner.id, "absent", "Встреча", 998, tz, notify=False)
+    assert (await attendance.reputation(member.id))["score"] == 57
+    for row in await bot.db.rows("SELECT id FROM reputation_actions WHERE rule_key IS NOT NULL"):
+        await void_entry(bot.db, member.id, row["id"], owner.id, "Ошибка")
+    assert (await attendance.reputation(member.id))["score"] == 70
+    stats = await attendance_stats(bot, member.id)
+    assert "неявки 0" in stats and "поздние отказы 0" in stats
+    assert not await bot.db.rows("SELECT 1 FROM jobs WHERE kind LIKE '%dm'")
+
+
+async def test_backdate_reprices_later_absence_and_recovers_original_rate(community_env):
+    from datetime import datetime, timedelta
+
+    from eventops.reputation import void_entry
+
+    bot, _, actor, member, *_ = community_env
+    service = bot.roles.attendance
+    tz = bot.config.timezone
+    yesterday = (datetime.now(tz).date() - timedelta(days=1)).isoformat()
+    await service.manual_mark(member.id, actor.id, "absent", "Сегодня", 321, tz, notify=False)
+    await service.manual_mark(
+        member.id, actor.id, "absent", "Раньше", 322, tz, yesterday, notify=False
+    )
+    assert (await service.reputation(member.id))["score"] == 45
+    first = await bot.db.one(
+        "SELECT id FROM reputation_actions WHERE rule_key='absent_1' AND voided_at IS NULL"
+    )
+    await void_entry(bot.db, member.id, first["id"], actor.id, "Ошибка")
+    state = await service.reputation(member.id)
+    assert state["score"] == 60 and state["strikes"] == 1
+
+
+async def test_interrupted_review_dm_checks_receipt(community_env, eid):
+    bot, _, owner, member, *_ = community_env
+    bot.user = SimpleNamespace(id=77)
+    await bot.planner.edit_event(eid, owner.id, state="done")
+    await bot.roles.attendance.close(eid, None, owner.id, {member.id}, set())
+    job = {"kind": "review_dm", "subject_id": eid, "id": 888, "started_at": int(time.time())}
+
+    async def history(**kwargs):
+        yield SimpleNamespace(
+            author=bot.user, embeds=[discord.Embed().set_footer(text=f"Julian · #{eid} · 888")]
+        )
+
+    member.history = history
+    assert await bot.community.send_dm(member, job, {}) == "sent"
+    member.send.assert_not_awaited()
+
+
+async def test_resume_before_and_after_discord_request(tmp_path):
+    from eventops.db import Database
+
+    db = Database(tmp_path / "resume.sqlite")
+    await db.open()
+    try:
+        for i, kind in enumerate(
+            ("review_setup", "review_dm", "attendance_dm", "roll_call_dm", "roll_call")
+        ):
+            await db.write(
+                """INSERT INTO jobs(key,kind,subject_id,data,status,started_at)
+                VALUES(?,?,12,'{}','sending',?)""",
+                (kind, kind, 42 if i % 2 else None),
+            )
+    finally:
+        await db.close()
+    await db.open()
+    try:
+        rows = await db.rows("SELECT status FROM jobs")
+        assert len(rows) == 5 and all(r["status"] == "queued" for r in rows)
+    finally:
+        await db.close()

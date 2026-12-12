@@ -387,6 +387,45 @@ MIGRATIONS = {
         "DELETE FROM adm_notices WHERE kind='event' AND subject_id IN "
         "(SELECT id FROM events WHERE project=1)",
     ),
+    40503: (
+        # Legacy in-flight Discord requests have no receipt marker. Never resend blindly.
+        """UPDATE jobs SET status='uncertain' WHERE status='sending' AND kind IN
+            ('review_setup','review_dm','roll_call_dm','attendance_dm')""",
+        "ALTER TABLE jobs ADD COLUMN started_at INTEGER",
+        "ALTER TABLE reputation_actions ADD COLUMN absence_policy TEXT",
+        """CREATE TABLE live_roster(native_id INTEGER,user_id INTEGER,
+            PRIMARY KEY(native_id,user_id))""",
+        """INSERT OR IGNORE INTO live_roster SELECT i.event_id,i.user_id FROM interests i
+            JOIN role_events r ON r.id=i.event_id WHERE r.status='active'""",
+        """CREATE TABLE pending_declines(native_id INTEGER,user_id INTEGER,removed INTEGER,
+            starts INTEGER,PRIMARY KEY(native_id,user_id))""",
+        """CREATE TABLE award_details(award_id INTEGER PRIMARY KEY,name TEXT,emoji TEXT,
+            description TEXT NOT NULL DEFAULT '',archived INTEGER NOT NULL DEFAULT 0)""",
+        """CREATE TABLE event_award_overrides(
+            event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+            user_id INTEGER,granted INTEGER NOT NULL,changed INTEGER NOT NULL,
+            actor INTEGER NOT NULL,
+            PRIMARY KEY(event_id,user_id))""",
+        """CREATE VIEW event_awards AS
+            SELECT a.event_id,a.user_id,a.happened_at AS granted_at FROM attendance a
+            WHERE a.status='present' AND NOT EXISTS(SELECT 1 FROM event_award_overrides o
+            WHERE o.event_id=a.event_id AND o.user_id=a.user_id)
+            UNION ALL SELECT event_id,user_id,changed FROM event_award_overrides WHERE granted=1""",
+        """CREATE VIEW award_catalog AS
+          SELECT a.id,a.name,a.emoji,a.archived,coalesce(d.description,'') AS description,
+             a.name_key AS search, NULL AS event_title FROM achievements a
+             LEFT JOIN award_details d ON d.award_id=a.id
+          UNION ALL SELECT -e.id,coalesce(d.name,e.title),coalesce(d.emoji,'🎟️'),
+             coalesce(d.archived,0),coalesce(d.description,''),coalesce(d.name,e.title),e.title
+             FROM events e LEFT JOIN award_details d ON d.award_id=-e.id
+             WHERE EXISTS(SELECT 1 FROM attendance a WHERE a.event_id=e.id AND a.status='present'
+                          UNION ALL SELECT 1 FROM event_award_overrides WHERE event_id=e.id)
+             AND EXISTS (SELECT 1 FROM event_groups m JOIN groups g ON g.id=m.group_id
+                          WHERE m.event_id=e.id AND g.side='MEM')""",
+        """CREATE VIEW earned_awards AS
+            SELECT achievement_id AS id,user_id,granted_at FROM achievement_grants
+            UNION ALL SELECT -event_id,user_id,granted_at FROM event_awards""",
+    ),
     40500: (
         "ALTER TABLE events ADD COLUMN native_location TEXT",
         "ALTER TABLE events ADD COLUMN native_cover TEXT",
@@ -620,6 +659,10 @@ async def migrate(db):
             if version < target:
                 for sql in statements:
                     await conn.execute(sql)
+                if target == 40503:
+                    from .profiles import migrate_contributions
+
+                    await migrate_contributions(conn)
                 if target == 40400:
                     from .reputation import migrate_baselines
 

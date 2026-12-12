@@ -855,3 +855,46 @@ async def test_offline_native_edit_refreshes_venue_schedule_and_keeps_interests(
     assert member.role_ids == {2}
     notice = await latest(db, old["id"])
     assert notice and len(await db.rows("SELECT id FROM event_sync_notices")) == 1
+
+
+async def test_live_roster_survives_gateway_cleanup_and_restart(db):
+    native = NativeEvent(777, [42], status="active")
+    guild = Guild([native])
+    guild.member()
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    native.user_ids.clear()
+    await sync.delta(native, 42, False)
+    assert not await db.rows("SELECT * FROM interests")
+    native.status = discord.EventStatus.completed
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    await sync.event_changed(native)
+    assert await sync.attendance.roster(1) == {42}
+    assert len(await db.rows("SELECT 1 FROM jobs WHERE kind='roll_call'")) == 1
+    await sync.complete_with_attendance(1, 99, {42}, set(), set())
+    assert (await sync.attendance.reputation(42))["score"] == 73
+    assert len(await db.rows("SELECT 1 FROM event_awards")) == 1
+    assert not await db.rows("SELECT * FROM pending_declines")
+
+
+async def test_late_declines_wait_for_discord_and_ignore_cancellation(db):
+    native = NativeEvent(717, [42])
+    guild = Guild([native])
+    guild.member()
+    guild.get_member = guild.members.get
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    await sync.delta(native, 42, False)
+    assert not await db.rows("SELECT * FROM pending_declines")
+    for canceled in (True, False):
+        native.status = discord.EventStatus.scheduled
+        await sync.delta(native, 42, True)
+        await db.write("UPDATE interests SET joined_at=unixepoch()-3600")
+        await sync.delta(native, 42, False)
+        if canceled:
+            native.status = discord.EventStatus.canceled
+        await sync.settle_declines(guild, int(time.time()) + 61)
+        assert len(await db.rows("SELECT 1 FROM reputation_actions WHERE rule_key='late'")) == int(
+            not canceled
+        )
