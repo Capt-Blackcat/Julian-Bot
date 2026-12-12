@@ -287,6 +287,7 @@ async def apply_restore(db, action_id, actor, reason):
 
 async def prune_audit(db):
     async with db.transaction() as conn:
+        await conn.execute("DELETE FROM queue_history WHERE changed_at<unixepoch()-86400")
         await conn.execute(
             "UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',"
             "correlation='' WHERE id IN (SELECT c.id FROM changes c JOIN instance i "

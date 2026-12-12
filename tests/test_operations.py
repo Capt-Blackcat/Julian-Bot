@@ -93,3 +93,53 @@ async def test_dm_panel_rechecks_membership_and_hides_adm_context(db, planner):
     await planner.change_task(tid, 42, owner=44)
     with pytest.raises(UserError, match="недоступна"):
         await view.done.callback(interaction)
+
+
+async def test_queue_history_expires_without_deleting_receipts(db):
+    from eventops.queue_ui import FILTERS, queue_rows
+    from eventops.recovery import prune_audit
+
+    await db.write(
+        "INSERT INTO jobs(key,kind,subject_id,data,status) VALUES"
+        "('old','interest_dm',1,'{}','skipped'),"
+        "('new','interest_dm',2,'{}','skipped'),"
+        "('active','review_setup',3,'{}','queued')"
+    )
+    old = await db.one("SELECT id FROM jobs WHERE key='old'")
+    new = await db.one("SELECT id FROM jobs WHERE key='new'")
+    active = await db.one("SELECT id FROM jobs WHERE key='active'")
+    await db.write(
+        "UPDATE queue_history SET changed_at=unixepoch()-86401 "
+        "WHERE source='jobs' AND entry_key=json_array(?)",
+        (old["id"],),
+    )
+    rows = await queue_rows(db, FILTERS["problems"][1], 0)
+    assert {r["id"] for r in rows if r["source_key"] == "jobs"} == {new["id"]}
+    rows = await queue_rows(db, FILTERS["open"][1], 0)
+    assert active["id"] in {r["id"] for r in rows if r["source_key"] == "jobs"}
+    await prune_audit(db)
+    assert await db.one("SELECT id FROM jobs WHERE key='old'")
+    assert not await db.one(
+        "SELECT 1 FROM queue_history WHERE source='jobs' AND entry_key=json_array(?)",
+        (old["id"],),
+    )
+    await db.write("UPDATE jobs SET status='queued' WHERE key='old'")
+    await db.write("UPDATE jobs SET status='sent' WHERE key='old'")
+    rows = await queue_rows(db, FILTERS["sent"][1], 0)
+    assert old["id"] in {r["id"] for r in rows if r["source_key"] == "jobs"}
+
+
+async def test_queue_history_reminder_keys_are_independent(db):
+    from eventops.queue_ui import FILTERS, queue_rows
+
+    await db.write(
+        "INSERT INTO reminder_deliveries(kind,subject_id,due,minutes,status) VALUES"
+        "('discord:dm:1',123,2000000000,15,'uncertain'),"
+        "('discord:dm:2',123,2000000000,15,'uncertain')"
+    )
+    await db.write(
+        "UPDATE queue_history SET changed_at=unixepoch()-86401 WHERE source='reminder_deliveries'"
+        " AND entry_key=json_array('discord:dm:1',123,2000000000,15)"
+    )
+    rows = await queue_rows(db, FILTERS["problems"][1], 0)
+    assert len([r for r in rows if r["source_key"] == "reminder_deliveries"]) == 1

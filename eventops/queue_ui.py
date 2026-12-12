@@ -6,6 +6,7 @@ from .select_search import SearchableSelect
 from .ui import ResultsView, require_organizer
 
 PAGE_SIZE = 8
+HISTORY_SECONDS = 86400
 FILTERS = {
     "open": ("В очереди", ("queued", "pending", "sending")),
     "sent": ("Доставлено", ("sent",)),
@@ -34,26 +35,35 @@ async def queue_rows(db, statuses, page):
         f"""
         WITH queue AS (
             SELECT 'Сообщение' AS source,id,kind AS target_type,target,status,
-                   retry_at,created AS ordered,operation AS ticket FROM deliveries
+                   retry_at,created AS ordered,operation AS ticket,
+                   'deliveries' AS source_key,json_array(id) AS entry_key FROM deliveries
             UNION ALL
-            SELECT 'Журнал Discord',id,'channel',channel_id,status,retry_at,created,NULL
-            FROM journal_outbox
+            SELECT 'Журнал Discord',id,'channel',channel_id,status,retry_at,created,NULL,
+                   'journal_outbox',json_array(id) FROM journal_outbox
             UNION ALL
-            SELECT 'Сообщество',id,NULL,NULL,status,retry_at,0,NULL FROM jobs
+            SELECT 'Сообщество',id,NULL,NULL,status,retry_at,0,NULL,
+                   'jobs',json_array(id) FROM jobs
             UNION ALL
-            SELECT 'Назначение задачи',id,'dm',user_id,status,0,0,NULL FROM task_assignment_dm
+            SELECT 'Назначение задачи',id,'dm',user_id,status,0,0,NULL,
+                   'task_assignment_dm',json_array(id) FROM task_assignment_dm
             UNION ALL
-            SELECT 'Анонс события',native_id,'channel',channel_id,status,next_attempt,0,NULL
-            FROM event_announcements
+            SELECT 'Анонс события',native_id,'channel',channel_id,status,next_attempt,0,NULL,
+                   'event_announcements',json_array(native_id) FROM event_announcements
             UNION ALL
-            SELECT 'Напоминание',subject_id,NULL,NULL,status,retry_at,due,NULL
+            SELECT 'Напоминание',subject_id,NULL,NULL,status,retry_at,due,NULL,
+                   'reminder_deliveries',json_array(kind,subject_id,due,minutes)
             FROM reminder_deliveries
         )
-        SELECT * FROM queue WHERE status IN ({marks})
-        ORDER BY ordered DESC,id DESC,source,target_type,target,ticket
+        SELECT q.*,h.changed_at FROM queue q LEFT JOIN queue_history h
+            ON h.source=q.source_key AND h.entry_key=q.entry_key
+        WHERE q.status IN ({marks})
+            AND (q.status IN ('queued','pending','sending')
+                 OR h.changed_at>=unixepoch()-?)
+        ORDER BY coalesce(h.changed_at,q.ordered) DESC,q.id DESC,q.source,
+                 q.target_type,q.target,q.ticket
         LIMIT ? OFFSET ?
         """,
-        (*statuses, PAGE_SIZE + 1, page * PAGE_SIZE),
+        (*statuses, HISTORY_SECONDS, PAGE_SIZE + 1, page * PAGE_SIZE),
     )
 
 
@@ -85,7 +95,10 @@ class DeliveryQueue(ResultsView):
             )
         if not rows:
             embed.description = "Записей с этим статусом пока нет."
-        embed.set_footer(text=f"Страница {self.page + 1}")
+        if self.filter != "open":
+            embed.set_footer(text=f"Последние 24 часа · Страница {self.page + 1}")
+        else:
+            embed.set_footer(text=f"Активные отправки · Страница {self.page + 1}")
         picker = SearchableSelect(
             placeholder="Статус доставки",
             row=0,
