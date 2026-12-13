@@ -119,6 +119,7 @@ async def change(
         )
         if case_id and (not case or case["revision"] != expected or not active(case, now)):
             raise UserError("Запись изменилась или закрыта. Открой карточку заново.")
+        entry_id = None
         if action in ("create", "convert"):
             if kind not in KINDS:
                 raise UserError("Выбери тип записи.")
@@ -176,7 +177,7 @@ async def change(
                     and chosen["delta"] != reputation_delta
                 ):
                     raise UserError("Баллы правила изменились. Открой новый предпросмотр.")
-                await ledger_entry(
+                entry_id = await ledger_entry(
                     conn,
                     user,
                     actor,
@@ -185,11 +186,12 @@ async def change(
                     now,
                     source=f"case:{case_id}",
                     notify=notify is None,
+                    log_to_moderation=False,
                 )
             elif kind == "points":
                 from .reputation import ledger_entry
 
-                await ledger_entry(
+                entry_id = await ledger_entry(
                     conn,
                     user,
                     actor,
@@ -198,6 +200,7 @@ async def change(
                     now,
                     source=f"case-points:{case_id}",
                     notify=notify is None,
+                    log_to_moderation=False,
                 )
         else:
             if not case:
@@ -266,6 +269,7 @@ async def change(
                 case_id,
                 action=action,
                 channel=cfg["moderation_channel"],
+                entry_id=entry_id,
             )
         return case_id
 
@@ -358,6 +362,21 @@ async def deliver(bot, guild, job, data):
             f"{ACTIONS[data['action']]} · {KINDS[case['kind']]} #{case['id']}"
             f" · <@{case['user_id']}>"
         )
+        if data.get("entry_id") and data["action"] in ("create", "convert"):
+            entry = await bot.db.one(
+                "SELECT * FROM reputation_actions WHERE id=? AND user_id=? "
+                "AND source_key IN (?,?)",
+                (data["entry_id"], case["user_id"],
+                 f"case:{case['id']}", f"case-points:{case['id']}"),
+            )
+            if entry:
+                author = f"<@{entry['actor_id']}>" if entry["actor_id"] else "Система"
+                content = (
+                    f"<@{case['user_id']}> · {KINDS[case['kind']]} #{case['id']}"
+                    f" · {entry['delta']:+d} · {discord.utils.escape_markdown(entry['rule_name'])}\n"
+                    f"Автор · {author} · <t:{entry['created']}:f>\n"
+                    f"{discord.utils.escape_markdown(entry['reason'])}"
+                )
         await ch.send(content, allowed_mentions=discord.AllowedMentions.none())
     else:
         if case["kind"] == "watch" or case["revision"] != data["revision"]:
