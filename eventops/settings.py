@@ -146,10 +146,15 @@ async def save_settings(bot, guild, actor, revision, updates):
             raise UserError("Для публикаций нужна роль, отдельная от участия и ограничения.")
         if "publication_role_id" in updates and publication:
             role = guild.get_role(publication)
-            if not role or role.is_default() or role.managed or await conn.execute_fetchall(
-                "SELECT role_id FROM managed_roles WHERE role_id=? "
-                "UNION SELECT role_id FROM factions WHERE role_id=?",
-                (publication, publication),
+            if (
+                not role
+                or role.is_default()
+                or role.managed
+                or await conn.execute_fetchall(
+                    "SELECT role_id FROM managed_roles WHERE role_id=? "
+                    "UNION SELECT role_id FROM factions WHERE role_id=?",
+                    (publication, publication),
+                )
             ):
                 raise UserError("Выбери обычную роль, которую Julian не выдаёт участникам.")
         for key in ("event_role_id", "restriction_role_id"):

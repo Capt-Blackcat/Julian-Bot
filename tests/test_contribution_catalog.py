@@ -85,7 +85,9 @@ async def test_unified_contributions_migration(tmp_path, monkeypatch):
 
     db = Database(tmp_path / "previous.sqlite")
     with monkeypatch.context() as old:
-        old.delitem(MIGRATIONS, 40503)
+        for version in list(MIGRATIONS):
+            if version >= 40503:
+                old.delitem(MIGRATIONS, version)
         await db.open()
     try:
         planner = Planner(db)

@@ -1,7 +1,70 @@
 """Последовательные обновления одной базы Julian III."""
 
+# Diagnostic history is separate from durable delivery receipts and deduplication keys.
+_QUEUE_KEYS = {
+    "deliveries": ("id",),
+    "journal_outbox": ("id",),
+    "jobs": ("id",),
+    "task_assignment_dm": ("id",),
+    "event_announcements": ("native_id",),
+    "reminder_deliveries": ("kind", "subject_id", "due", "minutes"),
+}
+
+
+def _queue_history_triggers():
+    for table, columns in _QUEUE_KEYS.items():
+        new = "json_array(" + ",".join(f"NEW.{column}" for column in columns) + ")"
+        old = "json_array(" + ",".join(f"OLD.{column}" for column in columns) + ")"
+        insert = (
+            "INSERT OR REPLACE INTO queue_history(source,entry_key,changed_at) "
+            f"SELECT '{table}',{new},unixepoch() "
+            "WHERE NEW.status NOT IN ('queued','pending','sending');"
+        )
+        delete = f"DELETE FROM queue_history WHERE source='{table}' AND entry_key={old};"
+        yield f"CREATE TRIGGER queue_{table}_insert AFTER INSERT ON {table} BEGIN {insert} END"
+        yield (
+            f"CREATE TRIGGER queue_{table}_status AFTER UPDATE OF status ON {table} "
+            f"WHEN OLD.status IS NOT NEW.status BEGIN {delete} {insert} END"
+        )
+        yield f"CREATE TRIGGER queue_{table}_delete AFTER DELETE ON {table} BEGIN {delete} END"
+
+
+def _failure_triggers():
+    # A queue receipt owns its alert. Reopening or pruning it cancels pending reports.
+    for table, columns in _QUEUE_KEYS.items():
+        match = " AND ".join(
+            f"{column}=json_extract(NEW.entry_key,'$[{i}]')" for i, column in enumerate(columns)
+        )
+        yield f"""CREATE TRIGGER alert_{table} AFTER INSERT ON queue_history
+            WHEN NEW.source='{table}' AND
+                (SELECT failure_channel FROM instance WHERE id=1) IS NOT NULL
+            BEGIN
+                INSERT INTO failure_alerts(source,entry_key,channel_id,status)
+                SELECT NEW.source,NEW.entry_key,(SELECT failure_channel FROM instance WHERE id=1),
+                    status FROM {table} WHERE {match}
+                    AND status IN ('failed','denied','closed_dm','blocked','uncertain');
+            END"""
+
+
 # Each numbered block is committed together with user_version under BEGIN IMMEDIATE.
 MIGRATIONS = {
+    40506: (
+        "ALTER TABLE instance ADD COLUMN failure_channel INTEGER",
+        """CREATE TABLE failure_alerts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,entry_key TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,status TEXT NOT NULL,body TEXT,target TEXT,
+            retry_at INTEGER NOT NULL DEFAULT 0, UNIQUE(source,entry_key),
+            FOREIGN KEY(source,entry_key) REFERENCES queue_history ON DELETE CASCADE)""",
+        *_failure_triggers(),
+    ),
+    40505: (
+        """CREATE TABLE queue_history(
+            source TEXT NOT NULL, entry_key TEXT NOT NULL, changed_at INTEGER NOT NULL,
+            PRIMARY KEY(source,entry_key))""",
+        "CREATE INDEX queue_history_expiry ON queue_history(changed_at)",
+        # Legacy outcomes lack reliable completion timestamps. Start with a clean history.
+        *_queue_history_triggers(),
+    ),
     40504: ("ALTER TABLE instance ADD COLUMN publication_role_id INTEGER",),
     30102: (
         "ALTER TABLE tasks ADD COLUMN conclusion TEXT "

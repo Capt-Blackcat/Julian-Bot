@@ -369,6 +369,7 @@ class Community:
                 if not cur.rowcount:
                     continue
             status = "skipped"
+            notice = None
             try:
                 task = await self.bot.planner.task(job["task_id"])
                 from .domain import assigned_member
@@ -380,13 +381,14 @@ class Community:
                         visible_event = task["side"] == "MEM" or staff(
                             guild, member, self.bot.config.organizer_role_id
                         )
+                        notice = task_notice(
+                            task,
+                            show_context=visible_event,
+                            assigner=f"<@{actor}>" if actor else "Julian",
+                        )
                         await member.send(
                             content=dm_text("📋 Тебе назначили задачу"),
-                            embed=task_notice(
-                                task,
-                                show_context=visible_event,
-                                assigner=f"<@{actor}>" if actor else "Julian",
-                            ),
+                            embed=notice,
                             view=await task_link(self.bot, task["id"], member.id),
                             allowed_mentions=NO_PINGS,
                         )
@@ -398,9 +400,16 @@ class Community:
             except discord.HTTPException as exc:
                 status = "uncertain"
                 log.warning("Task assignment DM %s: %s", job["id"], exc)
-            await self.db.write(
-                "UPDATE task_assignment_dm SET status=? WHERE id=?", (status, job["id"])
-            )
+            from .failures import FAILURES, annotate, preview
+
+            async with self.db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE task_assignment_dm SET status=? WHERE id=?", (status, job["id"])
+                )
+                if notice and status in FAILURES:
+                    await annotate(
+                        conn, "task_assignment_dm", [job["id"]], preview(None, {"embed": notice})
+                    )
 
     async def process(self):
         guild = self.bot.get_guild(self.bot.config.guild_id)
@@ -464,6 +473,16 @@ class Community:
                 await conn.execute(
                     "UPDATE jobs SET status=?,retry_at=? WHERE id=?", (status, retry_at, job["id"])
                 )
+                if job.get("failure_preview") and status in (
+                    "closed_dm",
+                    "uncertain",
+                    "blocked",
+                    "failed",
+                    "denied",
+                ):
+                    from .failures import annotate
+
+                    await annotate(conn, "jobs", [job["id"]], job["failure_preview"])
                 if job["kind"] == "share_own":
                     await conn.execute(
                         "UPDATE profile_shares SET status=? WHERE id=?", (status, job["subject_id"])
@@ -1022,6 +1041,16 @@ class Community:
                 (job["id"],),
             )
             options["nonce"] = f"jul-{job['id']}"
+        if kind in (
+            "review_dm",
+            "roll_call_dm",
+            "event_edited",
+            "event_cancelled",
+            "achievement",
+            "request",
+            "declined",
+        ):
+            job["failure_preview"] = f"{title}\n{blurb}"
         await member.send(
             content=DM_HINT,
             embed=embed,

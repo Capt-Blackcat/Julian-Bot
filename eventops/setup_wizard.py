@@ -42,7 +42,8 @@ SECTIONS = (
         "📣",
         "Анонсы, голосовой канал, отзывы, журнал и поддержка",
         "куда отправлять писать публиковать анонс пост войс голосовой форум лог фидбек канал "
-        "каналы обсуждения отзывы журнал юлиан джулиан бот поддержка modmail переписка лс",
+        "каналы обсуждения отзывы журнал юлиан джулиан бот поддержка modmail переписка лс "
+        "ошибки сбои доставка очередь",
     ),
     (
         "Даты и часовой пояс",
@@ -152,7 +153,7 @@ class SetupWizard(SafeView):
             "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
             "i.native_group_id,i.setup_role_id,i.curator_user_id,"
             "i.moderation_roles,i.moderation_channel,i.publication_role_id, "
-            "i.journal_channel,i.denied_channel_id, "
+            "i.journal_channel,i.failure_channel,i.denied_channel_id, "
             "coalesce(i.restriction_role_id,"
             "(SELECT restriction_role FROM settings WHERE id=1)) AS restriction "
             "FROM instance i WHERE id=1"
@@ -340,6 +341,7 @@ class SetupWizard(SafeView):
         embed.add_field(
             name="Служебные каналы",
             value=f"Действия · {channel(self.values['journal_channel'])}\n"
+            f"Сбои доставки · {channel(self.values['failure_channel'])}\n"
             f"Модерация · {channel(self.values['moderation_channel'])}\n"
             f"Поддержка · {channel(self.values['support_forum_id'])}",
             inline=False,
@@ -348,7 +350,11 @@ class SetupWizard(SafeView):
         async def open_journal(i):
             await i.response.send_modal(JournalChannel(self))
 
+        async def open_failures(i):
+            await i.response.send_modal(JournalChannel(self, failures=True))
+
         self.action("Журнал действий", open_journal, row=3, emoji="📖")
+        self.action("Сбои доставки", open_failures, row=3, emoji="⚠️")
         self.modal("Канал модерации", ModerationSettings, emoji="⚖️")
         self.modal("Анонсы", lambda wizard: AnnouncementForm(wizard, post), emoji="📣")
         self.modal("Голосовой", VoiceForm, emoji="🔊")
@@ -866,12 +872,20 @@ class ModerationSettings(WizardForm, title="Доступ и канал моде�
 
 
 class JournalChannel(WizardForm, title="Журнал действий"):
-    def __init__(self, wizard):
+    def __init__(self, wizard, *, failures=False):
         super().__init__(wizard)
+        self.failures = failures
+        if failures:
+            self.title = "Сбои доставки"
         self.channel = self.field(
             "Закрытый текстовый канал",
-            channel_select([discord.ChannelType.text], wizard.values["journal_channel"]),
-            "Очисти поле, чтобы отключить доставку.",
+            channel_select(
+                [discord.ChannelType.text],
+                wizard.values["failure_channel" if failures else "journal_channel"],
+            ),
+            "Только для кураторов. Здесь будут адресаты и тексты неотправленных сообщений."
+            if failures
+            else "Очисти поле, чтобы отключить доставку.",
         )
 
     async def on_submit(self, i):
@@ -886,15 +900,25 @@ class JournalChannel(WizardForm, title="Журнал действий"):
             raise UserError("Выбери закрытый канал, в который Julian может писать.")
         await self.defer_checked(i)
         async with w.bot.db.transaction() as conn:
+            column = "failure_channel" if self.failures else "journal_channel"
             cur = await conn.execute(
-                "UPDATE instance SET journal_channel=?,revision=revision+1 "
-                "WHERE id=1 AND revision=?",
+                f"UPDATE instance SET {column}=?,revision=revision+1 WHERE id=1 AND revision=?",
                 (ch.id if ch else None, self.revision),
             )
             if not cur.rowcount:
                 raise UserError("Настройки изменились. Открой мастер заново.")
+            if self.failures:
+                await conn.execute(
+                    "DELETE FROM failure_alerts WHERE channel_id IS NOT ?", (ch.id if ch else None,)
+                )
             await record_change(
-                conn, w.user_id, "settings", "journal.channel", "guild", i.guild_id, {}
+                conn,
+                w.user_id,
+                "settings",
+                "failures.channel" if self.failures else "journal.channel",
+                "guild",
+                i.guild_id,
+                {},
             )
         await w.redraw(i)
 

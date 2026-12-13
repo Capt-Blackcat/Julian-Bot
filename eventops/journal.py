@@ -54,6 +54,12 @@ async def flush(bot):
                 "UPDATE journal_outbox SET status='queued',retry_at=? WHERE id=?", (now + 300, key)
             )
         except (discord.HTTPException, TimeoutError, OSError):
-            await bot.db.write("UPDATE journal_outbox SET status='uncertain' WHERE id=?", (key,))
+            from .failures import annotate
+
+            async with bot.db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE journal_outbox SET status='uncertain' WHERE id=?", (key,)
+                )
+                await annotate(conn, "journal_outbox", [key], body)
         else:
             await bot.db.write("DELETE FROM journal_outbox WHERE id=?", (key,))
