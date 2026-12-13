@@ -225,6 +225,9 @@ class EventBot(discord.Client):
             from .journal import flush
 
             await flush(self)
+            from .failures import flush_failures
+
+            await flush_failures(self)
             from .factions import sync_roles
 
             await sync_roles(self)

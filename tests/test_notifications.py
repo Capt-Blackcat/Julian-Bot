@@ -649,3 +649,27 @@ async def test_publication_role_only_delegates_visible_announcement_channels(not
     channel.permissions_for.side_effect = None
     await db.write("UPDATE instance SET publication_role_id=NULL WHERE id=1")
     assert (await publication_destination(bot, guild, 11, actor=actor))[0] is channel
+
+
+async def test_failure_preview_after_final_announcement_attempt(notifications, db, planner):
+    notifier, channels = notifications
+    eid = await planner.create_event(
+        "Встреча", NOW + 86400, None, "Ивент", 42, 42, description="Описание"
+    )
+    await db.write("UPDATE instance SET failure_channel=22")
+    await db.write("UPDATE events SET discord_id=500 WHERE id=?", (eid,))
+    await db.write(
+        """INSERT INTO event_announcements(native_id,event_id,channel_id,role_id)
+        VALUES(500,?,11,7)""",
+        (eid,),
+    )
+    channels[11].send.side_effect = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions"
+    )
+    for attempt in range(4):
+        assert await notifier.post_announcement(500, now=NOW + attempt * 3600) == "pending"
+        assert not await db.one("SELECT 1 FROM failure_alerts")
+    assert await notifier.post_announcement(500, now=NOW + 4 * 3600) == "failed"
+    alert = await db.one("SELECT * FROM failure_alerts")
+    assert alert["channel_id"] == 22 and "Встреча" in alert["body"]
+    assert alert["body"] == channels[11].send.await_args.args[0]

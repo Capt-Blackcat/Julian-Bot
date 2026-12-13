@@ -282,9 +282,14 @@ async def process_delivery(bot):
         except Exception:
             log.exception("Delivery %s failed", row["id"])
             status = "uncertain" if attempted else "failed"
-        await bot.db.write(
-            "UPDATE deliveries SET status=?,retry_at=? WHERE id=?", (status, retry, row["id"])
-        )
+        from .failures import FAILURES, annotate, preview
+
+        async with bot.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE deliveries SET status=?,retry_at=? WHERE id=?", (status, retry, row["id"])
+            )
+            if attempted and status in FAILURES:
+                await annotate(conn, "deliveries", [row["id"]], preview(body, options))
 
 
 class DeliveryConfirmation(SafeView):

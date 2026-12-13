@@ -29,8 +29,34 @@ def _queue_history_triggers():
         yield f"CREATE TRIGGER queue_{table}_delete AFTER DELETE ON {table} BEGIN {delete} END"
 
 
+def _failure_triggers():
+    # A queue receipt owns its alert. Reopening or pruning it cancels pending reports.
+    for table, columns in _QUEUE_KEYS.items():
+        match = " AND ".join(
+            f"{column}=json_extract(NEW.entry_key,'$[{i}]')" for i, column in enumerate(columns)
+        )
+        yield f"""CREATE TRIGGER alert_{table} AFTER INSERT ON queue_history
+            WHEN NEW.source='{table}' AND
+                (SELECT failure_channel FROM instance WHERE id=1) IS NOT NULL
+            BEGIN
+                INSERT INTO failure_alerts(source,entry_key,channel_id,status)
+                SELECT NEW.source,NEW.entry_key,(SELECT failure_channel FROM instance WHERE id=1),
+                    status FROM {table} WHERE {match}
+                    AND status IN ('failed','denied','closed_dm','blocked','uncertain');
+            END"""
+
+
 # Each numbered block is committed together with user_version under BEGIN IMMEDIATE.
 MIGRATIONS = {
+    40506: (
+        "ALTER TABLE instance ADD COLUMN failure_channel INTEGER",
+        """CREATE TABLE failure_alerts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,entry_key TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,status TEXT NOT NULL,body TEXT,target TEXT,
+            retry_at INTEGER NOT NULL DEFAULT 0, UNIQUE(source,entry_key),
+            FOREIGN KEY(source,entry_key) REFERENCES queue_history ON DELETE CASCADE)""",
+        *_failure_triggers(),
+    ),
     40505: (
         """CREATE TABLE queue_history(
             source TEXT NOT NULL, entry_key TEXT NOT NULL, changed_at INTEGER NOT NULL,

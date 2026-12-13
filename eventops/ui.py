@@ -34,6 +34,7 @@ from .notifications import (
     REMINDER_TYPES,
     TEXT_CHANNEL_TYPES,
     delivery_select,
+    destination,
     discord_event_url,
     event_destination,
     event_offsets,

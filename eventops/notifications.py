@@ -383,15 +383,19 @@ class Notifier:
                 (native_id,),
             )
         status, retry_at = "sent", 0
+        body = None
         try:
             channel, role = destination(guild, post["channel_id"], post["role_id"])
             title = discord.utils.escape_mentions(discord.utils.escape_markdown(post["title"]))
             tags, allowed = mention_content(role, [])
             starts = post["starts"]
-            await channel.send(
+            body = (
                 (tags + "\n" if tags else "") + f"📣 **{title}**\nНачало <t:{starts}:F>\n"
                 "Для подписки и записи на участие нажми «Интересно» на карточке Discord.\n"
-                f"{discord_event_url(guild.id, native_id)}",
+                f"{discord_event_url(guild.id, native_id)}"
+            )
+            await channel.send(
+                body,
                 allowed_mentions=allowed,
                 nonce=nonce_for("announcement", native_id),
             )
@@ -405,10 +409,15 @@ class Notifier:
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed announcement %s: %s", native_id, exc)
             status = "uncertain"
-        await self.db.write(
-            "UPDATE event_announcements SET status=?,next_attempt=? WHERE native_id=?",
-            (status, retry_at, native_id),
-        )
+        from .failures import FAILURES, annotate
+
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE event_announcements SET status=?,next_attempt=? WHERE native_id=?",
+                (status, retry_at, native_id),
+            )
+            if body and status in FAILURES:
+                await annotate(conn, "event_announcements", [native_id], body)
         return status
 
     async def subscription_offsets(self, native_id, *, now=None, member=None):
@@ -851,8 +860,22 @@ class Notifier:
         except (discord.HTTPException, OSError, TimeoutError) as exc:
             log.warning("Unconfirmed reminder %s: %s", key, exc)
             status = "uncertain"
-        await self.db.write(
-            "UPDATE reminder_deliveries SET status=?,retry_at=? "
-            "WHERE kind=? AND subject_id=? AND due=? AND minutes=?",
-            (status, retry_at, *key),
-        )
+        from .failures import FAILURES, annotate
+        from .failures import destination as alert_destination
+
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE reminder_deliveries SET status=?,retry_at=? "
+                "WHERE kind=? AND subject_id=? AND due=? AND minutes=?",
+                (status, retry_at, *key),
+            )
+            if status in FAILURES:
+                target = (
+                    alert_destination("channel", channel_id)
+                    if channel_id
+                    else alert_destination("dm", settings.get("user_id"))
+                )
+                body = event_notice(guild.id, kind, row, False, minutes)
+                if role_id and channel_id:
+                    body = f"<@&{role_id}> · {body}"
+                await annotate(conn, "reminder_deliveries", key, body, target)
