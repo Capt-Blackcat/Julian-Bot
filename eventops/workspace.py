@@ -1,18 +1,15 @@
 """Фильтры списков событий и личная панель /я."""
 
 import json
-import time
 
 import discord
 
 from .domain import (
-    ENTRY_NAMES,
     EVENT_SIDE,
     EVENT_STATES,
     TASK_GROUP,
     TASK_STATE_LABELS,
     UserError,
-    entry_kind,
     event_stage,
     task_code,
     task_filter_stage,
@@ -204,7 +201,7 @@ class MyWorkspace(ResultsView):
         self.return_to = return_to
         self.group_filter = self.state_filter = None
         self.sort = "due"
-        self.section = "overview"
+        self.section = "task"
         self.relation = "assigned"
 
     def check(self, interaction):
@@ -272,7 +269,7 @@ class MyWorkspace(ResultsView):
                          OR EXISTS (SELECT 1 FROM attendance WHERE event_id=e.id AND user_id=:uid)
                          OR EXISTS (SELECT 1 FROM contribution_grants
                                     WHERE event_id=e.id AND user_id=:uid)) AS participating
-                    FROM events e WHERE e.archived=0 AND (:admin OR e.project=0)
+                    FROM events e WHERE e.archived=0 AND e.id>0 AND (:admin OR e.project=0)
                     AND (:admin OR ({EVENT_SIDE}='MEM' AND
                         (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
                             WHERE event_id=e.id AND user_id=:uid AND status='present'))))
@@ -335,74 +332,6 @@ class MyWorkspace(ResultsView):
             row["short_name"] = f"{task_code(row, row['side'])} · {row['title']}"
         return rows
 
-    def summary(self, embed, tasks, events, deadlines):
-        now = int(time.time())
-        active = sorted(
-            (
-                r
-                for r in tasks
-                if r["assigned"]
-                and r["display_state"] not in ("done", "canceled")
-                and r["parent_state"] not in ("done", "canceled")
-            ),
-            key=lambda r: (r["deadline"] is None, r["deadline"] or 0, r["id"]),
-        )
-        upcoming = sorted(
-            (
-                r
-                for r in events
-                if r["starts"]
-                and r["starts"] >= now
-                and r["state"] not in ("done", "canceled")
-                and not r["project"]
-            ),
-            key=lambda r: (r["starts"], r["id"]),
-        )
-        groups = [
-            ("⏳ Активное с дедлайном", deadlines),
-            ("📋 Мои активные задачи без срока", active),
-            ("🗓 Предстоящие миты и события" if self.admin else "🗓 Предстоящие события", upcoming),
-            ("📌 Другие назначения", events),
-        ]
-        seen = set()
-        sections = []
-        # Show upcoming events together, including those with a deadline.
-        upcoming_ids = {r["id"] for r in upcoming}
-        for label, rows in groups:
-            unique = []
-            for row in rows:
-                if rows is deadlines and row["kind"] == "event" and row["id"] in upcoming_ids:
-                    continue
-                key = (row["kind"], row["id"])
-                if key not in seen:
-                    unique.append(row)
-                    seen.add(key)
-            sections.append((label, unique))
-        page_size = 2
-        total = max(1, max((len(rows) + page_size - 1) // page_size for _, rows in sections))
-        self.page = min(self.page, total - 1)
-        for label, rows in sections:
-            lines = []
-            for row in rows[self.page * page_size : (self.page + 1) * page_size]:
-                due = f" · срок <t:{row['deadline']}:d>" if row["deadline"] else ""
-                start = (
-                    f" · <t:{row['starts']}:f>" if row["kind"] == "event" and row["starts"] else ""
-                )
-                kind = (
-                    ENTRY_NAMES[entry_kind(row)].capitalize() + " · "
-                    if row["kind"] == "event"
-                    else ""
-                )
-                lines.append(
-                    f"**{kind}{escaped(row['short_name'])[:220]}**{start}{due}\n"
-                    f"{row['label']} · {row['relation']}"
-                )
-            embed.add_field(
-                name=f"{label} · {len(rows)}", value="\n".join(lines) or "—", inline=False
-            )
-        self.page_controls(total, row=3)
-        embed.set_footer(text=f"Сводка · {self.page + 1}/{total}")
-
     async def render(self):
         from .dashboard import OrganizerDashboard, action
 
@@ -414,7 +343,9 @@ class MyWorkspace(ResultsView):
         from .domain import member_roles
 
         roles = await member_roles(self.bot, self.user_id)
-        tasks = await self.records("task", roles) if self.section != "event" else []
+        tasks = (
+            await self.records("task", roles) if self.section not in ("event", "project") else []
+        )
         tasks = [
             r
             for r in tasks
@@ -427,12 +358,20 @@ class MyWorkspace(ResultsView):
                 )
             )
         ]
-        events = await self.records("event", roles) if self.section != "task" else []
+        events = (
+            await self.records("event", roles)
+            if self.section in ("event", "project", "due")
+            else []
+        )
         events = [
             r
             for r in events
-            if (self.section == "event" or not r["project"])
-            and r[self.relation if self.section == "event" else "assigned"]
+            if (
+                r["project"] and self.admin and (r["created"] or r["assigned"])
+                if self.section == "project"
+                else not r["project"]
+                and r[self.relation if self.section == "event" else "assigned"]
+            )
             and (self.state_filter or r["state"] not in ("done", "canceled"))
         ]
         deadlines = sorted(
@@ -443,21 +382,26 @@ class MyWorkspace(ResultsView):
             ),
             key=lambda row: row["deadline"],
         )
-        if self.section == "overview":
-            self.summary(embed, tasks, events, deadlines)
-        else:
-            rows = filter_rows(
-                {"task": tasks, "event": events, "due": deadlines}[self.section], self
-            )
-            self.add_records(embed, rows)
+        if self.section == "project":
+            embed.title = "📁 Мои проекты"
+        if self.section == "task":
+            embed.title = {
+                "assigned": "📋 Назначено мне",
+                "created_by_me": "📝 Создано мной",
+                "delegated": "📤 Назначено мной",
+            }[self.relation]
+        rows = filter_rows(
+            {"task": tasks, "event": events, "project": events, "due": deadlines}[self.section],
+            self,
+        )
+        self.add_records(embed, rows)
 
         sections = [
             ("Задачи", "📋", "task"),
             ("Миты и события" if self.admin else "События", "🗓", "event"),
         ]
-        sections = [("Сводка", "🧭", "overview"), *sections]
         if self.admin:
-            sections.append(("Дедлайны", "⏳", "due"))
+            sections.extend([("Проекты", "📁", "project"), ("Дедлайны", "⏳", "due")])
         for label, emoji, section in sections:
 
             async def flip(interaction, target=section):
@@ -471,13 +415,11 @@ class MyWorkspace(ResultsView):
             button = action(self, label, emoji, 1, flip, primary=section == self.section)
             button.disabled = section == self.section
 
-        if self.section != "overview":
+        async def open_filter(interaction):
+            self.check(interaction)
+            await open_filters(interaction, self, personal=True)
 
-            async def open_filter(interaction):
-                self.check(interaction)
-                await open_filters(interaction, self, personal=True)
-
-            action(self, "Фильтры", "🔎", 1, open_filter)
+        action(self, "Фильтры", "🔎", 1, open_filter)
         from .reputation_ui import PersonalReputation
 
         async def reputation(i):
@@ -532,7 +474,13 @@ class MyWorkspace(ResultsView):
                 kind, item_id = value.split(":")
                 if kind == "event":
                     require_organizer(self.bot, interaction, user_id=uid)
-                    view = TaskView(self.bot, uid, int(item_id), return_to=self)
+                    view = TaskView(
+                        self.bot,
+                        uid,
+                        int(item_id),
+                        return_to=self,
+                        tasks_only=self.section == "project",
+                    )
                 elif self.admin:
                     require_organizer(self.bot, interaction, user_id=uid)
                     view = TaskSettings(self.bot, uid, int(item_id))

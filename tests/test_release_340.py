@@ -67,7 +67,7 @@ async def test_slash_and_stale_admin_controls_recheck_current_role(tmp_path):
         await mine.callback(interaction)
         reply = interaction.followup.send.await_args.kwargs
         assert isinstance(reply["view"], MyWorkspace)
-        assert reply["view"].section == "overview"
+        assert reply["view"].section == "task"
         await adm.get_command("панель").callback(interaction)
         panel = interaction.followup.send.await_args.kwargs["view"]
         assert isinstance(panel, OrganizerDashboard)
@@ -319,6 +319,15 @@ async def test_personal_overview_context_menu_and_finish_lookup(tmp_path):
         )
         from eventops.ui import EventsView, TaskView
 
+        projects = bot.tree.get_command("с").get_command("проекты")
+        await bot.planner.add_group("Разработка", "ADM", actor=40)
+        pid = await bot.planner.create_event(
+            "Переезд", None, None, "Разработка", 40, 40, project=True, description="Этапы"
+        )
+        choices = await projects._params["проект"].autocomplete(i, "пере")
+        assert choices[0].value == f"#{pid}"
+        await projects.callback(i, choices[0].value)
+        assert i.followup.send.await_args.kwargs["view"].event_id == pid
         catalog = bot.tree.get_command("с").get_command("события")
         await catalog.callback(i, "встреч")
         card = i.followup.send.await_args.kwargs["view"]
@@ -327,7 +336,9 @@ async def test_personal_overview_context_menu_and_finish_lookup(tmp_path):
         assert isinstance(i.followup.send.await_args.kwargs["view"], EventsView)
         view = MyWorkspace(bot, 40, admin=True)
         text = str((await view.render()).to_dict())
-        assert "Делегировано" not in text and "Моя встреча" in text
+        assert "Делегировано" not in text and "Моя встреча" not in text
+        view.section = "event"
+        assert "Моя встреча" in str((await view.render()).to_dict())
         view.section, view.relation = "event", "delegated"
         assert "Делегировано" in str((await view.render()).to_dict())
         await bot.planner.edit_event(eid, 40, state="done")

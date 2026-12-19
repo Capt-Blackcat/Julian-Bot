@@ -160,7 +160,15 @@ def install_commands(bot):
                 if query.casefold() in (r["title"].casefold(), task_code(r, r["side"]).casefold())
             ]
             matches = exact or matches
-            if len(matches) != 1:
+            if len(matches) > 1:
+                choices = AssignedView(
+                    bot, interaction.user.id, task_ids={r["id"] for r in matches}
+                )
+                await interaction.followup.send(
+                    embed=await choices.render(), view=choices, ephemeral=True
+                )
+                return
+            if not matches:
                 raise UserError("Выбери задачу из подсказок по номеру, названию или коду.")
             number = matches[0]["id"]
         view = TaskSettings(bot, interaction.user.id, number)
@@ -597,11 +605,12 @@ def install_commands(bot):
     meets.autocomplete("поиск")(entry_suggestions("meet"))
 
     @org.command(name="проекты", description="Проекты ADM")
-    async def projects(interaction: discord.Interaction, поиск: str | None = None):
+    @app_commands.describe(проект="Номер, полный код или название проекта")
+    async def projects(interaction: discord.Interaction, проект: str | None = None):
         await privileged(bot, interaction)
-        await send_event_list(bot, interaction, поиск or "", kind="project")
+        await send_event_list(bot, interaction, проект or "", kind="project")
 
-    projects.autocomplete("поиск")(entry_suggestions("project"))
+    projects.autocomplete("проект")(entry_suggestions("project"))
 
     org.command(name="календарь", description="Календарь")(show)
 
@@ -642,7 +651,12 @@ def install_commands(bot):
             admin=admin,
             return_to=None if admin else MemberCabinet(bot, interaction.user.id),
         )
-        await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+        from .live_tasks import track_panel
+
+        message = await interaction.followup.send(
+            embed=await view.render(), view=view, ephemeral=True
+        )
+        track_panel(view, message)
 
     @org.command(name="панель", description="Панель организатора")
     async def organizer_panel(interaction: discord.Interaction):
@@ -721,8 +735,9 @@ def install_commands(bot):
 class AssignedView(ResultsView):
     section = "task"
 
-    def __init__(self, bot, user_id, owner_id=None, *, return_to=None):
+    def __init__(self, bot, user_id, owner_id=None, *, return_to=None, task_ids=None):
         super().__init__(bot, user_id)
+        self.task_ids = task_ids
         self.assignee_filter = owner_id
         self.assignee_role = False
         self.state_filter = self.group_filter = None
@@ -738,6 +753,8 @@ class AssignedView(ResultsView):
         user = self.assignee_filter if not self.assignee_role else None
         roles = await member_roles(self.bot, user) if user else ()
         rows = await self.bot.planner.assigned_tasks(user, roles=roles)
+        if self.task_ids is not None:
+            rows = [r for r in rows if r["id"] in self.task_ids]
         if self.assignee_role:
             rows = [r for r in rows if self.assignee_filter in role_ids(r)]
         for row in rows:

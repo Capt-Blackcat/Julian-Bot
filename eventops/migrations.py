@@ -47,7 +47,38 @@ def _failure_triggers():
 
 
 # Each numbered block is committed together with user_version under BEGIN IMMEDIATE.
+JOURNAL_TRIGGER = """CREATE TRIGGER route_journal AFTER INSERT ON changes BEGIN
+            INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id,
+                undo_id,fields)
+            SELECT journal_channel,NEW.actor_id,NEW.operation,NEW.object_type,NEW.object_id,NEW.id,
+            rtrim(coalesce(
+              CASE WHEN NEW.object_type IN ('event','task','group') THEN
+                   substr(coalesce(json_extract(NEW.detail,'$.title.now'),
+                   CASE WHEN json_type(NEW.detail,'$.title')='text'
+                       THEN json_extract(NEW.detail,'$.title') END),1,160)
+              WHEN NEW.operation='delivery.enqueue' THEN
+                   'Получателей: '||json_extract(NEW.detail,'$.recipients') END || ' · ','') ||
+              coalesce((SELECT group_concat(key,', ') FROM json_each(NEW.detail)
+             WHERE key IN ('title','description','state','deadline','starts','ends',
+                'assignees','roles')),''),' ·')
+            FROM instance WHERE id=1 AND journal_channel IS NOT NULL;
+            DELETE FROM changes WHERE object_type=NEW.object_type AND object_id=NEW.object_id
+            AND operation='revision' AND id!=NEW.id;
+            UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',
+            correlation=''
+            WHERE id=NEW.id AND operation NOT IN ('event.archive','event.edit','task.edit',
+            'task.archive',
+            'group.delete','group.rename','character.delete','character.edit',
+            'preset.edit','preset.delete',
+            'contribution.edit','contribution.delete','achievement.delete','achievement.edit');
+            END"""
+
+
 MIGRATIONS = {
+    40508: (
+        "DROP TRIGGER route_journal",
+        JOURNAL_TRIGGER.replace("'task.archive',", "'task.archive','task.move',"),
+    ),
     40507: ("ALTER TABLE tasks ADD COLUMN role_assigners TEXT NOT NULL DEFAULT '{}'",),
     40506: (
         "ALTER TABLE instance ADD COLUMN failure_channel INTEGER",
@@ -638,31 +669,7 @@ MIGRATIONS = {
             'preset.edit','preset.delete',
             'contribution.edit','contribution.delete','achievement.delete','achievement.edit')
             OR created<=unixepoch()-86400*(SELECT undo_days FROM instance WHERE id=1)""",
-        """CREATE TRIGGER route_journal AFTER INSERT ON changes BEGIN
-            INSERT INTO journal_outbox(channel_id,actor_id,operation,object_type,object_id,
-                undo_id,fields)
-            SELECT journal_channel,NEW.actor_id,NEW.operation,NEW.object_type,NEW.object_id,NEW.id,
-            rtrim(coalesce(
-              CASE WHEN NEW.object_type IN ('event','task','group') THEN
-                   substr(coalesce(json_extract(NEW.detail,'$.title.now'),
-                   CASE WHEN json_type(NEW.detail,'$.title')='text'
-                       THEN json_extract(NEW.detail,'$.title') END),1,160)
-              WHEN NEW.operation='delivery.enqueue' THEN
-                   'Получателей: '||json_extract(NEW.detail,'$.recipients') END || ' · ','') ||
-              coalesce((SELECT group_concat(key,', ') FROM json_each(NEW.detail)
-             WHERE key IN ('title','description','state','deadline','starts','ends',
-                'assignees','roles')),''),' ·')
-            FROM instance WHERE id=1 AND journal_channel IS NOT NULL;
-            DELETE FROM changes WHERE object_type=NEW.object_type AND object_id=NEW.object_id
-            AND operation='revision' AND id!=NEW.id;
-            UPDATE changes SET actor_id=NULL,category='',operation='revision',detail='{}',
-            correlation=''
-            WHERE id=NEW.id AND operation NOT IN ('event.archive','event.edit','task.edit',
-            'task.archive',
-            'group.delete','group.rename','character.delete','character.edit',
-            'preset.edit','preset.delete',
-            'contribution.edit','contribution.delete','achievement.delete','achievement.edit');
-            END""",
+        JOURNAL_TRIGGER,
         """CREATE TRIGGER delivery_result AFTER UPDATE OF status ON deliveries
             WHEN NEW.status IN ('sent','failed','uncertain','denied','closed_dm')
             AND OLD.status!=NEW.status

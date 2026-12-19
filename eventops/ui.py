@@ -403,8 +403,11 @@ def ordered_tasks(rows, expanded):
 
 
 async def replace_view(interaction, view):
+    from .live_tasks import track_panel
+
     await interaction.response.defer()
-    await interaction.edit_original_response(embed=await view.render(), view=view)
+    message = await interaction.edit_original_response(embed=await view.render(), view=view)
+    track_panel(view, message)
 
 
 def add_back_button(view, target, *, label, row, close=False):
@@ -905,6 +908,9 @@ class TaskView(SafeView):
             )
 
         if event["side"] == "ADM":
+            if event["id"] < 0:
+                embed.title = "📋 Без проекта · " + display_groups(event)
+                return embed
             if event["project"]:
                 send = discord.ui.Button(
                     label="Отправить проект",
@@ -2068,6 +2074,13 @@ class TaskSettings(SafeView):
         self.communication = False
         self.controls = tuple(self.children)
 
+    @discord.ui.button(label="Переместить", emoji="📦", row=0)
+    async def move(self, interaction, button):
+        from .move_ui import Destinations
+
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await replace_view(interaction, Destinations(self))
+
     @discord.ui.button(label="Клонировать", emoji="📋", row=0)
     async def clone(self, interaction, button):
         from .clone_ui import open_clone
@@ -2109,6 +2122,8 @@ class TaskSettings(SafeView):
         task = await self.load_task()
         if not self.communication:
             add_task_stage(self, task, row=1)
+        if task["side"] != "ADM":
+            self.remove_item(self.move)
         activity = await self.bot.db.rows(
             "SELECT action, count(*) AS total FROM audit WHERE task_id=? "
             "AND action IN ('task.block','note') GROUP BY action",
@@ -2142,6 +2157,13 @@ class TaskSettings(SafeView):
         if task["side"] == "ADM":
             embed.title = f"{task_code(task)} · {task['title']}"[:256]
             self.back.label = "К списку задач"
+            if task["event_id"] < 0:
+                embed.description = (
+                    "**Без проекта** · "
+                    + escaped(task["group_name"])
+                    + "\n"
+                    + embed.description.split("\n", 1)[1]
+                )
             neighbors = await self.bot.planner.task_neighbors(task)
             if neighbors and not self.communication:
                 jump = discord.ui.Button(label=f"Связанные задачи · {len(neighbors)}", row=4)
@@ -2200,12 +2222,17 @@ class TaskSettings(SafeView):
     async def back(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
         task = await self.load_task()
+        if self.event_view and self.event_view.event_id != task["event_id"]:
+            self.event_view = None
         card = self.event_view or TaskView(
             self.bot, self.user_id, task["event_id"], tasks_only=True
         )
-        await interaction.edit_original_response(
+        from .live_tasks import track_panel
+
+        message = await interaction.edit_original_response(
             embed=await card.render(focus_task_id=self.task_id), view=card
         )
+        track_panel(card, message)
 
     @discord.ui.button(label="Напоминания", emoji="🔔", row=2)
     async def reminders(self, interaction, button):
@@ -2746,7 +2773,7 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
     rows = await bot.planner.all_events()
     value = query.strip().casefold()
     number = event_number(value)
-    return [
+    matches = [
         row
         for row in rows
         if (not kind or entry_kind(row) == kind)
@@ -2758,29 +2785,31 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
         )
     ]
 
+    if kind and value:
+        exact = [
+            r for r in matches if r["id"] == number or task_code(r, r["side"]).casefold() == value
+        ]
+        return exact or matches
+    return matches
+
 
 async def send_event_list(bot, interaction, query="", *, kind="event"):
     require_organizer(bot, interaction)
     view = EventsView(bot, interaction.user.id, query, kind=kind)
     if query.strip():
-        from .domain import task_code
-
         rows = await matching_events(bot, query, kind=kind)
-        key = query.strip().casefold()
-        exact = [
-            r
-            for r in rows
-            if r["id"] == event_number(key) or task_code(r, r["side"]).casefold() == key
-        ]
-        if len(exact or rows) == 1:
+        if len(rows) == 1:
             view = TaskView(
                 bot,
                 interaction.user.id,
-                (exact or rows)[0]["id"],
+                rows[0]["id"],
                 tasks_only=kind == "project",
                 return_to=EventsView(bot, interaction.user.id, "", kind=kind),
             )
-    await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+    from .live_tasks import track_panel
+
+    message = await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+    track_panel(view, message)
 
 
 AUDIT_ACTIONS = {
@@ -2794,6 +2823,7 @@ AUDIT_ACTIONS = {
     "event.cancel": "Событие отменено",
     "task.create": "Добавлена задача",
     "task.edit": "Изменена задача",
+    "task.move": "Перенос задачи",
     "task.block": "Проблема с задачей",
     "task.archive": "Удалены задачи",
     "task.reminders": "Изменены напоминания задачи",

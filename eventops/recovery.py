@@ -31,6 +31,7 @@ RESTORABLE = {
     "event.edit",
     "task.edit",
     "task.archive",
+    "task.move",
     "group.delete",
     "group.rename",
     "character.delete",
@@ -176,7 +177,11 @@ async def apply_restore(db, action_id, actor, reason):
         pk = row["object_id"]
         op = row["operation"]
         detail = json.loads(row["detail"])
-        if op == "task.archive":
+        if op == "task.move":
+            from .task_move import undo_move
+
+            await undo_move(conn, detail, actor)
+        elif op == "task.archive":
             await restore_tree(conn, row, detail)
         elif op == "event.archive":
             valid = await fetch_one(
@@ -283,6 +288,8 @@ async def apply_restore(db, action_id, actor, reason):
             pk,
             {"action_id": action_id, "reason": reason},
         )
+        if op == "task.move":
+            return {detail["source"]["id"], detail["target"]["id"]}
 
 
 async def prune_audit(db):
