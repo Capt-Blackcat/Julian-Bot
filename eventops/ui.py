@@ -354,11 +354,11 @@ class CalendarView(SafeView):
                 search_options=options,
             )
 
-            async def choose(interaction):
+            async def choose(interaction, value):
                 await interaction.response.defer(ephemeral=True)
-                await send_tasks(self.bot, interaction, int(select.values[0]))
+                await send_tasks(self.bot, interaction, int(value))
 
-            select.callback = choose
+            select.navigate(choose)
             self.add_item(select)
         for label, delta in [("←", -1), ("Обновить", 0), ("→", 1)]:
             button = discord.ui.Button(
@@ -808,12 +808,12 @@ class TaskView(SafeView):
                 ],
             )
 
-            async def choose(interaction):
-                self.selected = int(select.values[0])
+            async def choose(interaction, value):
+                self.selected = int(value)
                 embed = await self.render(focus_task_id=self.selected if select.query else None)
                 await interaction.response.edit_message(embed=embed, view=self)
 
-            select.callback = choose
+            select.navigate(choose)
             self.add_item(select)
         chosen = next((r for r, _ in page_rows if r["id"] == self.selected), None)
         if chosen:
@@ -1854,8 +1854,8 @@ def add_event_picker(view, rows, *, in_place=False):
         search_options=options,
     )
 
-    async def choose(interaction):
-        event_id = int(select.values[0])
+    async def choose(interaction, value):
+        event_id = int(value)
         if in_place:
             card = TaskView(
                 view.bot,
@@ -1869,7 +1869,7 @@ def add_event_picker(view, rows, *, in_place=False):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await send_tasks(view.bot, interaction, event_id)
 
-    select.callback = choose
+    select.navigate(choose)
     view.add_item(select)
 
 
@@ -2630,12 +2630,12 @@ class GroupsView(ResultsView):
             )
             choices = {str(row["id"]): row for row in groups}
 
-            async def choose(interaction):
+            async def choose(interaction, value):
                 view = EventsView(
                     self.bot,
                     self.user_id,
                     "",
-                    group=choices[menu.values[0]],
+                    group=choices[value],
                     return_to=self,
                     kind=self.kind,
                 )
@@ -2645,7 +2645,7 @@ class GroupsView(ResultsView):
                     return
                 await replace_view(interaction, view)
 
-            menu.callback = choose
+            menu.navigate(choose)
             self.add_item(menu)
         if total > 1:
             self.page_controls(total)
@@ -2762,6 +2762,24 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
 async def send_event_list(bot, interaction, query="", *, kind="event"):
     require_organizer(bot, interaction)
     view = EventsView(bot, interaction.user.id, query, kind=kind)
+    if query.strip():
+        from .domain import task_code
+
+        rows = await matching_events(bot, query, kind=kind)
+        key = query.strip().casefold()
+        exact = [
+            r
+            for r in rows
+            if r["id"] == event_number(key) or task_code(r, r["side"]).casefold() == key
+        ]
+        if len(exact or rows) == 1:
+            view = TaskView(
+                bot,
+                interaction.user.id,
+                (exact or rows)[0]["id"],
+                tasks_only=kind == "project",
+                return_to=EventsView(bot, interaction.user.id, "", kind=kind),
+            )
     await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
 
 

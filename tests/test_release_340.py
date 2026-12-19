@@ -317,6 +317,14 @@ async def test_personal_overview_context_menu_and_finish_lookup(tmp_path):
         eid = await bot.planner.create_event(
             "Моя встреча", None, None, "События", 40, 41, description="Встреча"
         )
+        from eventops.ui import EventsView, TaskView
+
+        catalog = bot.tree.get_command("с").get_command("события")
+        await catalog.callback(i, "встреч")
+        card = i.followup.send.await_args.kwargs["view"]
+        assert isinstance(card, TaskView) and card.event_id == eid
+        await catalog.callback(i, "")
+        assert isinstance(i.followup.send.await_args.kwargs["view"], EventsView)
         view = MyWorkspace(bot, 40, admin=True)
         text = str((await view.render()).to_dict())
         assert "Делегировано" not in text and "Моя встреча" in text

@@ -38,10 +38,15 @@ async def test_search_across_picker_pages_and_rechecks_view_access():
     form.query._value = "елкой"
     await form.on_submit(click)
     assert [option["value"] for option in select.to_component_dict()["options"]] == ["25", SEARCH]
+    open_result = AsyncMock()
+    select.navigate(open_result)
+    await form.on_submit(click)
+    open_result.assert_awaited_once_with(click, "25")
     click.user.roles = []
     click.response.edit_message.reset_mock()
     await form.on_submit(click)
     click.response.edit_message.assert_not_awaited()
+    open_result.assert_awaited_once()
 
 
 async def test_modal_search_preserves_text_and_calls_submit_only_after_choice():

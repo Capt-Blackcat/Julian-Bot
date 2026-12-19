@@ -16,6 +16,9 @@ SECTIONS = {
 }
 
 
+DEFAULT_SECTIONS = ("репутация", "статистика", "ачивки", "звёзды", "персонажи")
+
+
 def parse_layout(text):
     sections = []
     for spec in filter(str.strip, text.split(",")):
@@ -56,12 +59,12 @@ def select_fields(snapshot, layout):
             result["public_violations"] = snapshot.get("public_violations", "")
             continue
         if key == "counts":
-            result[key] = dict(list((k, v) for k, v in snapshot[key].items() if v)[:limit])
+            result[key] = {k: v for k, v in snapshot[key].items() if v}
         elif ids:
             lookup = {r["id"]: r for r in snapshot[key]}
             result[key] = [lookup[i] for i in ids if i in lookup]
         else:
-            result[key] = snapshot[key][:limit]
+            result[key] = snapshot[key][:limit] if key == "events" else snapshot[key]
     return result
 
 

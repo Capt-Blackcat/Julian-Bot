@@ -103,9 +103,9 @@ class ListFilter(SearchableModal, title="Фильтры"):
                     discord.SelectOption(label=label, value=key, default=view.relation == key)
                     for key, label in (
                         (
-                            ("assigned", "Отвечаю я"),
+                            ("assigned", "Назначены мне"),
                             ("created_by_me", "Созданы мной"),
-                            ("delegated", "Назначены мной другим"),
+                            ("delegated", "Назначены мной"),
                         )
                         if tasks
                         else [("assigned", "Отвечаю я"), ("participating", "Участвую")]
@@ -236,6 +236,13 @@ class MyWorkspace(ResultsView):
             "(SELECT value FROM json_each(:roles)))"
         )
         event_role = task_role.replace("t.role_ids", "e.role_ids")
+        # A later edit to another role must not change who assigned this one.
+        role_actor = """coalesce(json_extract(t.role_assigners,'$.'||role.value),t.creator_id)"""
+        incoming_role = f"""EXISTS (SELECT 1 FROM json_each(t.role_ids) role
+            WHERE role.value IN (SELECT value FROM json_each(:roles))
+            AND {role_actor} IS NOT :uid)"""
+        outgoing_role = f"""EXISTS (SELECT 1 FROM json_each(t.role_ids) role
+            WHERE {role_actor}=:uid)"""
         membership = (
             "(SELECT json_group_array(m.group_id) FROM event_groups m WHERE m.event_id=e.id)"
         )
@@ -293,17 +300,18 @@ class MyWorkspace(ResultsView):
                 SELECT t.id,t.title,t.state,t.conclusion,t.problem,t.deadline,{EVENT_SIDE} AS side,
                        {TASK_GROUP}, e.state AS parent_state, t.creator_id=:uid AS created_by_me,
                        EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id=t.id
-                           AND a.assigned_by=:uid AND a.user_id!=:uid)
-                       OR (t.creator_id=:uid AND t.role_ids!='[]') AS delegated,
+                           AND a.assigned_by=:uid)
+                       OR {outgoing_role} AS delegated,
                        CASE WHEN :admin OR {EVENT_SIDE}='MEM' THEN e.starts END AS starts,
                        {membership} AS groups,
                        (SELECT assigned_by FROM task_assignees
                         WHERE task_id=t.id AND user_id=:uid) AS assigner,
                        EXISTS (SELECT 1 FROM task_assignees
-                        WHERE task_id=t.id AND user_id=:uid) OR {task_role} AS assigned
+                        WHERE task_id=t.id AND user_id=:uid AND assigned_by IS NOT :uid)
+                        OR {incoming_role} AS assigned
                 FROM tasks t JOIN events e ON e.id=t.event_id
                 WHERE t.archived=0 AND e.archived=0 AND (
-                    (:admin AND t.creator_id=:uid) OR {task_role} OR EXISTS (
+                    (:admin AND (t.creator_id=:uid OR {outgoing_role})) OR {task_role} OR EXISTS (
                         SELECT 1 FROM task_assignees a WHERE a.task_id=t.id
                         AND (a.user_id=:uid OR (:admin AND a.assigned_by=:uid))))
                 """,
@@ -318,7 +326,7 @@ class MyWorkspace(ResultsView):
                     if row["created_by_me"]:
                         row["relation"] += " · создано мной"
                     if row["delegated"]:
-                        row["relation"] += " · назначено мной другим"
+                        row["relation"] += " · назначено мной"
                 if row["assigner"]:
                     row["relation"] += f" · назначил <@{row['assigner']}>"
         for row in rows:
@@ -413,14 +421,18 @@ class MyWorkspace(ResultsView):
             if r[self.relation if self.section == "task" else "assigned"]
             and (
                 self.state_filter in ("done", "canceled")
-                or (r["state"] != "done" and r["parent_state"] not in ("done", "canceled"))
+                or (
+                    r["display_state"] not in ("done", "canceled")
+                    and r["parent_state"] not in ("done", "canceled")
+                )
             )
         ]
         events = await self.records("event", roles) if self.section != "task" else []
         events = [
             r
             for r in events
-            if r[self.relation if self.section == "event" else "assigned"]
+            if (self.section == "event" or not r["project"])
+            and r[self.relation if self.section == "event" else "assigned"]
             and (self.state_filter or r["state"] not in ("done", "canceled"))
         ]
         deadlines = sorted(
@@ -515,9 +527,9 @@ class MyWorkspace(ResultsView):
                 search_options=options,
             )
 
-            async def open_item(interaction):
+            async def open_item(interaction, value):
                 self.check(interaction)
-                kind, item_id = picker.values[0].split(":")
+                kind, item_id = value.split(":")
                 if kind == "event":
                     require_organizer(self.bot, interaction, user_id=uid)
                     view = TaskView(self.bot, uid, int(item_id), return_to=self)
@@ -530,7 +542,7 @@ class MyWorkspace(ResultsView):
                     )
                 await replace_view(interaction, view)
 
-            picker.callback = open_item
+            picker.navigate(open_item)
             self.add_item(picker)
         self.page_controls(total, row=3)
         embed.set_footer(text=f"{self.page + 1}/{total} · всего {len(rows)}")

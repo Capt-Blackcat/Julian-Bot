@@ -7,7 +7,7 @@ from .attendance import reputation_name
 from .community import postable_channel
 from .community_ui import CommunityView, ProfileView, profile_embed
 from .domain import UserError
-from .profile_layout import SECTIONS, select_fields
+from .profile_layout import DEFAULT_SECTIONS, SECTIONS, select_fields
 from .profiles import checked_emoji
 from .select_search import SearchableSelect
 from .settings import format_settings, load_settings
@@ -179,13 +179,13 @@ class OrganizerCatalog(ResultsView):
                 search_options=options,
             )
 
-            async def select(interaction):
+            async def select(interaction, value):
                 require_organizer(self.bot, interaction, user_id=self.user_id)
-                self.selected = int(picker.values[0])
+                self.selected = int(value)
                 self.focus = True
                 await replace_view(interaction, self)
 
-            picker.callback = select
+            picker.navigate(select)
             self.add_item(picker)
         self.page_controls(total)
         add_back_button(self, self.parent, label="К панели", row=1)
@@ -541,16 +541,21 @@ class MemberCabinet(CommunityView):
         uid = self.user_id
         snapshot = await self.bot.community.profiles.snapshot(uid)
         self.clear_items()
-        reputation = snapshot["reputation"]
-        embed = discord.Embed(title="Личный кабинет", color=MEM_COLOR)
-        dashboard_metrics(
-            embed,
-            ("⚖️ Репутация", f"{reputation_name(reputation)} · {reputation['score']:+d}"),
-            ("🗓 Посещено", snapshot["counts"]["player"]),
-            ("🎭 Персонажи", len(snapshot["characters"])),
-            ("🏆 Достижения", len(snapshot["achievements"])),
-        )
-        embed.set_footer(text="MEM · видно только тебе")
+        if isinstance(self, MemberGuide):
+            reputation = snapshot["reputation"]
+            embed = discord.Embed(title="Личный кабинет", color=MEM_COLOR)
+            dashboard_metrics(
+                embed,
+                ("⚖️ Репутация", f"{reputation_name(reputation)} · {reputation['score']:+d}"),
+                ("🗓 Посещено", snapshot["counts"]["player"]),
+                ("🎭 Персонажи", len(snapshot["characters"])),
+                ("🏆 Достижения", len(snapshot["achievements"])),
+            )
+        else:
+            embed = profile_embed(snapshot, self)
+            embed.title = "Личный кабинет"
+        if not embed.footer.text:
+            embed.set_footer(text="MEM · видно только тебе")
 
         def detail(tab):
             view = ProfileView(self.bot, uid, snapshot, return_to=self)
@@ -603,7 +608,7 @@ class PublishProfile(CommunityView):
     def __init__(self, parent):
         super().__init__(parent.bot, parent.user_id)
         self.parent = parent
-        self.selected = ("репутация", "статистика", "ачивки")
+        self.selected = DEFAULT_SECTIONS
 
     async def render(self):
         self.clear_items()
@@ -611,7 +616,7 @@ class PublishProfile(CommunityView):
             await self.bot.community.profiles.snapshot(self.user_id),
             [(section, []) for section in self.selected],
         )
-        embed = profile_embed(snapshot)
+        embed = profile_embed(snapshot, self)
         embed.title = "📣 Предпросмотр публикации"
         embed.set_footer(text="Выбери разделы и подтверди отправку в этот канал")
         picker = SearchableSelect(
@@ -629,6 +634,7 @@ class PublishProfile(CommunityView):
 
         async def select(interaction):
             await self.check(interaction)
+            self.profile_page = 0
             self.selected = tuple(picker.values)
             await replace_view(interaction, self)
 
@@ -638,10 +644,11 @@ class PublishProfile(CommunityView):
             await self.check(interaction)
             if not postable_channel(interaction.channel, interaction.user, sending=True):
                 raise UserError("Открой личный кабинет в канале, где можешь писать.")
+            view = ConfirmProfile(self.bot, snapshot, interaction.channel_id, "channel")
             await interaction.response.send_message(
                 f"Опубликовать выбранные разделы в <#{interaction.channel_id}>?",
-                embed=embed,
-                view=ConfirmProfile(self.bot, snapshot, interaction.channel_id, "channel"),
+                embed=await view.render(),
+                view=view,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )

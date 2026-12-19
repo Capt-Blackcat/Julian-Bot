@@ -314,7 +314,32 @@ async def test_profile_counts_selection_achievements_and_daily_stars(community_e
     assert snapshot["characters"][0]["emoji"] == "🦇"
     assert [a["name"] for a in snapshot["achievements"]] == ["Бессонный маппер", "Закрытый турнир"]
     assert snapshot["kudos"][0]["author_id"] == owner.id
-    assert (await ProfileView(bot, member.id, snapshot).render()).title == "👤 Профиль участника"
+    overview = await ProfileView(bot, member.id, snapshot).render()
+    assert overview.title == "👤 Профиль участника"
+    for value in ("Смотрящий", "Бессонный маппер", "Отличная карта", snapshot["labels"]["mapper"]):
+        assert value in str(overview.to_dict())
+    import json
+
+    from eventops.profile_layout import DEFAULT_SECTIONS, select_fields
+
+    large = dict(
+        snapshot, kudos=[dict(snapshot["kudos"][0], message=str(n) + "а" * 300) for n in range(40)]
+    )
+    shared = select_fields(large, [(name, []) for name in DEFAULT_SECTIONS])
+    card_id = await profiles.make_public_card(shared)
+    saved = json.loads(
+        (await bot.db.one("SELECT snapshot FROM public_cards WHERE id=?", (card_id,)))["snapshot"]
+    )
+    assert len(saved["kudos"]) == 40
+    view = ProfileView(bot, member.id, saved)
+    for page in range(10):
+        view.profile_page = page
+        embed = await view.render()
+        assert len(embed) <= 6000 and all(len(f.value) <= 1024 for f in embed.fields)
+        if "39ааа" in str(embed.to_dict()):
+            break
+    else:
+        pytest.fail("Last star missing")
     group_id = snapshot["all_groups"][0][0]
     await profiles.groups(member.id, [group_id], [], all_groups=[group_id])
     hidden = await profiles.snapshot(member.id)

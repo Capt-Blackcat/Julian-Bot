@@ -21,6 +21,12 @@ class ConfirmProfile(CommunityView):
         self.snapshot, self.target, self.kind = snapshot, target, kind
         self.token = uuid4().hex
 
+    async def render(self):
+        for item in list(self.children):
+            if item.row == 3:
+                self.remove_item(item)
+        return profile_embed(self.snapshot, self)
+
     @discord.ui.button(label="Поделиться профилем", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
         await self.check(interaction)
@@ -246,14 +252,19 @@ def install_profile_constructor(bot, group):
             else await load_layout(bot.db, user.id, пресет)
         )
         if not layout:
-            raise UserError("Выбери разделы или сохранённый пресет.")
+            if разделы is not None or пресет:
+                raise UserError("Выбери разделы или сохранённый пресет.")
+            from .profile_layout import DEFAULT_SECTIONS
+
+            layout = [(section, []) for section in DEFAULT_SECTIONS]
         snapshot = select_fields(await bot.community.profiles.snapshot(user.id), layout)
         kind, target = ("dm", участник.id) if участник else ("channel", interaction.channel_id)
         where = f"<@{target}>" if kind == "dm" else f"<#{target}>"
+        confirm = ConfirmProfile(bot, snapshot, target, kind)
         await interaction.followup.send(
             f"Получатель · {where}",
-            embed=profile_embed(snapshot),
-            view=ConfirmProfile(bot, snapshot, target, kind),
+            embed=await confirm.render(),
+            view=confirm,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

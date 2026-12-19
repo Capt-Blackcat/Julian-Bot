@@ -48,6 +48,7 @@ def _failure_triggers():
 
 # Each numbered block is committed together with user_version under BEGIN IMMEDIATE.
 MIGRATIONS = {
+    40507: ("ALTER TABLE tasks ADD COLUMN role_assigners TEXT NOT NULL DEFAULT '{}'",),
     40506: (
         "ALTER TABLE instance ADD COLUMN failure_channel INTEGER",
         """CREATE TABLE failure_alerts(

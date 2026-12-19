@@ -813,14 +813,8 @@ class Profiles:
         public = {
             key: value for key, value in snapshot.items() if key not in ("all_groups", "chosen")
         }
-        for section, limit in (
-            ("characters", 5),
-            ("events", 10),
-            ("achievements", 10),
-            ("kudos", 5),
-        ):
-            public[section] = public[section][:limit]
-        public["counts"] = dict(list((k, v) for k, v in public["counts"].items() if v)[:5])
+        public["events"] = public["events"][:10]
+        public["counts"] = {k: v for k, v in public["counts"].items() if v}
         public["reputation"] = {
             key: value
             for key, value in public["reputation"].items()

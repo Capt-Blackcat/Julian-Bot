@@ -151,8 +151,15 @@ def install_commands(bot):
             matches = [
                 r
                 for r in rows
+                if query
+                and query.casefold() in f"{task_code(r, r['side'])} {r['title']}".casefold()
+            ]
+            exact = [
+                r
+                for r in matches
                 if query.casefold() in (r["title"].casefold(), task_code(r, r["side"]).casefold())
             ]
+            matches = exact or matches
             if len(matches) != 1:
                 raise UserError("Выбери задачу из подсказок по номеру, названию или коду.")
             number = matches[0]["id"]
@@ -788,14 +795,14 @@ class AssignedView(ResultsView):
                 search_options=options,
             )
 
-            async def choose(interaction):
+            async def choose(interaction, value):
                 await interaction.response.defer(ephemeral=True, thinking=True)
-                view = TaskSettings(self.bot, interaction.user.id, int(picker.values[0]))
+                view = TaskSettings(self.bot, interaction.user.id, int(value))
                 await interaction.followup.send(
                     embed=await view.render(), view=view, ephemeral=True
                 )
 
-            picker.callback = choose
+            picker.navigate(choose)
             self.add_item(picker)
         filters = discord.ui.Button(label="Фильтры", row=2)
 

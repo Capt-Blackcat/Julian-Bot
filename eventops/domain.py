@@ -1198,11 +1198,19 @@ class Planner:
                     await update_task_assignees(conn, task_id, previous, people, actor)
                     detail["assignees"] = {"was": previous, "now": people}
             if roles is not ... and normalize_people(roles) != role_ids(old):
+                previous_roles = role_ids(old)
+                authors = json.loads(old["role_assigners"])
+                assignments = {
+                    rid: authors.get(str(rid), old["creator_id"])
+                    if rid in previous_roles
+                    else actor
+                    for rid in groups
+                }
                 await conn.execute(
-                    "UPDATE tasks SET role_ids=? WHERE id=?",
-                    (json.dumps(normalize_people(roles)), task_id),
+                    "UPDATE tasks SET role_ids=?,role_assigners=? WHERE id=?",
+                    (json.dumps(groups), json.dumps(assignments), task_id),
                 )
-                detail["roles"] = {"was": role_ids(old), "now": normalize_people(roles)}
+                detail["roles"] = {"was": previous_roles, "now": groups}
                 await queue_role_assignments(conn, task_id, actor, notified_roles)
             if related is not ...:
                 previous = sorted(
