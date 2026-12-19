@@ -28,7 +28,7 @@ async def deletion_plan(conn, kind, object_id):
     row = await fetch_one(
         conn,
         "SELECT e.title,e.project,e.discord_id,g.side FROM events e JOIN event_groups eg "
-        "ON eg.event_id=e.id JOIN groups g ON g.id=eg.group_id WHERE e.id=? LIMIT 1",
+        "ON eg.event_id=e.id JOIN groups g ON g.id=eg.group_id WHERE e.id=? AND e.id>0 LIMIT 1",
         (object_id,),
     )
     if not row or entry_kind(row) != kind:

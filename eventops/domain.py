@@ -37,6 +37,8 @@ def event_stage(state):
 
 
 def task_stage(row):
+    if row.get("conclusion") == "canceled":
+        return "canceled"
     if row.get("problem"):
         return "blocked"
     return row["conclusion"] or row["state"]
@@ -255,7 +257,9 @@ async def fetch_one(conn, sql, args):
     return dict(row) if row else None
 
 
-async def require_event(conn, event_id):
+async def require_event(conn, event_id, *, task_context=False):
+    if event_id is not None and event_id < 0 and not task_context:
+        raise UserError("Это список самостоятельных задач. Открой /с задачи.")
     row = await fetch_one(
         conn,
         f"SELECT e.*, {EVENT_SIDE} AS side FROM events e WHERE id=? AND archived=0",
@@ -280,7 +284,7 @@ async def require_task(conn, task_id):
     row = await fetch_one(conn, "SELECT * FROM tasks WHERE id=? AND archived=0", (task_id,))
     if not row:
         raise UserError("Задача не найдена или удалена.")
-    await require_event(conn, row["event_id"])
+    await require_event(conn, row["event_id"], task_context=True)
     return row
 
 
@@ -389,7 +393,7 @@ async def require_dependency(conn, event_id, task_id):
     task = await require_task(conn, task_id)
     if task["event_id"] != event_id:
         for eid in (event_id, task["event_id"]):
-            if (await require_event(conn, eid))["side"] != "ADM":
+            if (await require_event(conn, eid, task_context=True))["side"] != "ADM":
                 raise UserError("Между проектами можно связывать только задачи ADM.")
     return task
 
@@ -661,7 +665,7 @@ class Planner:
         return await self.db.rows(
             "SELECT g.id,g.name,g.side,count(e.id) AS event_count FROM groups g "
             "LEFT JOIN event_groups m ON m.group_id=g.id "
-            "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 "
+            "LEFT JOIN events e ON e.id=m.event_id AND e.archived=0 AND e.id>0 "
             "WHERE g.archived=0 AND (? IS NULL OR g.side=?) GROUP BY g.id ORDER BY g.name_key",
             (side, side),
         )
@@ -709,7 +713,13 @@ class Planner:
         return name
 
     async def delete_group(self, group_id, *, actor):
+        if group_id <= 0:
+            raise UserError("Группа не найдена.")
         async with self.db.transaction() as conn:
+            if await fetch_one(conn, "SELECT 1 FROM tasks WHERE event_id=?", (-group_id,)):
+                raise UserError("Сначала перенеси самостоятельные задачи группы.")
+            await conn.execute("DELETE FROM event_groups WHERE event_id=?", (-group_id,))
+            await conn.execute("DELETE FROM events WHERE id=?", (-group_id,))
             orphan = await fetch_one(
                 conn,
                 "SELECT m.event_id FROM event_groups m WHERE m.group_id=? AND NOT EXISTS ("
@@ -895,7 +905,7 @@ class Planner:
         return await self.db.rows(sql + " ORDER BY starts,id", args)
 
     async def all_events(self, *, group_id=None, limit=None):
-        sql = f"SELECT {EVENT_FIELDS} FROM events AS e WHERE e.archived=0"
+        sql = f"SELECT {EVENT_FIELDS} FROM events AS e WHERE e.archived=0 AND e.id>0"
         args = ()
         if group_id is not None:
             sql += " AND EXISTS (SELECT 1 FROM event_groups WHERE event_id=e.id AND group_id=?)"
@@ -958,7 +968,7 @@ class Planner:
         if len(people) + len(normalize_people(roles)) > MAX_SELECTED_MEMBERS:
             raise UserError("Выбери суммарно до 25 людей и ролей.")
         async with self.db.transaction() as conn:
-            event = await require_event(conn, event_id)
+            event = await require_event(conn, event_id, task_context=True)
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
                 raise UserError("Событие закрыто. Сначала верни его в подготовку.")
             if parent is not None:
@@ -1078,7 +1088,7 @@ class Planner:
                     )
                 ):
                     raise UserError("Действие недоступно.")
-            event = await require_event(conn, old["event_id"])
+            event = await require_event(conn, old["event_id"], task_context=True)
             if event["state"] in ("done", "canceled") and not event["discord_id"]:
                 raise UserError("Событие закрыто. Сначала открой его.")
             new = dict(old)
@@ -1198,11 +1208,19 @@ class Planner:
                     await update_task_assignees(conn, task_id, previous, people, actor)
                     detail["assignees"] = {"was": previous, "now": people}
             if roles is not ... and normalize_people(roles) != role_ids(old):
+                previous_roles = role_ids(old)
+                authors = json.loads(old["role_assigners"])
+                assignments = {
+                    rid: authors.get(str(rid), old["creator_id"])
+                    if rid in previous_roles
+                    else actor
+                    for rid in groups
+                }
                 await conn.execute(
-                    "UPDATE tasks SET role_ids=? WHERE id=?",
-                    (json.dumps(normalize_people(roles)), task_id),
+                    "UPDATE tasks SET role_ids=?,role_assigners=? WHERE id=?",
+                    (json.dumps(groups), json.dumps(assignments), task_id),
                 )
-                detail["roles"] = {"was": role_ids(old), "now": normalize_people(roles)}
+                detail["roles"] = {"was": previous_roles, "now": groups}
                 await queue_role_assignments(conn, task_id, actor, notified_roles)
             if related is not ...:
                 previous = sorted(
@@ -1314,7 +1332,7 @@ class Planner:
         if tags:
             detail["tags"] = normalize_people(tags)
         async with self.db.transaction() as conn:
-            await require_event(conn, event_id)
+            await require_event(conn, event_id, task_context=task_id is not None)
             if task_id is not None:
                 task = await require_related_task(conn, event_id, task_id, "Задача")
                 detail.update(task=task_id, task_title=task["title"])

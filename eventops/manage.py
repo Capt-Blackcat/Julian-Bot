@@ -21,7 +21,11 @@ class UndoConfirm(SafeView):
             raise UserError("Открой собственный предпросмотр.")
         if not await consume_confirmation(self, interaction):
             return
-        await apply_restore(self.bot.db, self.action, self.user_id, self.reason)
+        moved = await apply_restore(self.bot.db, self.action, self.user_id, self.reason)
+        if moved:
+            from .live_tasks import refresh_panels
+
+            await refresh_panels(self.bot, moved)
         await interaction.edit_original_response(content="Действие восстановлено.", view=None)
 
 

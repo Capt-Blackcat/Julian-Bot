@@ -501,45 +501,86 @@ class ReputationEdit(Form):
         await self.panel.redraw(interaction)
 
 
-def profile_embed(snapshot):
+def profile_fields(snapshot):
     layout = snapshot.get(
-        "layout", ["reputation", "counts", "events", "characters", "achievements", "kudos"]
+        "layout", ["reputation", "counts", "achievements", "kudos", "characters", "events"]
     )
     labels = snapshot.get("labels", CONTRIBUTIONS)
+    if not layout:
+        yield "Пустой профиль", "Выбери разделы через /профиль конструктор."
+    for section in layout:
+        if section == "reputation":
+            yield "Репутация", reputation_text(snapshot["reputation"])
+            if snapshot.get("public_violations"):
+                yield "Публичные нарушения", snapshot["public_violations"]
+        elif section == "counts":
+            stats = [
+                f"{escaped(labels.get(k, k))} · {v}" for k, v in snapshot["counts"].items() if v
+            ]
+            if stats:
+                yield "🤝 Участие и вклад", "\n".join(stats)
+        elif snapshot[section]:
+            rows = snapshot[section]
+            if section == "events":
+                yield "🗓 События", f"Записей · {len(rows)}"
+                continue
+            lines = []
+            for item in rows:
+                if section == "characters":
+                    title = "🎭 Персонажи"
+                    status = CHARACTER_STATUSES[item.get("status", "alive")]
+                    line = f"{item['emoji']} **{escaped(item['name'])}** · {status}"
+                    if item.get("story"):
+                        line += "\n" + escaped(item["story"])
+                    if item.get("quote"):
+                        line += "\n«" + escaped(item["quote"]) + "»"
+                elif section == "achievements":
+                    title = "🏆 Ачивки"
+                    line = f"{item['emoji']} {escaped(item['name'])} · <t:{item['granted_at']}:D>"
+                else:
+                    title = "⭐ Звёзды"
+                    line = f"<@{item['author_id']}> · {item['day']} · {escaped(item['message'])}"
+                lines.append(line)
+            yield f"{title} · {len(rows)}", "\n".join(lines)
+
+
+def profile_embed(snapshot, view=None):
+    # Reserve room for the selected record, the title and controls.
+    pages = [[]]
+    used = 0
+    for name, value in profile_fields(snapshot):
+        while value:
+            end = value.rfind("\n", 0, 1000) if len(value) > 1000 else len(value)
+            if end <= 0:
+                end = 1000
+            chunk, value = value[:end], value[end:].lstrip("\n")
+            size = len(name) + len(chunk)
+            if used + size > 4300 or len(pages[-1]) >= 24:
+                pages.append([])
+                used = 0
+            pages[-1].append((name, chunk))
+            used += size
+    page = min(getattr(view, "profile_page", 0), len(pages) - 1)
     embed = discord.Embed(
         title="👤 Профиль участника", description=f"<@{snapshot['user_id']}>", color=0x4DB6AC
     )
-    for section in layout:
-        if section == "reputation":
-            embed.add_field(
-                name="Репутация", value=reputation_text(snapshot["reputation"]), inline=False
-            )
-            if snapshot.get("public_violations"):
-                embed.add_field(
-                    name="Публичные нарушения",
-                    value=snapshot["public_violations"][:960],
-                    inline=False,
+    for name, value in pages[page]:
+        embed.add_field(name=name, value=value, inline=False)
+    if len(pages) > 1:
+        embed.set_footer(text=f"Профиль · {page + 1}/{len(pages)}")
+        if view is not None:
+            for label, target in (("‹ Профиль", page - 1), ("Профиль ›", page + 1)):
+                button = discord.ui.Button(
+                    label=label, row=3, disabled=not 0 <= target < len(pages)
                 )
-        elif section == "counts":
-            stats = [
-                f"{escaped(labels.get(key, key))} · {value}"
-                for key, value in snapshot["counts"].items()
-                if value
-            ]
-            if stats:
-                embed.add_field(name="Участие и вклад", value="\n".join(stats)[:1000], inline=False)
-        elif snapshot[section]:
-            title = {
-                "events": "🗓 События",
-                "characters": "🎭 Персонажи",
-                "achievements": "🏆 Ачивки",
-                "kudos": "⭐ Звёзды",
-            }[section]
-            embed.add_field(name=title, value=f"Записей · {len(snapshot[section])}", inline=False)
-    if not layout:
-        embed.add_field(
-            name="Пустой профиль", value="Выбери разделы через /профиль конструктор.", inline=False
-        )
+
+                async def flip(interaction, destination=target):
+                    await interaction.response.defer()
+                    view.profile_page = destination
+                    await view.redraw(interaction)
+
+                button.callback = flip
+                view.add_item(button)
     return embed
 
 
@@ -685,7 +726,7 @@ class ProfileView(CommunityView):
         self.clear_items()
         if self.return_to is not None:
             add_back_button(self, self.return_to, label="В кабинет", row=3)
-        embed = profile_embed(self.snapshot)
+        embed = profile_embed(self.snapshot, self)
         if (
             self.snapshot["user_id"] == self.user_id
             and not self.allow_dm
@@ -756,7 +797,8 @@ class ProfileView(CommunityView):
             if self.selected is not None and records[self.selected].get("status") != "dead":
                 editor("Редактировать", records[self.selected])
         if not records:
-            embed.set_footer(text=f"{self.TABS[self.tab]} · пока пусто")
+            if not embed.footer.text:
+                embed.set_footer(text=f"{self.TABS[self.tab]} · пока пусто")
             return embed
         offset = self.page * PAGE
 

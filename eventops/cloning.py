@@ -41,10 +41,12 @@ async def inspect_plan(conn, plan):
     if plan.kind not in ("event", "task"):
         raise UserError("Неизвестный тип копии.")
     root = await require_task(conn, plan.source) if plan.kind == "task" else None
-    event = await require_event(conn, root["event_id"] if root else plan.source)
+    event = await require_event(
+        conn, root["event_id"] if root else plan.source, task_context=bool(root)
+    )
     title = clean(plan.title, 160 if root else 120, "Название копии")
     if root:
-        dest = await require_event(conn, plan.destination or event["id"])
+        dest = await require_event(conn, plan.destination or event["id"], task_context=True)
         if dest["state"] in ("done", "canceled") or dest["side"] != event["side"]:
             raise UserError("Выбери открытое событие той же стороны.")
         if plan.parent:

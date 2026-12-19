@@ -354,11 +354,11 @@ class CalendarView(SafeView):
                 search_options=options,
             )
 
-            async def choose(interaction):
+            async def choose(interaction, value):
                 await interaction.response.defer(ephemeral=True)
-                await send_tasks(self.bot, interaction, int(select.values[0]))
+                await send_tasks(self.bot, interaction, int(value))
 
-            select.callback = choose
+            select.navigate(choose)
             self.add_item(select)
         for label, delta in [("←", -1), ("Обновить", 0), ("→", 1)]:
             button = discord.ui.Button(
@@ -403,8 +403,11 @@ def ordered_tasks(rows, expanded):
 
 
 async def replace_view(interaction, view):
+    from .live_tasks import track_panel
+
     await interaction.response.defer()
-    await interaction.edit_original_response(embed=await view.render(), view=view)
+    message = await interaction.edit_original_response(embed=await view.render(), view=view)
+    track_panel(view, message)
 
 
 def add_back_button(view, target, *, label, row, close=False):
@@ -808,12 +811,12 @@ class TaskView(SafeView):
                 ],
             )
 
-            async def choose(interaction):
-                self.selected = int(select.values[0])
+            async def choose(interaction, value):
+                self.selected = int(value)
                 embed = await self.render(focus_task_id=self.selected if select.query else None)
                 await interaction.response.edit_message(embed=embed, view=self)
 
-            select.callback = choose
+            select.navigate(choose)
             self.add_item(select)
         chosen = next((r for r, _ in page_rows if r["id"] == self.selected), None)
         if chosen:
@@ -905,6 +908,9 @@ class TaskView(SafeView):
             )
 
         if event["side"] == "ADM":
+            if event["id"] < 0:
+                embed.title = "📋 Без проекта · " + display_groups(event)
+                return embed
             if event["project"]:
                 send = discord.ui.Button(
                     label="Отправить проект",
@@ -1854,8 +1860,8 @@ def add_event_picker(view, rows, *, in_place=False):
         search_options=options,
     )
 
-    async def choose(interaction):
-        event_id = int(select.values[0])
+    async def choose(interaction, value):
+        event_id = int(value)
         if in_place:
             card = TaskView(
                 view.bot,
@@ -1869,7 +1875,7 @@ def add_event_picker(view, rows, *, in_place=False):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await send_tasks(view.bot, interaction, event_id)
 
-    select.callback = choose
+    select.navigate(choose)
     view.add_item(select)
 
 
@@ -2068,6 +2074,13 @@ class TaskSettings(SafeView):
         self.communication = False
         self.controls = tuple(self.children)
 
+    @discord.ui.button(label="Переместить", emoji="📦", row=0)
+    async def move(self, interaction, button):
+        from .move_ui import Destinations
+
+        require_organizer(self.bot, interaction, user_id=self.user_id)
+        await replace_view(interaction, Destinations(self))
+
     @discord.ui.button(label="Клонировать", emoji="📋", row=0)
     async def clone(self, interaction, button):
         from .clone_ui import open_clone
@@ -2109,6 +2122,8 @@ class TaskSettings(SafeView):
         task = await self.load_task()
         if not self.communication:
             add_task_stage(self, task, row=1)
+        if task["side"] != "ADM":
+            self.remove_item(self.move)
         activity = await self.bot.db.rows(
             "SELECT action, count(*) AS total FROM audit WHERE task_id=? "
             "AND action IN ('task.block','note') GROUP BY action",
@@ -2142,6 +2157,13 @@ class TaskSettings(SafeView):
         if task["side"] == "ADM":
             embed.title = f"{task_code(task)} · {task['title']}"[:256]
             self.back.label = "К списку задач"
+            if task["event_id"] < 0:
+                embed.description = (
+                    "**Без проекта** · "
+                    + escaped(task["group_name"])
+                    + "\n"
+                    + embed.description.split("\n", 1)[1]
+                )
             neighbors = await self.bot.planner.task_neighbors(task)
             if neighbors and not self.communication:
                 jump = discord.ui.Button(label=f"Связанные задачи · {len(neighbors)}", row=4)
@@ -2200,12 +2222,17 @@ class TaskSettings(SafeView):
     async def back(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
         task = await self.load_task()
+        if self.event_view and self.event_view.event_id != task["event_id"]:
+            self.event_view = None
         card = self.event_view or TaskView(
             self.bot, self.user_id, task["event_id"], tasks_only=True
         )
-        await interaction.edit_original_response(
+        from .live_tasks import track_panel
+
+        message = await interaction.edit_original_response(
             embed=await card.render(focus_task_id=self.task_id), view=card
         )
+        track_panel(card, message)
 
     @discord.ui.button(label="Напоминания", emoji="🔔", row=2)
     async def reminders(self, interaction, button):
@@ -2630,12 +2657,12 @@ class GroupsView(ResultsView):
             )
             choices = {str(row["id"]): row for row in groups}
 
-            async def choose(interaction):
+            async def choose(interaction, value):
                 view = EventsView(
                     self.bot,
                     self.user_id,
                     "",
-                    group=choices[menu.values[0]],
+                    group=choices[value],
                     return_to=self,
                     kind=self.kind,
                 )
@@ -2645,7 +2672,7 @@ class GroupsView(ResultsView):
                     return
                 await replace_view(interaction, view)
 
-            menu.callback = choose
+            menu.navigate(choose)
             self.add_item(menu)
         if total > 1:
             self.page_controls(total)
@@ -2746,7 +2773,7 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
     rows = await bot.planner.all_events()
     value = query.strip().casefold()
     number = event_number(value)
-    return [
+    matches = [
         row
         for row in rows
         if (not kind or entry_kind(row) == kind)
@@ -2758,11 +2785,31 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
         )
     ]
 
+    if kind and value:
+        exact = [
+            r for r in matches if r["id"] == number or task_code(r, r["side"]).casefold() == value
+        ]
+        return exact or matches
+    return matches
+
 
 async def send_event_list(bot, interaction, query="", *, kind="event"):
     require_organizer(bot, interaction)
     view = EventsView(bot, interaction.user.id, query, kind=kind)
-    await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+    if query.strip():
+        rows = await matching_events(bot, query, kind=kind)
+        if len(rows) == 1:
+            view = TaskView(
+                bot,
+                interaction.user.id,
+                rows[0]["id"],
+                tasks_only=kind == "project",
+                return_to=EventsView(bot, interaction.user.id, "", kind=kind),
+            )
+    from .live_tasks import track_panel
+
+    message = await interaction.followup.send(embed=await view.render(), view=view, ephemeral=True)
+    track_panel(view, message)
 
 
 AUDIT_ACTIONS = {
@@ -2776,6 +2823,7 @@ AUDIT_ACTIONS = {
     "event.cancel": "Событие отменено",
     "task.create": "Добавлена задача",
     "task.edit": "Изменена задача",
+    "task.move": "Перенос задачи",
     "task.block": "Проблема с задачей",
     "task.archive": "Удалены задачи",
     "task.reminders": "Изменены напоминания задачи",

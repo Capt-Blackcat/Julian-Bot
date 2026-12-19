@@ -19,9 +19,19 @@ class SearchableSelect(discord.ui.Select):
     def __init__(self, *, search_options=None, always_search=False, **options):
         super().__init__(**options)
         self.search_options = list(search_options) if search_options is not None else None
+        self.open_result = None
         self.always_search = always_search
         self.query = ""
         self.page = 0
+
+    def navigate(self, open_result):
+        """Opt in only for navigation, never for form fields or mutations."""
+        self.open_result = open_result
+
+        async def choose(interaction):
+            await open_result(interaction, self.values[0])
+
+        self.callback = choose
 
     def _refresh_component(self, component):
         # The message only contains the visible page and its navigation entries.
@@ -89,7 +99,11 @@ class SearchableSelect(discord.ui.Select):
                     if await view.interaction_check(submit):
                         previous = self.query, self.page
                         self.query, self.page = query, 0
-                        if not self.matches():
+                        matches = self.matches()
+                        if query.strip() and self.open_result and len(matches) == 1:
+                            await self.open_result(submit, matches[0].value)
+                            return
+                        if not matches:
                             self.query, self.page = previous
                             await submit.response.send_message("Совпадений нет.", ephemeral=True)
                             return

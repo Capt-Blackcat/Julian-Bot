@@ -18,6 +18,29 @@ async def choices(view):
     }
 
 
+async def test_my_incoming_and_outgoing(db, planner, eid):
+    from eventops.workspace import MyWorkspace
+
+    bot = SimpleNamespace(db=db, planner=planner, config=SimpleNamespace(guild_id=1))
+    view = MyWorkspace(bot, 42, admin=True)
+    await planner.add_task(eid, "Входящая", 42, None, None, 43)
+    await planner.add_task(eid, "Самоназначение", 42, None, None, 42)
+    await planner.add_task(eid, "Исходящая", 43, None, None, 42)
+    text = str((await view.render()).to_dict())
+    assert "Входящая" in text and "Самоназначение" not in text and "Исходящая" not in text
+    await planner.add_task(eid, "Ролевая", None, None, None, 43, roles=[51])
+    own = await planner.add_task(eid, "Моя роль", None, None, None, 42, roles=[51])
+    await planner.change_task(own, 43, roles=[51, 52])
+    rows = await view.records("task", [51])
+    assert {r["title"] for r in rows if r["assigned"]} == {"Входящая", "Ролевая"}
+    assert {r["title"] for r in rows if r["delegated"]} == {
+        "Самоназначение",
+        "Исходящая",
+        "Моя роль",
+    }
+    assert any(r["id"] == own and r["assigned"] for r in await view.records("task", [52]))
+
+
 async def test_catalog_filters_and_task_codes(db, planner, eid):
     group = await planner.add_group("Разработка", "ADM", actor=42)
     config = SimpleNamespace(timezone=ZoneInfo("UTC"), guild_id=1)
