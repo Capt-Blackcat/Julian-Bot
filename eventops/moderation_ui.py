@@ -810,13 +810,27 @@ class CasePanel(ModerationPanel):
 async def user_timeline(db, uid, offset, *, limit=4):
     return await db.rows(
         """
-        SELECT a.id,a.created,a.actor_id,a.reason AS text,a.action,a.event_id,0 AS mod,
-            a.delta,a.manual_until,a.rule_name,a.rule_key,a.voided_at,a.void_reason,a.source_key,a.occurred_at
-            FROM reputation_actions a WHERE a.user_id=?
-        UNION ALL SELECT h.id,h.created,h.actor_id,h.detail,c.kind||' · '||h.action,
-            c.id,1,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+        WITH case_history AS (
+            SELECT h.*,c.kind,c.category,
+                (SELECT a.id FROM reputation_actions a
+                 WHERE a.user_id=c.user_id AND h.action IN ('create','convert')
+                   AND a.source_key IN ('case:'||c.id,'case-points:'||c.id)
+                   AND a.created=h.created
+                   AND coalesce(a.actor_id,0)=coalesce(h.actor_id,0)
+                 ORDER BY a.id LIMIT 1) AS ledger_id
             FROM moderation_history h JOIN moderation_cases c ON c.id=h.case_id
-        WHERE c.user_id=? ORDER BY created DESC,mod DESC,id DESC LIMIT ? OFFSET ?
+            WHERE c.user_id=?
+        )
+        SELECT a.id,a.created,a.actor_id,a.reason AS text,a.action,a.event_id,0 AS mod,
+            a.delta,a.manual_until,a.rule_name,a.rule_key,a.voided_at,a.void_reason,
+            a.source_key,a.occurred_at,NULL AS category
+            FROM reputation_actions a WHERE a.user_id=?
+            AND NOT EXISTS (SELECT 1 FROM case_history h WHERE h.ledger_id=a.id)
+        UNION ALL SELECT h.id,h.created,h.actor_id,h.detail,h.kind||' · '||h.action,
+            h.case_id,1,coalesce(a.delta,0),NULL,a.rule_name,NULL,a.voided_at,a.void_reason,
+            NULL,NULL,CASE WHEN h.action IN ('create','convert') THEN h.category END
+            FROM case_history h LEFT JOIN reputation_actions a ON a.id=h.ledger_id
+        ORDER BY created DESC,mod DESC,id DESC LIMIT ? OFFSET ?
     """,
         (uid, uid, limit, offset),
     )
@@ -829,6 +843,10 @@ def timeline_text(r):
     if r["mod"]:
         kind, op = r["action"].split(" · ")
         name = f"{KINDS[kind]} #{r['event_id']} · {ACTIONS[op]}"
+        if r["delta"]:
+            name += f" · {r['delta']:+d}"
+        if r["voided_at"]:
+            name += " · отменено"
     else:
         name = r["rule_name"] or ATTENDANCE_LABELS.get(
             r["action"],
@@ -853,6 +871,8 @@ def timeline_text(r):
     elif (r.get("source_key") or "").startswith("case"):
         name = "🔴 " + name
     detail = r["text"] or ""
+    if r.get("category"):
+        detail += f"\nТип (текущий) · {r['category']}"
     if r.get("occurred_at") and r["occurred_at"] != r["created"]:
         detail += f" · дата события <t:{r['occurred_at']}:d>"
     if r["void_reason"]:

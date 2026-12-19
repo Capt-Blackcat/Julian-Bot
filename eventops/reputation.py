@@ -175,6 +175,7 @@ async def ledger_entry(
     reset=None,
     request_id=None,
     notify=True,
+    log_to_moderation=True,
 ):
     if rule is None:
         return None
@@ -228,7 +229,7 @@ async def ledger_entry(
         destination = await fetch_one(
             conn, "SELECT moderation_channel FROM instance WHERE id=1", ()
         )
-        if destination["moderation_channel"]:
+        if log_to_moderation and destination["moderation_channel"]:
             await enqueue(
                 conn,
                 f"rep-log:{entry_id}",
