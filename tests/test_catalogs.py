@@ -61,7 +61,10 @@ async def test_catalog_filters_and_task_codes(db, planner, eid):
     free = await planner.add_task(eid, "Итоги", None, None, None, 42)
     await planner.change_task(free, 42, state="completed")
     view = AssignedView(bot, 42)
+    assert await choices(view) == {direct, role}
+    view.show_closed = True
     assert await choices(view) == {direct, role, free}
+    view.show_closed = False
     assert task_code(await planner.task(role)) == f"ADM-{group['id']}РАЗ-{role}"
     form = ListFilter(view, groups=await planner.groups())
     assert f"#{group['id']} · Разработка" in {opt.label for opt in form.group.options}
@@ -91,6 +94,34 @@ async def test_catalog_filters_and_task_codes(db, planner, eid):
         ids["завершённый мит"],
         ids["завершённое событие"],
     }
+
+
+async def test_closed_project_and_canceled_tasks(db, planner):
+    from eventops.ui import TaskView
+
+    await planner.add_group("Команда", "ADM", actor=42)
+    bot = SimpleNamespace(db=db, planner=planner, config=SimpleNamespace(timezone=ZoneInfo("UTC")))
+    pid = await planner.create_event(
+        "План", None, None, "Команда", 42, 42, project=True, description="Этапы"
+    )
+    ids = [await planner.add_task(pid, f"Пункт {n}", 43, None, None, 42) for n in range(10)]
+    await planner.change_task(ids[0], 42, state="completed")
+    await planner.change_task(ids[1], 42, state="canceled")
+    card = TaskView(bot, 42, pid)
+    assert "1/10" in (await card.render()).description
+    assert {r["id"] for r in card.rows} == set(ids[2:])
+    card.show_closed = True
+    await card.render()
+    assert len(card.rows) == 10
+    for status in ("done", "canceled"):
+        await db.write("UPDATE events SET state=? WHERE id=?", (status, pid))
+        assert not await matching_events(bot, "План", kind="project")
+        view = EventsView(bot, 42, "", kind="project")
+        assert not await choices(view)
+        view.show_closed = True
+        assert await choices(view) == {pid}
+        view.state_filter = status
+        assert await choices(view) == {pid}
 
 
 async def test_upgrade_425_converts_only_existing_meetings(tmp_path, monkeypatch):

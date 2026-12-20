@@ -94,6 +94,14 @@ def entry_kind(event):
     return "project" if event["project"] else "meet" if event["side"] == "ADM" else "event"
 
 
+def active_task(task):
+    return (
+        task["state"] != "done"
+        and task.get("conclusion") not in ("completed", "canceled")
+        and task.get("parent_state") not in ("done", "canceled")
+    )
+
+
 def task_filter_stage(task):
     stage = task_stage(task)
     return {"todo": "draft", "doing": "planning", "completed": "done"}.get(stage, stage)
@@ -892,7 +900,11 @@ class Planner:
         )
         sql += " AND project=0"
         if completed is not None:
-            sql += " AND state='done'" if completed else " AND state!='done'"
+            sql += (
+                " AND state IN ('done','canceled')"
+                if completed
+                else " AND state NOT IN ('done','canceled')"
+            )
         args = [ends, starts]
         if not private:
             sql += f" AND {EVENT_SIDE}='MEM' AND state IN ('planning','ready','live')"
@@ -1374,7 +1386,8 @@ class Planner:
 
     async def task(self, task_id):
         return await self.db.one(
-            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.project,e.title AS event_title,"
+            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.project,"
+            "e.state AS parent_state,e.title AS event_title,"
             "(SELECT coalesce(max(revision),0) FROM changes WHERE object_type='task' "
             "AND object_id=t.id) AS revision,"
             "p.title AS parent_title,"
@@ -1400,7 +1413,8 @@ class Planner:
 
     async def assigned_tasks(self, user_id=None, *, roles=(), limit=-1):
         return await self.db.rows(
-            f"""SELECT t.*,e.title AS event_title,a.assigned_by,{EVENT_SIDE} AS side,
+            f"""SELECT t.*,e.title AS event_title,e.state AS parent_state,a.assigned_by,
+                {EVENT_SIDE} AS side,
                 {TASK_GROUP},e.starts,
                 (SELECT group_concat(user_id) FROM task_assignees WHERE task_id=t.id) AS assignees,
                 (SELECT json_group_array(group_id) FROM event_groups WHERE event_id=e.id) AS groups
