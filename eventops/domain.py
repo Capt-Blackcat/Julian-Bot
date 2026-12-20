@@ -91,7 +91,13 @@ def task_code(task, side="ADM"):
 
 
 def entry_kind(event):
-    return "project" if event["project"] else "meet" if event["side"] == "ADM" else "event"
+    return (
+        "project"
+        if event["project"]
+        else "meet"
+        if event["side"] == "ADM" or event.get("mem_meeting")
+        else "event"
+    )
 
 
 def active_task(task):
@@ -478,6 +484,7 @@ class Planner:
         group_id=None,
         reminder_offsets=None,
         project=False,
+        mem_meeting=False,
     ):
         reminder_offsets = encode_event_offsets(reminder_offsets)
         title = clean(title, EVENT_TITLE_LIMIT, "Название")
@@ -528,6 +535,10 @@ class Planner:
                 "INSERT INTO event_groups(event_id,group_id) VALUES(?,?)",
                 (cur.lastrowid, entry["id"]),
             )
+            if mem_meeting:
+                if project or entry["side"] != "MEM":
+                    raise UserError("Для мита MEM выбери группу MEM.")
+                await conn.execute("UPDATE events SET mem_meeting=1 WHERE id=?", (cur.lastrowid,))
             if project:
                 if (await require_event(conn, cur.lastrowid))["side"] != "ADM":
                     raise UserError("Для проекта задач нужна группа ADM.")
@@ -619,8 +630,8 @@ class Planner:
                 )
                 detail["roles"] = {"was": role_ids(old), "now": normalize_people(roles)}
             if lead is not ... and lead != old["lead_id"]:
-                if not lead or old["side"] != "ADM" or old["project"]:
-                    raise UserError("Организатор нужен для мита ADM.")
+                if not lead or entry_kind(old) != "meet":
+                    raise UserError("Организатор нужен для мита.")
                 await conn.execute("UPDATE events SET lead_id=? WHERE id=?", (lead, event_id))
                 detail["lead"] = {"was": old["lead_id"], "now": lead}
             if people is not None:
@@ -1386,7 +1397,7 @@ class Planner:
 
     async def task(self, task_id):
         return await self.db.one(
-            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.project,"
+            f"SELECT {TASK_FIELDS},{EVENT_SIDE} AS side,e.project,e.mem_meeting,"
             "e.state AS parent_state,e.title AS event_title,"
             "(SELECT coalesce(max(revision),0) FROM changes WHERE object_type='task' "
             "AND object_id=t.id) AS revision,"

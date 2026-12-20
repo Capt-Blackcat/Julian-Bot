@@ -612,7 +612,10 @@ class Notifier:
                     continue
                 rules = json.loads(row.get("group_settings", "[]"))
                 custom = json.loads(row["event_offsets"]) if row.get("event_offsets") else None
-                if row.get("side") == "ADM" and kind in ("internal", "event_deadline"):
+                if (row.get("side") == "ADM" or row.get("invited")) and kind in (
+                    "internal",
+                    "event_deadline",
+                ):
                     offsets = (
                         custom
                         if custom is not None
@@ -803,7 +806,7 @@ class Notifier:
                     from .access import staff
 
                     await member.send(
-                        dm_text(f"Дедлайн задачи #{task['id']} · <t:{row['due']}:F>"),
+                        dm_text("🔔 Напоминание о сроке задачи"),
                         embed=task_notice(
                             task,
                             show_context=task["side"] == "MEM"
@@ -839,6 +842,7 @@ class Notifier:
                 task = await self.bot.planner.task(row["subject_id"])
                 if not task or task["deadline"] != row["due"] or task["state"] == "done":
                     raise UserError("Дедлайн задачи уже изменился.")
+                content = f"🔔 Срок задачи · <t:{row['due']}:R>"
                 details["embed"] = task_notice(task, show_context=True)
             elif row.get("side") == "ADM" and not private:
                 from .notice_cards import meeting_notice

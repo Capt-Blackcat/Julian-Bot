@@ -276,7 +276,13 @@ def calendar_embed(rows, tz, *, private, page=0, starts=None, ends=None):
             owner = display_people(row, limit=2)
             if row.get("deadline") is not None:
                 dates += f" · срок до {stamp(row['deadline'], tz)}"
-            kind = "Проект " if row.get("project") else "Мит " if row.get("side") == "ADM" else ""
+            kind = (
+                "Проект "
+                if row.get("project")
+                else "Мит "
+                if row.get("side") == "ADM" or row.get("mem_meeting")
+                else ""
+            )
             lines.append(
                 f"**{kind}{task_code(row, row['side'])} · {escaped(row['title'])[:185]}**\n"
                 f"{dates}\n{display_groups(row, 85)} · {EVENT_STATES[row['state']]}"
@@ -693,12 +699,7 @@ class TaskView(SafeView):
         event = await self.bot.planner.event(self.event_id)
         if not event:
             raise UserError("Событие архивировано.")
-        if (
-            event["side"] == "ADM"
-            and not event["project"]
-            and not self.tasks_only
-            and focus_task_id is None
-        ):
+        if entry_kind(event) == "meet" and not self.tasks_only and focus_task_id is None:
             from .meetings import meeting_card
 
             return await meeting_card(self, event)
@@ -744,10 +745,12 @@ class TaskView(SafeView):
             f"Ведут событие · {display_people(event, limit=4)}\n"
             f"📋 Закрыто задач: {closed_count}/{len(tasks)} · Проблемы: {blocked}"
         )
-        if event["side"] == "ADM":
+        if entry_kind(event) != "event":
             heading = "Проект" if event["project"] else "Задачи мита"
             embed.title = f"{heading} {task_code(event, event['side'])} · {event['title']}"[:256]
-            embed.description = f"**ADM · {display_groups(event)}** · выполнено {done}/{len(tasks)}"
+            embed.description = (
+                f"**{event['side']} · {display_groups(event)}** · выполнено {done}/{len(tasks)}"
+            )
         parent_ids = {row["parent_id"] for row in self.rows if row["parent_id"] is not None}
         if not page_rows:
             if tasks:
@@ -921,7 +924,7 @@ class TaskView(SafeView):
                 row=3,
             )
 
-        if event["side"] == "ADM":
+        if entry_kind(event) != "event":
             if event["id"] < 0:
                 embed.title = "📋 Без проекта · " + display_groups(event)
                 return embed
@@ -1018,7 +1021,7 @@ async def add_event_stage(view, event, *, row):
     stages = []
     if (
         state == "done"
-        and event["side"] == "MEM"
+        and entry_kind(event) == "event"
         and await view.bot.db.one(
             "SELECT 1 FROM event_closures WHERE event_id=? AND recorded_at IS NOT NULL",
             (view.event_id,),
@@ -1030,12 +1033,12 @@ async def add_event_stage(view, event, *, row):
     elif not native or state in ("draft", "planning", "ready"):
         stages.extend([("draft", "В планах"), ("planning", "В работе")])
     if state not in ("canceled", "done"):
-        if event["side"] == "MEM" and not native and state in ("draft", "planning", "ready"):
+        if entry_kind(event) == "event" and not native and state in ("draft", "planning", "ready"):
             stages.append(("announce", "Анонсировать в Discord"))
         stages.append(("done", "Завершить"))
         if state != "live" or not native:
             stages.append(("canceled", "Отменить"))
-    elif state == "done" and event["side"] == "MEM":
+    elif state == "done" and entry_kind(event) == "event":
         stages.append(("done", "Сверить явку"))
     if not stages:
         return
@@ -1139,7 +1142,11 @@ class EventActions(SafeView):
         )
         self.clear_items()
         await add_event_stage(self, event, row=0)
-        if kind in ("meet", "project") and event["state"] not in ("done", "canceled"):
+        if (
+            event["side"] == "ADM"
+            and kind in ("meet", "project")
+            and event["state"] not in ("done", "canceled")
+        ):
             from .adm_notices import add_controls
 
             await add_controls(self, embed, "event", self.event_id, 2, project=not meet)
@@ -2168,6 +2175,8 @@ class TaskSettings(SafeView):
             ),
             color=0xA878FF,
         )
+        if task.get("mem_meeting"):
+            embed.description = embed.description.replace("**Событие**", "**Мит MEM**", 1)
         if task["side"] == "ADM":
             embed.title = f"{task_code(task)} · {task['title']}"[:256]
             self.back.label = "К списку задач"
@@ -2499,7 +2508,26 @@ class EventsView(ResultsView):
                 await i.response.send_modal(form)
 
         create.callback = open_form
+        if self.kind == "meet":
+            side = self.group["side"] if self.group else "ADM"
+            create.label = f"Создать мит · {side}"
+            create.emoji = "🔒" if side == "ADM" else "👥"
         self.add_item(create)
+        if self.kind == "meet" and self.group is None:
+            mem = discord.ui.Button(
+                label="Создать мит · MEM", emoji="👥", row=2, style=discord.ButtonStyle.success
+            )
+
+            async def mem_groups(i):
+                await replace_view(
+                    i,
+                    GroupsView(
+                        self.bot, self.user_id, return_to=self, kind="meet", meet_side="MEM"
+                    ),
+                )
+
+            mem.callback = mem_groups
+            self.add_item(mem)
         if self.group is not None:
             reminders = discord.ui.Button(label="Напоминания задач", row=2)
 
@@ -2511,8 +2539,12 @@ class EventsView(ResultsView):
 
             reminders.callback = set_reminders
             self.add_item(reminders)
-            if self.group["side"] == "ADM":
-                other = "meet" if self.kind == "project" else "project"
+            if self.group["side"] in ("ADM", "MEM"):
+                other = (
+                    "meet"
+                    if self.kind != "meet"
+                    else ("project" if self.group["side"] == "ADM" else "event")
+                )
                 switch = discord.ui.Button(label=names[other], row=2)
 
                 async def switch_kind(i):
@@ -2579,8 +2611,8 @@ class EventCreateModal(discord.ui.Modal, title="Создать событие"):
     def __init__(self, view):
         super().__init__(timeout=600)
         self.view = view
-        if view.group["side"] == "ADM":
-            self.title = "Создать мит"
+        if view.kind == "meet":
+            self.title = f"Создать мит · {view.group['side']}"
         self.fields = {}
         for key, label, limit, required, placeholder in (
             ("title", "Название", EVENT_TITLE_LIMIT, True, "Например, встреча команды"),
@@ -2623,6 +2655,7 @@ class EventCreateModal(discord.ui.Modal, title="Создать событие"):
             deadline=parse_deadline(values["deadline"], tz),
             description=values["description"],
             group_id=view.group["id"],
+            mem_meeting=view.kind == "meet" and view.group["side"] == "MEM",
             reminder_offsets=event_offsets(values["reminders"]),
         )
         card = TaskView(view.bot, view.user_id, event_id, return_to=view)
@@ -2633,14 +2666,17 @@ class EventCreateModal(discord.ui.Modal, title="Создать событие"):
 
 
 class GroupsView(ResultsView):
-    def __init__(self, bot, user_id, *, return_to=None, kind=None):
+    def __init__(self, bot, user_id, *, return_to=None, kind=None, meet_side="ADM"):
+        self.meet_side = meet_side
         super().__init__(bot, user_id)
         self.return_to = return_to
         self.kind = kind
 
     async def render(self):
         groups = await self.bot.planner.groups(
-            side=("MEM" if self.kind == "event" else "ADM") if self.kind else None
+            side=self.meet_side
+            if self.kind == "meet"
+            else {"event": "MEM", "project": "ADM"}.get(self.kind)
         )
         total = max(1, (len(groups) + PAGE_SIZE - 1) // PAGE_SIZE)
         self.page = min(max(self.page, 0), total - 1)
@@ -2654,6 +2690,10 @@ class GroupsView(ResultsView):
             ),
             color=0xA878FF,
         )
+        if self.kind == "meet":
+            embed.title += f" · {self.meet_side}"
+            if not shown:
+                embed.description = f"Сначала создай группу {self.meet_side} через /с группы."
         self.clear_items()
         if shown:
             options = [

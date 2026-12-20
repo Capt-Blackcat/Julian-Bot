@@ -40,11 +40,11 @@ def task_notice(task, *, show_context, assigner=None):
 def meeting_notice(event):
     lead = event["lead_id"] or event["creator_id"] or event["owner_id"]
     embed = discord.Embed(
-        title=f"Мит {task_code(event)} · {event['title']}"[:256],
+        title=f"Мит {task_code(event, event['side'])} · {event['title']}"[:256],
         description=escaped(event["description"]) or None,
         color=0xA878FF,
     )
-    embed.add_field(name="Группа ADM", value=display_groups(event, 300))
+    embed.add_field(name=f"Группа {event['side']}", value=display_groups(event, 300))
     embed.add_field(name="Статус", value=EVENT_STATES[event["state"]])
     embed.add_field(name="Начало", value=date(event["starts"]))
     if not event["open_end"]:

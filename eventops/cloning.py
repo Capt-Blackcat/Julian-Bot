@@ -175,12 +175,15 @@ async def apply_clone(db, plan, actor, token, expected):
                 [(target, group["id"]) for group in state["groups"]],
             )
             await conn.execute(
-                "UPDATE events SET project=?,role_ids=?,lead_id=? WHERE id=?",
+                "UPDATE events SET project=?,mem_meeting=?,role_ids=?,lead_id=? WHERE id=?",
                 (
                     event["project"],
+                    event["mem_meeting"],
                     event["role_ids"] if plan.people else "[]",
                     (event["lead_id"] or event["creator_id"])
-                    if plan.people and event["side"] == "ADM" and not event["project"]
+                    if plan.people
+                    and (event["side"] == "ADM" or event["mem_meeting"])
+                    and not event["project"]
                     else None,
                     target,
                 ),

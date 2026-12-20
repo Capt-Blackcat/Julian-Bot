@@ -27,7 +27,8 @@ async def deletion_plan(conn, kind, object_id):
         return row["title"], tuple(r[0] for r in tasks), ()
     row = await fetch_one(
         conn,
-        "SELECT e.title,e.project,e.discord_id,g.side FROM events e JOIN event_groups eg "
+        "SELECT e.title,e.project,e.mem_meeting,e.discord_id,g.side FROM events e "
+        "JOIN event_groups eg "
         "ON eg.event_id=e.id JOIN groups g ON g.id=eg.group_id WHERE e.id=? AND e.id>0 LIMIT 1",
         (object_id,),
     )

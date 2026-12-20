@@ -15,6 +15,7 @@ from .domain import (
     audience_ids,
     audit,
     clean_entry,
+    entry_kind,
     fetch_one,
     require_tasks_complete,
 )
@@ -47,7 +48,7 @@ async def current(conn, eid, revision):
     )
     if (
         not event
-        or event["side"] != "ADM"
+        or entry_kind(event) != "meet"
         or event["project"]
         or event["state"] in ("done", "canceled")
         or event["meeting_revision"] != revision
@@ -106,10 +107,10 @@ async def invite(bot, guild, actor, eid, revision, channel_id, expected_people):
     ):
         raise UserError("Для приглашения нужны права организатора сервера.")
     channel, _ = destination(guild, channel_id, actor=actor)
-    if not staff_channel(guild, channel):
-        raise UserError("Для приглашения выбери канал, закрытый для @everyone.")
     async with bot.db.transaction() as conn:
         event = await current(conn, eid, revision)
+        if event["side"] == "ADM" and not staff_channel(guild, channel):
+            raise UserError("Для приглашения выбери канал, закрытый для @everyone.")
         if not leader(event) or event["starts"] <= time.time():
             raise UserError("Укажи организатора и будущее начало мита.")
         ids = set(audience_ids(guild, event)) - {leader(event)}
@@ -168,7 +169,7 @@ async def route_reminder(conn, guild, eid, minutes):
     event = await fetch_one(conn, f"SELECT {EVENT_FIELDS} FROM events e WHERE e.id=?", (eid,))
     if (
         event
-        and event["side"] == "ADM"
+        and entry_kind(event) == "meet"
         and not event["archived"]
         and event["state"] not in ("done", "canceled")
     ):
@@ -365,7 +366,7 @@ async def complete_meeting(bot, guild, eid, actor, revision, summary):
         if (
             not event
             or event["archived"]
-            or event["side"] != "ADM"
+            or entry_kind(event) != "meet"
             or event["project"]
             or event["state"] in ("done", "canceled")
             or event["meeting_revision"] != revision
@@ -439,7 +440,7 @@ async def minutes_delivery(bot, data, member):
     event = await bot.planner.event(data["id"])
     if (
         not event
-        or event["side"] != "ADM"
+        or entry_kind(event) != "meet"
         or event["project"]
         or event["state"] != "done"
         or event["meeting_revision"] != data["revision"]
@@ -478,7 +479,9 @@ async def delivery(bot, guild, data, member, channel):
         title = escaped(event["title"])
         body = f"Мит · **{title}**\nНачало · <t:{event['starts']}:F>"
         if channel:
-            if channel.id != session["channel_id"] or not staff_channel(guild, channel):
+            if channel.id != session["channel_id"] or (
+                event["side"] == "ADM" and not staff_channel(guild, channel)
+            ):
                 return None
             return (
                 channel,
@@ -545,7 +548,9 @@ class InvitationPreview(SafeView):
         self.channel = channel_select(
             [discord.ChannelType.text, discord.ChannelType.news], required=True
         )
-        self.channel.placeholder = "Канал мита, закрытый для @everyone"
+        self.channel.placeholder = (
+            "Закрытый канал ADM" if event["side"] == "ADM" else "Канал мита MEM"
+        )
         self.channel.row = 0
         self.channel.callback = self.choose
         self.channel_id = None
@@ -609,7 +614,7 @@ async def meeting_card(card, event):
     date = f"<t:{event['starts']}:F>" if event["starts"] else "Назначь дату и время"
     lead = f"<@{leader(event)}>" if leader(event) else "Выбери организатора"
     embed.description = (
-        f"**ADM · {display_groups(event)} · {EVENT_STATES[event['state']]}**"
+        f"**{event['side']} · {display_groups(event)} · {EVENT_STATES[event['state']]}**"
         f"\n{date}\nОрганизатор · {lead}"
     )
     if event["description"]:
