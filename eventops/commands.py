@@ -6,7 +6,7 @@ from discord import app_commands
 from .access import require_home, require_setup
 from .community_commands import install_community_commands
 from .deliveries import install_delivery
-from .domain import TASK_STATE_LABELS, UserError, group_key, task_stage
+from .domain import TASK_STATE_LABELS, UserError, active_task, group_key, task_stage
 from .help import HelpView, MemberHelpView
 from .notifications import (
     REMINDER_TYPES,
@@ -152,6 +152,7 @@ def install_commands(bot):
                 r
                 for r in rows
                 if query
+                and active_task(r)
                 and query.casefold() in f"{task_code(r, r['side'])} {r['title']}".casefold()
             ]
             exact = [
@@ -184,7 +185,7 @@ def install_commands(bot):
         number = event_number(query)
         if number is not None:
             row = await bot.planner.task(number)
-            if row:
+            if row and active_task(row):
                 return [
                     app_commands.Choice(
                         name=f"{task_code(row, row['side'])} · {row['title']}"[:100],
@@ -193,6 +194,8 @@ def install_commands(bot):
                 ]
         matches = []
         for row in await bot.planner.assigned_tasks():
+            if not active_task(row):
+                continue
             code = task_code(row, row["side"])
             if query in f"{code} {row['title']}".casefold() or event_number(query) == row["id"]:
                 matches.append(
@@ -748,7 +751,7 @@ class AssignedView(ResultsView):
         import json
 
         from .domain import member_roles, role_ids, task_code, task_filter_stage
-        from .workspace import filter_rows, open_filters
+        from .workspace import add_closed_toggle, filter_rows, open_filters
 
         user = self.assignee_filter if not self.assignee_role else None
         roles = await member_roles(self.bot, user) if user else ()
@@ -829,6 +832,7 @@ class AssignedView(ResultsView):
 
         filters.callback = change_filters
         self.add_item(filters)
+        add_closed_toggle(self, row=2)
         if self.return_to is not None:
             add_back_button(self, self.return_to, label="К панели", row=1)
         self.page_controls(total)

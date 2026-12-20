@@ -163,6 +163,8 @@ class ListFilter(SearchableModal, title="Фильтры"):
         v.group_filter = group["id"] if group else None
         v.group_text = group["name"] if group else ""
         v.state_filter = next(iter(self.state.values), None)
+        if v.state_filter:
+            v.show_closed = False
         v.sort = self.sort.values[0]
         if self.relation:
             v.relation = self.relation.values[0]
@@ -177,6 +179,27 @@ class ListFilter(SearchableModal, title="Фильтры"):
         await error_reply(interaction, error)
 
 
+def add_closed_toggle(view, *, row):
+    showing = view.show_closed or getattr(view, "state_filter", None) in ("done", "canceled")
+    button = discord.ui.Button(
+        label="Только активные" if showing else "Показать завершённые и отменённые",
+        emoji="📂" if showing else "📦",
+        row=row,
+    )
+
+    async def toggle(i):
+        if not await view.interaction_check(i):
+            return
+        view.show_closed = not showing
+        if hasattr(view, "state_filter"):
+            view.state_filter = None
+        view.page = 0
+        await replace_view(i, view)
+
+    button.callback = toggle
+    view.add_item(button)
+
+
 def filter_rows(rows, view):
     def group_matches(row):
         return not view.group_filter or view.group_filter in row["group_ids"]
@@ -185,6 +208,14 @@ def filter_rows(rows, view):
         row
         for row in rows
         if group_matches(row)
+        and (
+            view.show_closed
+            or view.state_filter in ("done", "canceled")
+            or (
+                row["display_state"] not in ("done", "canceled")
+                and row.get("parent_state") not in ("done", "canceled")
+            )
+        )
         and (not view.state_filter or row["display_state"] == view.state_filter)
     ]
     if view.sort == "name":
@@ -346,18 +377,7 @@ class MyWorkspace(ResultsView):
         tasks = (
             await self.records("task", roles) if self.section not in ("event", "project") else []
         )
-        tasks = [
-            r
-            for r in tasks
-            if r[self.relation if self.section == "task" else "assigned"]
-            and (
-                self.state_filter in ("done", "canceled")
-                or (
-                    r["display_state"] not in ("done", "canceled")
-                    and r["parent_state"] not in ("done", "canceled")
-                )
-            )
-        ]
+        tasks = [r for r in tasks if r[self.relation if self.section == "task" else "assigned"]]
         events = (
             await self.records("event", roles)
             if self.section in ("event", "project", "due")
@@ -372,14 +392,9 @@ class MyWorkspace(ResultsView):
                 else not r["project"]
                 and r[self.relation if self.section == "event" else "assigned"]
             )
-            and (self.state_filter or r["state"] not in ("done", "canceled"))
         ]
         deadlines = sorted(
-            (
-                row
-                for row in tasks + events
-                if row["deadline"] is not None and row["display_state"] not in ("done", "canceled")
-            ),
+            (row for row in tasks + events if row["deadline"] is not None),
             key=lambda row: row["deadline"],
         )
         if self.section == "project":
@@ -406,6 +421,7 @@ class MyWorkspace(ResultsView):
 
             async def flip(interaction, target=section):
                 self.check(interaction)
+                self.show_closed = False
                 self.relation = "assigned"
                 self.section, self.page = target, 0
                 self.group_filter = self.state_filter = None
@@ -420,6 +436,7 @@ class MyWorkspace(ResultsView):
             await open_filters(interaction, self, personal=True)
 
         action(self, "Фильтры", "🔎", 1, open_filter)
+        add_closed_toggle(self, row=2)
         from .reputation_ui import PersonalReputation
 
         async def reputation(i):

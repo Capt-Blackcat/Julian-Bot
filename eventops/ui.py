@@ -677,6 +677,8 @@ class JournalEntryModal(discord.ui.Modal):
 
 
 class TaskView(SafeView):
+    show_closed = False
+
     def __init__(self, bot, user_id, event_id, *, return_to=None, tasks_only=False):
         super().__init__(bot, user_id)
         self.tasks_only = tasks_only
@@ -702,7 +704,11 @@ class TaskView(SafeView):
             return await meeting_card(self, event)
         if focus_task_id is not None:
             self.tasks_only = True
-        self.rows = await self.bot.planner.tasks(self.event_id)
+        from .domain import active_task
+        from .workspace import add_closed_toggle
+
+        tasks = await self.bot.planner.tasks(self.event_id)
+        self.rows = tasks if self.show_closed else [r for r in tasks if active_task(r)]
         if focus_task_id is not None:
             parents = {row["id"]: row["parent_id"] for row in self.rows}
             parent = parents.get(focus_task_id)
@@ -725,7 +731,8 @@ class TaskView(SafeView):
             title=f"Событие {task_code(event, event['side'])} · {event['title']}"[:256],
             color=0xA878FF,
         )
-        done = sum(r["state"] == "done" for r in self.rows)
+        closed_count = sum(not active_task(r) for r in tasks)
+        done = sum(r["state"] == "done" and r.get("conclusion") != "canceled" for r in tasks)
         blocked = sum(bool(r["problem"]) for r in self.rows)
         tz = self.bot.config.timezone
         schedule = interval(event, tz)
@@ -735,17 +742,18 @@ class TaskView(SafeView):
             f"**{event['side']} · {EVENT_STATES[event['state']]}** · {display_groups(event)}\n"
             f"{schedule}\n"
             f"Ведут событие · {display_people(event, limit=4)}\n"
-            f"📋 Закрыто задач: {done}/{len(self.rows)} · Проблемы: {blocked}"
+            f"📋 Закрыто задач: {closed_count}/{len(tasks)} · Проблемы: {blocked}"
         )
         if event["side"] == "ADM":
             heading = "Проект" if event["project"] else "Задачи мита"
             embed.title = f"{heading} {task_code(event, event['side'])} · {event['title']}"[:256]
-            embed.description = (
-                f"**ADM · {display_groups(event)}** · выполнено {done}/{len(self.rows)}"
-            )
+            embed.description = f"**ADM · {display_groups(event)}** · выполнено {done}/{len(tasks)}"
         parent_ids = {row["parent_id"] for row in self.rows if row["parent_id"] is not None}
         if not page_rows:
-            embed.add_field(name="Пока нет задач", value="Нажми «➕ Задача».")
+            if tasks:
+                embed.add_field(name="Нет активных задач", value="Завершённые и отменённые скрыты.")
+            else:
+                embed.add_field(name="Пока нет задач", value="Нажми «➕ Задача».")
         for row, depth in page_rows:
             owner = display_people(row, limit=5)
             dependency = f" · зависит от #{row['depends_on']}" if row["depends_on"] else ""
@@ -880,7 +888,13 @@ class TaskView(SafeView):
         expand.callback = toggle_children
         if self.selected in parent_ids:
             self.add_item(expand)
+        closed_toggle = self.show_closed or len(tasks) > len(self.rows)
+        if closed_toggle:
+            add_closed_toggle(self, row=3)
         for emoji, delta in [("⬅️", -1), ("🔄", 0), ("➡️", 1)]:
+            # Discord allows five components per row. Keep both page arrows.
+            if delta == 0 and total > 1 and closed_toggle:
+                continue
             button = discord.ui.Button(
                 emoji=emoji,
                 label="Обновить" if delta == 0 else None,
@@ -955,13 +969,11 @@ class TaskView(SafeView):
             button.callback = open_feedback
             self.add_item(button)
         if event["discord_id"] and event["state"] != "canceled":
-            self.add_item(
-                discord.ui.Button(
-                    label="Открыть в Discord",
-                    url=native_event_url(self.bot, event["discord_id"]),
-                    row=2,
-                )
-            )
+            url = native_event_url(self.bot, event["discord_id"])
+            if sum(c.row == 2 for c in self.children) >= 5:
+                embed.url = url
+            else:
+                self.add_item(discord.ui.Button(label="Открыть в Discord", url=url, row=2))
         return embed
 
 
@@ -1813,7 +1825,9 @@ class MonthView(SafeView):
 
             button.callback = turn
             self.add_item(button)
-        done = discord.ui.Button(label="К текущим" if self.completed else "Завершённые", row=2)
+        done = discord.ui.Button(
+            label="К текущим" if self.completed else "Завершённые и отменённые", row=2
+        )
 
         async def toggle_done(i):
             self.completed = not self.completed
@@ -2346,6 +2360,8 @@ class ConfirmCancellation(SafeView):
 
 
 class ResultsView(SafeView):
+    show_closed = False
+
     def __init__(self, bot, user_id):
         super().__init__(bot, user_id)
         self.page = 0
@@ -2428,14 +2444,9 @@ class EventsView(ResultsView):
                 return discord.Embed(title="Группа удалена", color=0xA878FF)
             self.group = current
             rows = await self.bot.planner.all_events(group_id=self.group["id"])
-        from .workspace import filter_rows
+        from .workspace import add_closed_toggle, filter_rows
 
-        rows = [
-            r
-            for r in rows
-            if entry_kind(r) == self.kind
-            and (self.kind == "project" or self.state_filter == "done" or r["state"] != "done")
-        ]
+        rows = [r for r in rows if entry_kind(r) == self.kind]
         for row in rows:
             row["group_ids"] = json.loads(row["group_ids"])
             row["display_state"] = event_stage(row["state"])
@@ -2465,6 +2476,7 @@ class EventsView(ResultsView):
         if not rows:
             embed.description = "По выбранным условиям записей нет."
         self.clear_items()
+        add_closed_toggle(self, row=1)
         add_event_picker(self, rows, in_place=True)
         self.page_controls(total)
         if self.return_to is not None:
@@ -2777,7 +2789,7 @@ async def matching_events(bot, query, *, kind=None, include_done=False):
         row
         for row in rows
         if (not kind or entry_kind(row) == kind)
-        and (include_done or kind == "project" or row["state"] != "done")
+        and (include_done or row["state"] not in ("done", "canceled"))
         and (
             value in row["title"].casefold()
             or row["id"] == number

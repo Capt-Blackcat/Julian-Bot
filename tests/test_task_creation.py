@@ -763,6 +763,11 @@ async def test_group_navigation_expands_nested_tasks_and_keeps_status_controls(
     await choose_values(card, interaction, grandchild)
     await set_task_stage(card, interaction, "completed")
     refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
+    assert "Следующий уровень" not in str(refreshed.to_dict())
+    assert grandchild not in {r["id"] for r in card.rows}
+    await click_button(card, interaction, "Показать завершённые и отменённые")
+    refreshed = interaction.edit_original_response.await_args.kwargs["embed"]
+    await choose_values(card, interaction, grandchild)
     assert any(
         "Следующий уровень" in field.value and "Завершено" in field.value
         for field in refreshed.fields
