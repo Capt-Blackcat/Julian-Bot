@@ -88,6 +88,7 @@ async def link_receipt(db, request):
             raise UserError("Состояние публикации изменилось. Откройте карточку события.")
         if (
             current["side"] != "MEM"
+            or current.get("mem_meeting")
             or current["discord_id"] != request["previous_id"]
             or (
                 current["state"] != "canceled"

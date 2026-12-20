@@ -668,7 +668,7 @@ class RoleSync:
                 self.requested = True
 
     def publication_options(self, event, location, channel_id):
-        if event["side"] != "MEM":
+        if event["side"] != "MEM" or event.get("mem_meeting"):
             raise UserError("Публикация в Discord доступна для событий групп MEM.")
         if channel_id is not None and location is not None:
             raise UserError("Выбери голосовой канал или внешнее место.")

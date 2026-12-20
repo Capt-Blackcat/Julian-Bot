@@ -278,7 +278,8 @@ class MyWorkspace(ResultsView):
             rows = await self.bot.db.rows(
                 f"""
                 WITH personal AS (
-                    SELECT e.id,e.title,e.state,e.deadline,e.starts,e.project,{EVENT_SIDE} AS side,
+                    SELECT e.id,e.title,e.state,e.deadline,e.starts,e.project,e.mem_meeting,
+                        {EVENT_SIDE} AS side,
                         {TASK_GROUP.replace("t.event_id", "e.id")}, {membership} AS groups,
                         (e.creator_id=:uid AND :admin) AS created,
                         (:admin AND (EXISTS (SELECT 1 FROM event_assignees
@@ -301,7 +302,11 @@ class MyWorkspace(ResultsView):
                          OR EXISTS (SELECT 1 FROM contribution_grants
                                     WHERE event_id=e.id AND user_id=:uid)) AS participating
                     FROM events e WHERE e.archived=0 AND e.id>0 AND (:admin OR e.project=0)
-                    AND (:admin OR ({EVENT_SIDE}='MEM' AND
+                    AND (:admin OR (e.mem_meeting=1 AND EXISTS (
+                        SELECT 1 FROM meeting_invitees mi
+                        WHERE mi.event_id=e.id AND mi.revision=e.meeting_revision
+                        AND mi.user_id=:uid))
+                        OR ({EVENT_SIDE}='MEM' AND
                         (e.discord_id IS NOT NULL OR EXISTS (SELECT 1 FROM attendance
                             WHERE event_id=e.id AND user_id=:uid AND status='present'))))
                 )

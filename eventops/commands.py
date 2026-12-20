@@ -364,7 +364,7 @@ def install_commands(bot):
 
     async def require_mem_event(eid):
         row = await bot.planner.event(eid)
-        if not row or row["side"] != "MEM":
+        if not row or row["side"] != "MEM" or row.get("mem_meeting"):
             raise UserError("Нужно событие MEM. Для мита или проекта открой его карточку.")
 
     @event.command(name="удалить", description="В архив до публикации")
@@ -393,7 +393,7 @@ def install_commands(bot):
             return
         event_id = event_number(query)
         entry = await bot.planner.event(event_id) if event_id is not None else None
-        if entry and entry["side"] == "MEM":
+        if entry and entry["side"] == "MEM" and not entry.get("mem_meeting"):
             await send_tasks(bot, interaction, event_id)
             return
         matches = await matching_events(bot, query, kind="event")
@@ -600,7 +600,7 @@ def install_commands(bot):
     org.command(name="группы", description="Группы событий")(show_group.callback)
     org.command(name="задачи", description="Список задач")(personal_tasks)
 
-    @org.command(name="миты", description="Миты ADM")
+    @org.command(name="миты", description="Миты ADM и MEM")
     async def meets(interaction: discord.Interaction, поиск: str | None = None):
         await privileged(bot, interaction)
         await send_event_list(bot, interaction, поиск or "", kind="meet")

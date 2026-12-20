@@ -13,7 +13,8 @@ from eventops.task_dm import MemberTask
 from eventops.ui import TaskSettings, TaskView
 
 
-async def test_meeting_invitations_proposals_and_reminders(db, planner):
+@pytest.mark.parametrize("side", ["ADM", "MEM"])
+async def test_meeting_invitations_proposals_and_reminders(db, planner, side):
     now = int(time.time())
     start = now + 7200
     everyone = SimpleNamespace(id=1)
@@ -25,7 +26,7 @@ async def test_meeting_invitations_proposals_and_reminders(db, planner):
     people = {u.id: u for u in (lead, direct, by_role)}
     chan = Mock(spec=discord.TextChannel, id=110, type=discord.ChannelType.text)
     chan.permissions_for = lambda member: discord.Permissions(
-        view_channel=member != everyone, send_messages=True
+        view_channel=side == "MEM" or member != everyone, send_messages=True
     )
     guild = SimpleNamespace(
         id=1,
@@ -44,10 +45,29 @@ async def test_meeting_invitations_proposals_and_reminders(db, planner):
         get_guild=lambda _: guild,
         config=SimpleNamespace(guild_id=1, organizer_role_id=None, event_role_id=None),
     )
-    await planner.add_group("Команда", "ADM", actor=42)
+    await planner.add_group("Команда", side, actor=42)
     eid = await planner.create_event(
-        "Планирование", start, start + 3600, "Команда", 43, 42, description="Обсудить сроки"
+        "Планирование",
+        start,
+        start + 3600,
+        "Команда",
+        43,
+        42,
+        description="Обсудить сроки",
+        mem_meeting=side == "MEM",
     )
+    from zoneinfo import ZoneInfo
+
+    from eventops.ui import EventsView, matching_events
+
+    bot.config.timezone = ZoneInfo("UTC")
+    catalog = EventsView(bot, 42, "", kind="meet")
+    await catalog.render()
+    assert {"Создать мит · ADM", "Создать мит · MEM"} <= {
+        getattr(c, "label", None) for c in catalog.children
+    }
+    assert [r["id"] for r in await matching_events(bot, "", kind="meet")] == [eid]
+    assert not await matching_events(bot, "", kind="event")
     await planner.edit_event(eid, 42, roles=[51])
     rev = (await planner.event(eid))["meeting_revision"]
     with pytest.raises(UserError):
@@ -59,6 +79,7 @@ async def test_meeting_invitations_proposals_and_reminders(db, planner):
     assert len(queued) == 3
     target, body, options = await delivery_body(bot, guild, queued[0])
     assert target is direct and len(options["view"].children) == 2
+    assert side in options["embed"].title
     assert "Планирование" in body
     assert options["embed"].description == "Обсудить сроки"
     late = SimpleNamespace(id=45, roles=[team], bot=False)

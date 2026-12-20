@@ -75,6 +75,10 @@ JOURNAL_TRIGGER = """CREATE TRIGGER route_journal AFTER INSERT ON changes BEGIN
 
 
 MIGRATIONS = {
+    40509: (
+        "ALTER TABLE events ADD COLUMN mem_meeting INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(mem_meeting IN (0,1))",
+    ),
     40508: (
         "DROP TRIGGER route_journal",
         JOURNAL_TRIGGER.replace("'task.archive',", "'task.archive','task.move',"),
