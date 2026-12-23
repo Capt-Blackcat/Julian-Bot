@@ -156,6 +156,11 @@ class EventBot(discord.Client):
                 for row in rows:
                     await queue(conn, row["faction_id"], member.id)
 
+            if not member.bot:
+                from .bot_feedback import welcome
+
+                await welcome(self.db, member)
+
     async def on_guild_role_delete(self, role):
         if role.guild.id == self.config.guild_id:
             from .factions import queue

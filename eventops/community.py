@@ -8,7 +8,7 @@ import discord
 from .access import staff
 from .access import staff_channel as private_log
 from .attendance import reputation_name, reputation_text
-from .bot_feedback import DM_HINT, dm_text
+from .bot_feedback import dm_text
 from .community_db import enqueue
 from .domain import UserError, clean_entry, fetch_one
 from .profiles import Profiles
@@ -738,7 +738,6 @@ class Community:
                     name="До правки", value=(summary + "\n" + escaped(before["comment"]))[:1024]
                 )
             await channel.send(
-                content=None if private else DM_HINT,
                 embed=embed,
                 allowed_mentions=NO_PINGS,
             )
@@ -1052,7 +1051,6 @@ class Community:
         ):
             job["failure_preview"] = f"{title}\n{blurb}"
         await member.send(
-            content=DM_HINT,
             embed=embed,
             allowed_mentions=NO_PINGS,
             **options,

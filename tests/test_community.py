@@ -581,7 +581,6 @@ async def test_custom_dm_broadcast_checks_current_roles_before_sending(community
     member.send.assert_awaited_once()
     assert member.send.await_args.args[0].splitlines() == [
         "Встречаемся в холле @everyone",
-        "-# Поддержка — напиши мне в ЛС",
     ]
     assert not member.send.await_args.kwargs["allowed_mentions"].everyone
     other.send.assert_not_awaited()
@@ -731,9 +730,8 @@ async def test_batch_achievement_privacy_and_holders(community_env):
     await bot.community.send_dm(first, jobs[0], json.loads(jobs[0]["data"]) | {"actor": admin.id})
     rendered = first.send.await_args.kwargs
     assert "Следопыт" in rendered["embed"].description
-    assert (
-        f"<@{admin.id}>" not in rendered["embed"].description and "Поддержка" in rendered["content"]
-    )
+    assert f"<@{admin.id}>" not in rendered["embed"].description
+    assert not rendered.get("content")
     snapshot = await service.snapshot(first.id)
     assert "actor_id" not in snapshot["achievements"][0]
     # Historical public cards contain the actor; their renderer must hide it as well.
