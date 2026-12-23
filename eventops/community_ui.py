@@ -6,7 +6,7 @@ import discord
 
 from .access import organizer
 from .attendance import ATTENDANCE_LABELS, reputation_text
-from .bot_feedback import DM_HINT, dm_text, interaction_text
+from .bot_feedback import dm_text, interaction_text
 from .community import (
     NO_PINGS,
     REVIEW_COMMENT_LIMIT,
@@ -1045,13 +1045,7 @@ async def share_profile(community, channel, card_id, *, requester=None):
             "UPDATE public_cards SET channel_id=? WHERE id=?", (channel.id, card_id)
         )
     await channel.send(
-        content=(
-            f"<@{requester}>, профиль разрешили показать."
-            if requester
-            else DM_HINT
-            if isinstance(channel, (discord.Member, discord.User, discord.DMChannel))
-            else None
-        ),
+        content=(f"<@{requester}>, профиль разрешили показать." if requester else None),
         embed=profile_embed(snapshot),
         view=entry_view(card_id, ("public_card", "Открыть профиль")),
         allowed_mentions=(

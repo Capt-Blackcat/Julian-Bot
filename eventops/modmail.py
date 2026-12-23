@@ -11,7 +11,6 @@ from .access import verified_member
 
 log = logging.getLogger(__name__)
 MENTIONS = discord.AllowedMentions.none()
-FIRST_NOTICE = "Эту переписку и вложения видит команда поддержки сервера."
 UNAVAILABLE = "Поддержка через ЛС пока недоступна. Обратись к команде в чате сервера."
 
 
@@ -37,7 +36,7 @@ def support_forum(guild, channel_id):
 
 
 async def relay(message, destination, prefix):
-    text = f"{prefix}\n{message.content}" if message.content else prefix
+    text = "\n".join(filter(None, (prefix, message.content)))
     with ExitStack() as stack:
         files = []
         for attachment in message.attachments:
@@ -48,7 +47,7 @@ async def relay(message, destination, prefix):
         for chunk in chunks[:-1]:
             await destination.send(chunk, allowed_mentions=MENTIONS, suppress_embeds=True)
         await destination.send(
-            chunks[-1],
+            chunks[-1] if chunks else None,
             files=files,
             allowed_mentions=MENTIONS,
             suppress_embeds=True,
@@ -114,9 +113,6 @@ class Modmail:
                 return
             uid = member.id
             old = await self.db.one("SELECT * FROM support_threads WHERE user_id=?", (uid,))
-            if not old or not old["notified"]:
-                if not await self.tell(message.channel, FIRST_NOTICE):
-                    return
             thread = await self.thread_for(guild, forum, member, old)
             current, _ = await self.options(guild)
             if not current or current.id != thread.parent_id:
@@ -212,7 +208,7 @@ class Modmail:
                 (recipient.id, forum.id, message.channel.id),
             ):
                 return
-            await relay(message, recipient, "**Ответ команды поддержки**")
+            await relay(message, recipient, "")
         except discord.Forbidden:
             await self.tell(
                 message.channel, "Ответ не доставлен. Проверь доступность ЛС участника."
