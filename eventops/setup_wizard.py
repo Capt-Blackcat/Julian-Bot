@@ -5,6 +5,7 @@ import json
 import discord
 
 from .access import can_setup, require_setup
+from .bot_feedback import WELCOME
 from .domain import UserError, fetch_one, record_change
 from .feedback_setup import CriteriaForm, FeedbackTemplate
 from .navigation import NavigationSearch, matches_intent
@@ -43,7 +44,7 @@ SECTIONS = (
         "Анонсы, голосовой канал, отзывы, журнал и поддержка",
         "куда отправлять писать публиковать анонс пост войс голосовой форум лог фидбек канал "
         "каналы обсуждения отзывы журнал юлиан джулиан бот поддержка modmail переписка лс "
-        "ошибки сбои доставка очередь",
+        "ошибки сбои доставка очередь приветствие вход новичок новые участники",
     ),
     (
         "Даты и часовой пояс",
@@ -150,7 +151,8 @@ class SetupWizard(SafeView):
     async def render(self):
         self.clear_items()
         self.values = await self.bot.db.one(
-            "SELECT i.voice_channel_id,i.support_forum_id,i.support_roles,i.revision,"
+            "SELECT i.welcome_text,i.voice_channel_id,"
+            "i.support_forum_id,i.support_roles,i.revision,"
             "i.native_group_id,i.setup_role_id,i.curator_user_id,"
             "i.moderation_roles,i.moderation_channel,i.publication_role_id, "
             "i.journal_channel,i.failure_channel,i.denied_channel_id, "
@@ -366,6 +368,11 @@ class SetupWizard(SafeView):
 
         self.action("Подсказки при закрытых ЛС", open_fallback, row=3)
         self.action("Каналы напоминаний", self.open_section(REMINDERS), row=3, emoji="🔔")
+
+        async def welcome(i):
+            await i.response.send_modal(WelcomeForm(self))
+
+        self.action("Приветствие", welcome, row=3, emoji="👋")
 
     async def groups(self, embed):
         rows = await self.bot.db.rows(
@@ -936,6 +943,53 @@ class FallbackChannel(WizardForm, title="Подсказки при закрыт�
         if channel:
             destination(i.guild, channel, actor=i.user)
         await self.update(i, {"denied_channel_id": channel})
+
+
+class WelcomeForm(WizardForm, title="Приветствие при входе"):
+    def __init__(self, wizard, draft=None):
+        super().__init__(wizard)
+        self.text = self.field(
+            "Текст личного сообщения",
+            discord.ui.TextInput(
+                style=discord.TextStyle.paragraph,
+                required=False,
+                max_length=2000,
+                default=draft or wizard.values["welcome_text"] or WELCOME,
+            ),
+            "Очисти поле для сброса. Перед сохранением увидишь предпросмотр.",
+        )
+
+    async def on_submit(self, i):
+        self.wizard.check(i)
+        text = str(self.text).strip() or WELCOME
+        if len(text.encode("utf-16-le")) // 2 > 2000:
+            raise UserError("Сократи приветствие до 2000 символов с учётом эмодзи.")
+        preview = WelcomePreview(self, text)
+        await i.response.edit_message(
+            embed=discord.Embed(title="👋 Предпросмотр приветствия", description=text),
+            view=preview,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class WelcomePreview(SafeView):
+    def __init__(self, form, text):
+        self.form, self.text = form, text
+        super().__init__(form.wizard.bot, form.wizard.user_id, private=False)
+
+    @discord.ui.button(label="Сохранить", style=discord.ButtonStyle.success)
+    async def save(self, i, button):
+        await self.form.update(i, {"welcome_text": None if self.text == WELCOME else self.text})
+
+    @discord.ui.button(label="Изменить")
+    async def edit(self, i, button):
+        self.form.wizard.check(i)
+        await i.response.send_modal(WelcomeForm(self.form.wizard, self.text))
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, i, button):
+        await self.form.defer_checked(i)
+        await self.form.wizard.redraw(i)
 
 
 class SupportForm(WizardForm, title="Переписка с поддержкой"):

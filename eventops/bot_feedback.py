@@ -52,8 +52,9 @@ async def welcome(db, member):
         claim = await conn.execute("INSERT OR IGNORE INTO welcome_receipts VALUES(?)", (member.id,))
         if not claim.rowcount:
             return
+        text = (await conn.execute_fetchall("SELECT welcome_text FROM instance WHERE id=1"))[0][0]
     try:
-        await member.send(WELCOME, allowed_mentions=discord.AllowedMentions.none())
+        await member.send(text or WELCOME, allowed_mentions=discord.AllowedMentions.none())
     except (discord.HTTPException, OSError) as exc:
         logging.getLogger(__name__).warning(
             "Welcome DM failed for %s: %s", member.id, type(exc).__name__

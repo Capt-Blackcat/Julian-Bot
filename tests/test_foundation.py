@@ -205,3 +205,36 @@ async def test_single_admin_command_opens_owner_wizard_and_group_form(tmp_path):
                 assert "только канал" in (await wizard.render()).fields[0].value
     finally:
         await bot.close()
+
+
+async def test_custom_welcome_preview_and_reset(tmp_path):
+    from eventops.bot_feedback import WELCOME
+    from eventops.setup_wizard import CHANNELS, WelcomeForm
+
+    bot = EventBot(Config("fake", 7, 0, 0, ZoneInfo("UTC"), tmp_path / "welcome.db"))
+    await bot.db.open()
+    guild = SimpleNamespace(id=7, owner_id=42)
+    user = Mock(spec=discord.Member, id=42, roles=[])
+    i = SimpleNamespace(
+        guild=guild, guild_id=7, user=user, response=AsyncMock(), edit_original_response=AsyncMock()
+    )
+    try:
+        wizard = SetupWizard(bot, 42)
+        wizard.step = CHANNELS
+        await wizard.render()
+        for uid, text in [(90, "Привет, **команда**!"), (91, "")]:
+            form = WelcomeForm(wizard)
+            form.text._value = text
+            await form.on_submit(i)
+            preview = i.response.edit_message.await_args.kwargs
+            assert preview["embed"].description == (text or WELCOME)
+            guild.owner_id = 43
+            with pytest.raises(UserError):
+                await preview["view"].save.callback(i)
+            guild.owner_id = 42
+            await preview["view"].save.callback(i)
+            member = SimpleNamespace(id=uid, bot=False, guild=guild, send=AsyncMock())
+            await bot.on_member_join(member)
+            assert member.send.await_args.args == (text or WELCOME,)
+    finally:
+        await bot.db.close()

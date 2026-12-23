@@ -75,6 +75,7 @@ JOURNAL_TRIGGER = """CREATE TRIGGER route_journal AFTER INSERT ON changes BEGIN
 
 
 MIGRATIONS = {
+    40511: ("ALTER TABLE instance ADD COLUMN welcome_text TEXT",),
     40510: ("CREATE TABLE welcome_receipts(user_id INTEGER PRIMARY KEY)",),
     40509: (
         "ALTER TABLE events ADD COLUMN mem_meeting INTEGER NOT NULL DEFAULT 0 "

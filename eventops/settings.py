@@ -12,6 +12,7 @@ from .ui import SafeView, consume_confirmation
 
 COVER_LIMIT = 8 * 1024 * 1024
 SETTING_KEYS = {
+    "welcome_text",
     "support_forum_id",
     "support_roles",
     "denied_channel_id",
