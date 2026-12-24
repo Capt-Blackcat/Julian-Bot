@@ -37,20 +37,29 @@ def support_forum(guild, channel_id):
 
 async def relay(message, destination, prefix):
     text = "\n".join(filter(None, (prefix, message.content)))
-    with ExitStack() as stack:
-        files = []
-        for attachment in message.attachments:
-            file = await attachment.to_file()
-            stack.callback(file.close)
-            files.append(file)
-        chunks = [text[start : start + 2000] for start in range(0, len(text), 2000)]
-        for chunk in chunks[:-1]:
-            await destination.send(chunk, allowed_mentions=MENTIONS, suppress_embeds=True)
+    chunks = [text[start : start + 2000] for start in range(0, len(text), 2000)]
+    for chunk in chunks:
+        await destination.send(chunk, allowed_mentions=MENTIONS, suppress_embeds=False)
+
+    # Send independently so one rejected upload cannot discard other attachments.
+    for attachment in message.attachments:
+        try:
+            with ExitStack() as stack:
+                file = await attachment.to_file(use_cached=True, spoiler=attachment.is_spoiler())
+                stack.callback(file.close)
+                await destination.send(file=file, allowed_mentions=MENTIONS)
+        except (discord.HTTPException, OSError):
+            log.warning("Support attachment upload failed: attachment=%s", attachment.id)
+            await destination.send(
+                f"Вложение не удалось загрузить повторно: {attachment.url}",
+                allowed_mentions=MENTIONS,
+                suppress_embeds=False,
+            )
+
+    # Sticker IDs are not necessarily usable in another guild or a DM.
+    for sticker in message.stickers:
         await destination.send(
-            chunks[-1] if chunks else None,
-            files=files,
-            allowed_mentions=MENTIONS,
-            suppress_embeds=True,
+            str(sticker.url), allowed_mentions=MENTIONS, suppress_embeds=False
         )
 
 
@@ -67,7 +76,7 @@ class Modmail:
             or message.type not in (discord.MessageType.default, discord.MessageType.reply)
         ):
             return
-        if not (message.content or message.attachments):
+        if not (message.content or message.attachments or message.stickers):
             return
         guild = self.bot.get_guild(self.bot.config.guild_id)
         if message.guild is None:
