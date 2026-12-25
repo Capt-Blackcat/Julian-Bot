@@ -17,6 +17,7 @@ from .domain import (
     ENTRY_NAMES,
     TASK_STATE_LABELS,
     UserError,
+    active_task,
     assigned_member,
     audience_ids,
     entry_kind,
@@ -142,7 +143,7 @@ async def delivery_body(bot, guild, row):
         body = data["text"]
     elif source == "task":
         task = await bot.planner.task(data["id"])
-        if not task or (member and not assigned_member(task, member)):
+        if not task or not active_task(task) or (member and not assigned_member(task, member)):
             return None
         if (
             channel
@@ -164,6 +165,8 @@ async def delivery_body(bot, guild, row):
             events = await bot.planner.all_events(group_id=data["id"], limit=251)
         visible = []
         for event in events[:250]:
+            if event["state"] in ("done", "canceled"):
+                continue
             if is_staff:
                 visible.append(event)
             elif (
@@ -179,7 +182,7 @@ async def delivery_body(bot, guild, row):
                         )
                 except discord.NotFound:
                     continue
-                if native.status == discord.EventStatus.canceled:
+                if native.status in (discord.EventStatus.canceled, discord.EventStatus.completed):
                     continue
                 channel = guild.get_channel(native.channel_id) if native.channel_id else None
                 if native.channel_id and not (
@@ -200,6 +203,7 @@ async def delivery_body(bot, guild, row):
         rows = await bot.planner.assigned_tasks(
             user_id, roles=await member_roles(bot, user_id), limit=251
         )
+        rows = [r for r in rows if active_task(r)]
         if not rows:
             return None
         body = "Назначенные задачи\n" + "\n".join(
@@ -449,7 +453,12 @@ async def open_project_tasks(bot, project_id):
 
 async def project_delivery(bot, data, member):
     project = await bot.planner.event(data["id"])
-    if not member or not project or entry_kind(project) != "project":
+    if (
+        not member
+        or not project
+        or project["state"] in ("done", "canceled")
+        or entry_kind(project) != "project"
+    ):
         return None
     tasks = await open_project_tasks(bot, project["id"])
     if not tasks or (

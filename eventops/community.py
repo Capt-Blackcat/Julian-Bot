@@ -372,9 +372,9 @@ class Community:
             notice = None
             try:
                 task = await self.bot.planner.task(job["task_id"])
-                from .domain import assigned_member
+                from .domain import active_task, assigned_member
 
-                if task:
+                if task and active_task(task):
                     member = await verified_member(guild, job["user_id"])
                     if member and assigned_member(task, member):
                         actor = job["actor_id"]
@@ -889,6 +889,7 @@ class Community:
             if (
                 not event
                 or event["side"] != "MEM"
+                or event["state"] in ("done", "canceled")
                 or not await self.db.one(
                     "SELECT 1 FROM interests WHERE event_id=? AND user_id=?",
                     (event["discord_id"], member.id),
@@ -933,8 +934,10 @@ class Community:
             if not subscription:
                 return "skipped"
             event = await self.db.one(
-                "SELECT id,title FROM events WHERE discord_id=? AND archived=0", (subject,)
+                "SELECT id,title,state FROM events WHERE discord_id=? AND archived=0", (subject,)
             )
+            if event and event["state"] in ("done", "canceled"):
+                return "skipped"
             title = event["title"] if event else "Запись на событие"
             from .reputation import event_access
 

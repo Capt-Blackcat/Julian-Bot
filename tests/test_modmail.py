@@ -15,6 +15,7 @@ def message(mid, author, channel, *, guild=None, content="Текст", attachmen
         channel=channel,
         content=content,
         attachments=attachments,
+        stickers=[],
         type=discord.MessageType.default,
         webhook_id=None,
     )
@@ -61,7 +62,7 @@ async def test_dm_resume_and_recreate_thread(mail):
     await asyncio.gather(service.on_message(first), service.on_message(first))
     dm.send.assert_not_awaited()
     assert forum.create_thread.await_args.kwargs["name"] == "Игрок · 20"
-    assert thread.send.await_args.kwargs["files"] == [file]
+    assert thread.send.await_args.kwargs["file"] == file
     assert not thread.send.await_args.kwargs["allowed_mentions"].everyone
 
     thread.archived = True
@@ -69,14 +70,14 @@ async def test_dm_resume_and_recreate_thread(mail):
     await restarted.on_message(first)
     await restarted.on_message(message(102, member, dm))
     thread.edit.assert_awaited_once_with(archived=False)
-    assert thread.send.await_count == 2
+    assert thread.send.await_count == 3
     forum.create_thread.assert_awaited_once()
     dm.send.assert_not_awaited()
 
     bot.fetch_channel.side_effect = discord.NotFound(Mock(status=404, reason="gone"), "gone")
     await restarted.on_message(message(103, member, dm))
     assert forum.create_thread.await_count == 2
-    assert thread.send.await_count == 3
+    assert thread.send.await_count == 4
 
 
 async def test_recovers_thread_created_before_receipt_was_saved(mail):
@@ -112,8 +113,8 @@ async def test_reply_roles_notes_closed_dm_and_duplicates(mail):
     await service.on_message(
         message(207, staff, thread, guild=guild, content="", attachments=[attachment])
     )
-    assert member.send.await_args.args == (None,)
-    assert member.send.await_args.kwargs["files"] == [file]
+    assert member.send.await_args.args == ()
+    assert member.send.await_args.kwargs["file"] == file
 
     member.send.side_effect = discord.Forbidden(Mock(status=403, reason="closed"), "closed")
     await service.on_message(message(205, staff, thread, guild=guild))

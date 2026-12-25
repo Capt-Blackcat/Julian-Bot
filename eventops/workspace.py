@@ -266,9 +266,6 @@ class MyWorkspace(ResultsView):
         event_role = task_role.replace("t.role_ids", "e.role_ids")
         # A later edit to another role must not change who assigned this one.
         role_actor = """coalesce(json_extract(t.role_assigners,'$.'||role.value),t.creator_id)"""
-        incoming_role = f"""EXISTS (SELECT 1 FROM json_each(t.role_ids) role
-            WHERE role.value IN (SELECT value FROM json_each(:roles))
-            AND {role_actor} IS NOT :uid)"""
         outgoing_role = f"""EXISTS (SELECT 1 FROM json_each(t.role_ids) role
             WHERE {role_actor}=:uid)"""
         membership = (
@@ -340,8 +337,8 @@ class MyWorkspace(ResultsView):
                        (SELECT assigned_by FROM task_assignees
                         WHERE task_id=t.id AND user_id=:uid) AS assigner,
                        EXISTS (SELECT 1 FROM task_assignees
-                        WHERE task_id=t.id AND user_id=:uid AND assigned_by IS NOT :uid)
-                        OR {incoming_role} AS assigned
+                        WHERE task_id=t.id AND user_id=:uid)
+                        OR {task_role} AS assigned
                 FROM tasks t JOIN events e ON e.id=t.event_id
                 WHERE t.archived=0 AND e.archived=0 AND (
                     (:admin AND (t.creator_id=:uid OR {outgoing_role})) OR {task_role} OR EXISTS (

@@ -9,7 +9,15 @@ import discord
 from .access import staff, staff_channel
 from .bot_feedback import dm_text
 from .deliveries import store_delivery
-from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, audit, fetch_one
+from .domain import (
+    EVENT_SIDE,
+    UserError,
+    active_task,
+    assigned_member,
+    audience_ids,
+    audit,
+    fetch_one,
+)
 from .notifications import destination, event_notice, mention_content
 from .reminder_intervals import format_offset, parse_offsets
 from .select_search import SearchableModal, SearchableSelect
@@ -293,7 +301,7 @@ async def delivery(bot, guild, data, member, channel, role, is_staff):
     assigned = member and assigned_member(item, member)
     if task and (channel or is_staff or assigned):
         current = await bot.planner.task(subject)
-        if not current:
+        if not current or not active_task(current):
             return None
         details["embed"] = task_notice(current, show_context=bool(channel or is_staff))
     if not task and (not private or assigned):

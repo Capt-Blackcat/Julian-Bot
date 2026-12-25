@@ -27,12 +27,17 @@ async def test_my_incoming_and_outgoing(db, planner, eid):
     await planner.add_task(eid, "Самоназначение", 42, None, None, 42)
     await planner.add_task(eid, "Исходящая", 43, None, None, 42)
     text = str((await view.render()).to_dict())
-    assert "Входящая" in text and "Самоназначение" not in text and "Исходящая" not in text
+    assert "Входящая" in text and "Самоназначение" in text and "Исходящая" not in text
     await planner.add_task(eid, "Ролевая", None, None, None, 43, roles=[51])
     own = await planner.add_task(eid, "Моя роль", None, None, None, 42, roles=[51])
     await planner.change_task(own, 43, roles=[51, 52])
     rows = await view.records("task", [51])
-    assert {r["title"] for r in rows if r["assigned"]} == {"Входящая", "Ролевая"}
+    assert {r["title"] for r in rows if r["assigned"]} == {
+        "Входящая",
+        "Ролевая",
+        "Самоназначение",
+        "Моя роль",
+    }
     assert {r["title"] for r in rows if r["delegated"]} == {
         "Самоназначение",
         "Исходящая",

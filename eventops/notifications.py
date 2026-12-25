@@ -9,7 +9,15 @@ import discord
 
 from .access import staff, staff_channel, verified_member
 from .bot_feedback import dm_text
-from .domain import EVENT_SIDE, UserError, assigned_member, audience_ids, fetch_one, record_change
+from .domain import (
+    EVENT_SIDE,
+    UserError,
+    active_task,
+    assigned_member,
+    audience_ids,
+    fetch_one,
+    record_change,
+)
 from .reminder_intervals import MAX_OFFSET, normalize_offsets, parse_offsets
 from .select_search import SearchableSelect
 
@@ -752,6 +760,13 @@ class Notifier:
     ):
         key = (ledger or kind, row["subject_id"], row["due"], minutes)
         async with self.db.transaction() as conn:
+            if kind in EVENT_REMINDERS and not await fetch_one(
+                conn,
+                "SELECT 1 FROM events WHERE id=? AND archived=0 "
+                "AND state NOT IN ('done','canceled')",
+                (row["event_id"],),
+            ):
+                return
             claim = await conn.execute(
                 "INSERT INTO reminder_deliveries(kind,subject_id,due,minutes,status)"
                 " VALUES(?,?,?,?,'sending') ON CONFLICT(kind,subject_id,due,minutes) "
@@ -800,7 +815,7 @@ class Notifier:
                         or not member
                         or not assigned_member(task, member)
                         or task["deadline"] != row["due"]
-                        or task["state"] == "done"
+                        or not active_task(task)
                     ):
                         raise UserError("Для напоминания в ЛС нужен текущий ответственный.")
                     from .access import staff
@@ -840,7 +855,7 @@ class Notifier:
                 from .notice_cards import task_notice
 
                 task = await self.bot.planner.task(row["subject_id"])
-                if not task or task["deadline"] != row["due"] or task["state"] == "done":
+                if not task or task["deadline"] != row["due"] or not active_task(task):
                     raise UserError("Дедлайн задачи уже изменился.")
                 content = f"🔔 Срок задачи · <t:{row['due']}:R>"
                 details["embed"] = task_notice(task, show_context=True)

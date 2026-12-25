@@ -1225,5 +1225,8 @@ async def test_project_delivery_by_member_role_or_assignees(task_ui, db, planner
     assert len(body) < 2000
     report = options["file"].fp.read().decode("utf-8-sig")
     assert "А" * 1400 in report and "Б" * 1400 in report
+    for status in ("done", "canceled", "planning"):
+        await db.write("UPDATE events SET state=? WHERE id=?", (status, project))
+        assert (await delivery_body(root.bot, i.guild, row) is None) == (status != "planning")
     member.roles.clear()
     assert await delivery_body(root.bot, i.guild, row) is None
