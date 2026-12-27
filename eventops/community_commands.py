@@ -162,6 +162,39 @@ def install_community_commands(bot, org, event, service):
             or rows
         )
 
+    async def live_matches(query):
+        return [r for r in await finish_matches(query) if r["discord_id"] and r["state"] == "live"]
+
+    @event.command(name="записать", description="Добавить игрока во время события")
+    @app_commands.describe(игрок="Кого записать", событие="Идущее событие")
+    async def join_live(interaction: discord.Interaction, событие: str, игрок: discord.Member):
+        require_home(bot, interaction)
+        await require_staff(bot, interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        rows = await live_matches(событие)
+        if len(rows) != 1:
+            raise UserError("Выбери одно идущее событие Discord из подсказок.")
+        added = await bot.roles.add_player(rows[0]["id"], игрок, interaction.user.id)
+        status = "записан" if added else "уже в списке"
+        await interaction.followup.send(
+            f"{игрок.mention} {status} · {rows[0]['title']}. Роль выдана. Подтверди явку в конце.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @join_live.autocomplete("событие")
+    async def suggest_live(i, current):
+        from .domain import task_code
+
+        if not organizer(bot, i):
+            return []
+        return [
+            app_commands.Choice(
+                name=f"{task_code(r, r['side'])} · {r['title']}"[:100], value=str(r["id"])
+            )
+            for r in (await live_matches(current))[:25]
+        ]
+
     @finish.autocomplete("событие")
     async def suggest_finish(i, current):
         from .domain import task_code

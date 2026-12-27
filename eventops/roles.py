@@ -156,6 +156,67 @@ class RoleSync:
             # A departed member is harmless; subscriptions are re-read on their return.
             return
 
+    async def add_player(self, event_id, member, actor):
+        from .domain import entry_kind
+
+        guild = member.guild
+        if member.bot or guild.id != self.bot.config.guild_id:
+            raise UserError("Выбери участника этого сервера.")
+        async with self.lock:
+            event = await self.bot.planner.event(event_id)
+            if not event or entry_kind(event) != "event" or not event["discord_id"]:
+                raise UserError("Нужно событие Discord в MEM.")
+            nid = event["discord_id"]
+            try:
+                role = self.role(guild)
+            except RuntimeError as exc:
+                raise UserError(str(exc)) from exc
+            native = await guild.fetch_scheduled_event(nid, with_counts=False)
+            end = int(native.end_time.timestamp()) if native.end_time else None
+            now = int(time.time())
+            if native.status != discord.EventStatus.active or not eligible("active", end, now):
+                raise UserError("Записать можно только во время события.")
+            uid = member.id
+            async with self.db.transaction() as conn:
+                if not await fetch_one(
+                    conn,
+                    """SELECT 1 FROM events WHERE id=? AND discord_id=?
+                    AND archived=0 AND state NOT IN ('done','canceled')
+                    AND NOT EXISTS(SELECT 1 FROM event_closures WHERE event_id=events.id)""",
+                    (event_id, nid),
+                ):
+                    raise UserError("Событие закрыто или уже начата проверка явки.")
+                if await admission_mode(conn, uid, event_id, now) not in ("open", "warn"):
+                    raise UserError("Участнику ограничен доступ к событию. Проверь допуск.")
+                await conn.execute(
+                    "INSERT OR REPLACE INTO role_events VALUES(?,'active',?)", (nid, end)
+                )
+                added = await conn.execute(
+                    "INSERT OR IGNORE INTO interests VALUES(?,?,?)", (nid, uid, now)
+                )
+                if added.rowcount:
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO late_entries VALUES(?,?,?,?)",
+                        (event_id, nid, uid, now),
+                    )
+                    await audit(conn, event_id, actor, "event.join", {"user_id": uid})
+                await conn.execute("INSERT OR IGNORE INTO live_roster VALUES(?,?)", (nid, uid))
+                await conn.execute(
+                    "DELETE FROM pending_declines WHERE native_id=? AND user_id=?", (nid, uid)
+                )
+            try:
+                granted = await self.apply_user(guild, uid)
+                if not granted and role not in (await guild.fetch_member(uid)).roles:
+                    raise UserError("Запись сохранена, но роль не выдана. Проверь ограничения.")
+            except discord.HTTPException as exc:
+                self.failed(exc)
+                raise UserError(
+                    "Запись сохранена. Проверь права Джула на выдачу роли и повтори команду."
+                ) from exc
+            if added.rowcount or granted:
+                await self.attendance.interested_notice(nid, uid, True)
+            return bool(added.rowcount)
+
     async def delta(self, event, user_id, added):
         self.changed()
         async with self.lock:
@@ -190,6 +251,10 @@ class RoleSync:
                     )
                     new_subscription = bool(cur.rowcount)
                 else:
+                    await conn.execute(
+                        "DELETE FROM late_entries WHERE native_id=? AND user_id=?",
+                        (event.id, user_id),
+                    )
                     joined = await fetch_one(
                         conn,
                         "SELECT joined_at FROM interests WHERE event_id=? AND user_id=?",
@@ -550,6 +615,15 @@ class RoleSync:
                     await conn.execute("DELETE FROM interests")
                     await conn.execute("DELETE FROM role_events")
                     await conn.executemany("INSERT INTO role_events VALUES(?,?,?)", snapshots)
+                    await conn.execute(
+                        """INSERT OR IGNORE INTO interests
+                        SELECT l.native_id,l.user_id,l.joined_at FROM late_entries l
+                        JOIN events e ON e.id=l.event_id AND e.discord_id=l.native_id
+                        JOIN role_events n ON n.id=l.native_id
+                        WHERE n.status='active' AND (n.ends IS NULL OR n.ends>?)
+                        AND e.archived=0 AND e.state NOT IN ('done','canceled')""",
+                        (now,),
+                    )
                     await conn.executemany(
                         "INSERT OR IGNORE INTO interests VALUES(?,?,?)",
                         [(eid, uid, old.get((eid, uid), now)) for eid, uid in interests],

@@ -141,6 +141,31 @@ def sync_for(db, guild):
     return RoleSync(bot)
 
 
+async def test_late_entry_survives_refresh_and_gets_attendance(db):
+    live = NativeEvent(100, status="active")
+    guild = Guild([live])
+    player = guild.member()
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    eid = (await db.one("SELECT id FROM events WHERE discord_id=100"))["id"]
+    blocked = guild.member(43)
+    await sync.attendance.reset(43, 1, 14, "Ограничение")
+    with pytest.raises(UserError, match="ограничен"):
+        await sync.add_player(eid, blocked, 1)
+    assert await sync.add_player(eid, player, 1)
+    assert not await sync.add_player(eid, player, 1)
+    sync = sync_for(db, guild)
+    assert await sync.reconcile()
+    assert player.calls == ["add"]
+    _, people = await sync.preview_attendance(eid)
+    assert people == {42}
+    await sync.complete_with_attendance(eid, 1, people, set(), set())
+    assert await db.one("SELECT 1 FROM attendance WHERE user_id=42 AND status='present'")
+    assert await db.one("SELECT 1 FROM jobs WHERE kind='review_setup'")
+    with pytest.raises(UserError):
+        await sync.add_player(eid, player, 1)
+
+
 async def test_duplicate_gateway_events_are_idempotent(db):
     event = NativeEvent(100)
     guild = Guild([event])
